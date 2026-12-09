@@ -112,9 +112,11 @@ portal in the foreground. Tunnel selection:
 On the first run the script generates `.portal_secret_key` (gitignored)
 for session cookie signing and reuses it on every subsequent run so
 existing browser sessions survive restarts.
-**Every job from a prior run is wiped on startup** (uploads, completed
-downloads, and failed-job logs alike). Restart only when no in-flight
-job results need to be preserved.
+Job folders survive restarts; jobs that were uploading, queued or running
+are marked interrupted. To deploy new code, run `uv run portal-update`
+(pulls `master`, then restarts when no job is running, on the same public
+URL). The portal also restarts by itself within about a minute of new
+commits landing on `master` locally; see the README.
 
 The tunnel URL is fresh every run; do not bookmark it. Send the URL and
 portal password to the collaborator through a private channel.

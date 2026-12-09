@@ -40,6 +40,7 @@ from starlette.types import Scope
 
 from video_inference.paths import OUTPUT_DIR, REPO_ROOT, UPLOAD_DIR
 
+from .code_version import CodeVersion, read_code_version, update_waiting
 from .jobs import (
     JOB_STAGES,
     MIN_PART_S,
@@ -118,6 +119,8 @@ STALE_UPLOAD_S = 30 * 60
 RESTART_EXIT_CODE = 3
 RESTART_FLAG_NAME = ".restart_requested"
 RESTART_POLL_S = 10.0
+# How often the portal checks whether master has new commits.
+CODE_CHECK_S = 60.0
 
 
 def restart_flag_path() -> Path:
@@ -225,10 +228,66 @@ def tidy_jobs_on_startup() -> dict[str, int]:
     return summary
 
 
-async def _restart_when_idle_loop() -> None:
-    """Exit with ``RESTART_EXIT_CODE`` once a restart is requested and idle."""
+def clear_restart_request() -> None:
+    """Drop a restart request left from before this start.
+
+    A fresh start already runs the newest code, so an old request (for
+    example from ``portal-update`` while the portal was stopped) is done.
+    """
+    restart_flag_path().unlink(missing_ok=True)
+
+
+def auto_restart_enabled() -> bool:
+    """False when ``PORTAL_AUTO_RESTART`` is ``0``, ``false``, ``no`` or ``off``."""
+    value = os.environ.get("PORTAL_AUTO_RESTART", "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def check_for_code_update(
+    started: CodeVersion | None, repo_root: Path = REPO_ROOT
+) -> bool:
+    """Ask for a restart when newer code is checked out on master.
+
+    Args:
+        started: Code version the portal started with.
+        repo_root: The portal's repository folder.
+
+    Returns:
+        True when this call requested the restart. A request that is already
+        pending is left as it is.
+    """
+    if not auto_restart_enabled() or restart_flag_path().exists():
+        return False
+    current = read_code_version(repo_root)
+    if current is None or not update_waiting(started, current):
+        return False
+    request_restart()
+    print(
+        f"New code on {current.branch} ({current.commit[:7]}): the portal will "
+        "restart as soon as no job is running.",
+        flush=True,
+    )
+    return True
+
+
+async def _restart_when_idle_loop(started: CodeVersion | None = None) -> None:
+    """Exit with ``RESTART_EXIT_CODE`` once a restart is requested and idle.
+
+    Every ``CODE_CHECK_S`` it also checks for new code on master and, when
+    there is some, requests the restart itself.
+
+    Args:
+        started: Code version the portal started with (None: no code checks).
+    """
+    last_code_check = time.monotonic()
     while True:
         await asyncio.sleep(RESTART_POLL_S)
+        if started is not None and time.monotonic() - last_code_check >= CODE_CHECK_S:
+            last_code_check = time.monotonic()
+            try:
+                await asyncio.to_thread(check_for_code_update, started, REPO_ROOT)
+            except OSError:
+                pass
         try:
             due = restart_due()
         except OSError:
@@ -270,8 +329,20 @@ def start_metrics_refresh() -> threading.Thread:
 
 @asynccontextmanager
 async def portal_lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Validate configuration, tidy jobs, and watch for restart requests."""
+    """Validate configuration, tidy jobs, and watch for restarts and new code."""
     validate_startup_configuration()
+    clear_restart_request()
+    started = read_code_version(REPO_ROOT)
+    if started is not None:
+        print(
+            f"Portal code: {started.branch} at {started.commit[:7]}"
+            + (
+                "; restarts by itself when master gets new commits."
+                if auto_restart_enabled()
+                else " (automatic restart on new code is off)."
+            ),
+            flush=True,
+        )
     summary = tidy_jobs_on_startup()
     if summary["interrupted"]:
         print(
@@ -279,7 +350,7 @@ async def portal_lifespan(_: FastAPI) -> AsyncIterator[None]:
             flush=True,
         )
     start_metrics_refresh()
-    watcher = asyncio.create_task(_restart_when_idle_loop())
+    watcher = asyncio.create_task(_restart_when_idle_loop(started))
     try:
         yield
     finally:

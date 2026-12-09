@@ -170,9 +170,10 @@ if (-not $NoTunnel) {
 Write-Host "Launching portal on port $portForBanner (Ctrl+C to stop) ..."
 
 try {
-    # Exit code 3 = restart requested with `uv run python -m portal.restart`
-    # and no job running: start the server again with the new code. The
-    # tunnel keeps running, so the public URL stays the same.
+    # Exit code 3 = restart requested (new commits on master, `uv run
+    # portal-update`, or `uv run python -m portal.restart`) and no job
+    # running: start the server again with the new code. The tunnel keeps
+    # running, so the public URL stays the same.
     do {
         uv run video-processing-portal
         $portalExit = $LASTEXITCODE
