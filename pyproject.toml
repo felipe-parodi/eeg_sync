@@ -54,6 +54,7 @@ portal = [
 eeg-sync = "sync_eeg_vid.cli:main"
 eeg-sync-portal = "portal.app:main"
 video-processing-portal = "portal.app:main"
+portal-update = "portal.update:main"
 video-infer-sam3d = "video_inference.sam3d_runner:main"
 video-infer-ultralytics = "video_inference.ultralytics_runner:main"
 video-infer-rtmlib = "video_inference.rtmlib_runner:main"

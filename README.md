@@ -60,12 +60,19 @@ The job page shows per-block tracking coverage. It also links to an optional
 gaze labeling page, which builds a small human-coded set for checking gaze
 accuracy on the lab's own videos.
 
-To load new code without interrupting anyone, run
-`uv run python -m portal.restart`: the portal restarts by itself as soon as no
-job is uploading, queued or running (jobs waiting for parent labels are kept),
-and the public link stays the same. A restart keeps the job list; jobs that
-were mid-run when the portal stopped are marked interrupted. Every job also
-writes a run record to `data/output/portal_runs.jsonl`.
+**Updating the running portal.** After a pull request is merged, run
+`uv run portal-update` in the portal folder. It pulls `master` and asks the
+portal to restart onto the new code as soon as no job is uploading, queued or
+running (jobs waiting for parent labels are kept); the public link stays the
+same. A plain `git pull` on `master` works too: the portal checks for new
+commits every minute and restarts itself the same way. Work on any other
+branch never triggers a restart, so switching to a feature branch in the
+portal folder is safe (but a restart for another reason would load that
+branch). Set `PORTAL_AUTO_RESTART=0` to turn the automatic check off;
+`uv run python -m portal.restart` still requests a restart by hand. A restart
+keeps the job list; jobs that were mid-run when the portal stopped are marked
+interrupted. Every job also writes a run record to
+`data/output/portal_runs.jsonl`.
 
 ---
 
