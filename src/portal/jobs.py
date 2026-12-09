@@ -1741,6 +1741,43 @@ def bundle_result_zip(job_dir: Path, session_id: str, session_output_dir: Path) 
     return zip_path
 
 
+def result_zip_path(job_dir: Path) -> Path | None:
+    """Find a job's results zip where the job folder is now.
+
+    ``status.json`` stores the zip's absolute path when the job finishes, but
+    that path goes stale when the data folder moves. The zip is always built
+    inside the job folder (``bundle_result_zip``), so only that folder is
+    searched: first the stored file name, then ``<session_id>_results.zip``.
+    A stored path outside the job folder is never returned.
+
+    Args:
+        job_dir: Portal job folder.
+
+    Returns:
+        The zip inside ``job_dir``, or None when there is none.
+    """
+    job_dir = Path(job_dir)
+    names: list[str] = []
+    stored = read_status(job_dir).get("result_zip")
+    if stored:
+        # Stored on Windows or POSIX; take the file name either way.
+        names.append(str(stored).replace("\\", "/").rsplit("/", 1)[-1])
+    try:
+        config = json.loads((job_dir / "job_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    session_id = config.get("session_id") if isinstance(config, dict) else None
+    if session_id:
+        names.append(f"{session_id}_results.zip")
+    for name in names:
+        if not name.endswith(".zip") or name in ("", ".", ".."):
+            continue
+        candidate = job_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def build_results_readme(config: PortalJobConfig) -> str:
     """Build the README.md that ships at the top of the results zip.
 
