@@ -85,6 +85,12 @@ results zip. It starts with one row per camera and task, with the verdict
 and the reasons for it; the pieces of a task are under **Per piece**, and
 the overlay clips play in the page.
 
+**Download the results zip** (per-frame tables, figures, clips and the
+report for one session) from any of three places: the **Results zip** link
+next to each session on the **Sessions** page, the **Download results zip**
+button at the top of the session report, or the job page. The link shows the
+file size; zips are usually 70 to 350 MB.
+
 **Check the clips first.** Each block has short overlay clips (start and end)
 with skeletons drawn. Make sure the boxes follow the parent and the child,
 not someone else or an object.
@@ -126,8 +132,8 @@ the same for synchrony (r ~ 0.87); with 3 windows it is only r = 0.66.
 When we improve how a number is calculated, the portal recalculates
 finished sessions by itself (from the tracking it already has; nothing is
 re-uploaded or re-tracked). The job page then says "Numbers recalculated",
-and `metrics_version` in the tables shows which definitions were used:
-download the results again.
+and `metrics_version` in the tables shows which definitions were used.
+Download the results zip again to get the new numbers.
 
 Key columns:
 

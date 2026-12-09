@@ -28,6 +28,7 @@ from portal.jobs import (
     bundle_result_zip,
     read_status,
     run_command_step,
+    write_status,
 )
 from video_analysis.pose_metrics import METRICS_VERSION
 
@@ -179,7 +180,12 @@ def refresh_job(job_dir: Path, output_root: Path, repo_root: Path) -> None:
         )
     for step in refresh_steps(job_dir, output_root):
         run_command_step(step, cwd=repo_root, log_path=log_path)
-    bundle_result_zip(job_dir, session_id, Path(output_root) / session_id)
+    zip_path = bundle_result_zip(job_dir, session_id, Path(output_root) / session_id)
+    # Keep the stored path in step with the rebuilt zip (an older folder
+    # layout may have left it pointing somewhere that no longer exists).
+    status = read_status(job_dir)
+    status["result_zip"] = str(zip_path)
+    write_status(job_dir, status)
     write_marker(job_dir)
     add_job_note(
         job_dir,

@@ -29,7 +29,7 @@
   </div>
   <div class="card card--flush">
     {% if sessions %}<div class="table-wrap"><table class="sessions-table">
-      <thead><tr><th scope="col">Session</th><th scope="col">Cameras</th><th scope="col">Processed</th><th scope="col">Overall</th><th scope="col"><span class="visually-hidden">Open</span></th></tr></thead>
+      <thead><tr><th scope="col">Session</th><th scope="col">Cameras</th><th scope="col">Processed</th><th scope="col">Overall</th><th scope="col"><span class="visually-hidden">Open</span></th><th scope="col"><span class="visually-hidden">Download</span></th></tr></thead>
       <tbody>{% for s in sessions %}
         <tr>
           <td class="cell-session"><span class="session-id">{{ s.session_id }}</span></td>
@@ -37,6 +37,7 @@
           <td class="cell-date">{{ s.processed }}</td>
           <td class="cell-verdict">{{ chip(s.verdict_kind, s.verdict_label) }}</td>
           <td class="cell-open">{% if s.link %}<a href="{{ s.link }}">View report<span class="visually-hidden"> for {{ s.session_id }}</span></a>{% else %}<span class="muted" title="This folder name has characters the portal cannot open. Open report.html from the results folder instead.">Open from folder</span>{% endif %}</td>
+          <td class="cell-download">{% if s.download %}<a href="{{ s.download }}" download>Results zip<span class="visually-hidden"> for {{ s.session_id }}</span></a>{% if s.download_size %} <span class="muted">{{ s.download_size }}</span>{% endif %}{% endif %}</td>
         </tr>{% endfor %}
       </tbody>
     </table></div>{% else %}<p class="empty">No processed sessions yet.</p>{% endif %}

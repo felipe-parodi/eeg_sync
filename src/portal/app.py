@@ -61,6 +61,7 @@ from .jobs import (
     probe_video_duration,
     read_job_notes,
     read_status,
+    result_zip_path,
     resume_portal_job_phase2,
     run_portal_job,
     split_blocks_with_min_part,
@@ -1261,14 +1262,16 @@ def session_rows() -> list[dict[str, Any]]:
 
     Returns:
         Dicts with ``session_id``, ``cameras`` (letters, e.g. ``["A", "B"]``),
-        ``processed`` (date text), ``verdict_kind``, ``verdict_label`` and
-        ``link`` (None when the folder name cannot be routed).
+        ``processed`` (date text), ``verdict_kind``, ``verdict_label``,
+        ``link`` (None when the folder name cannot be routed), ``download``
+        (results zip link, None without a zip) and ``download_size``.
     """
     import pandas as pd
 
     if not OUTPUT_ROOT.is_dir():
         return []
     found: list[tuple[float, dict[str, Any]]] = []
+    zips = session_result_zips()
     for session_dir in OUTPUT_ROOT.iterdir():
         if session_dir.name.startswith("_"):
             # ``_archive`` (replaced runs) and other portal-internal folders.
@@ -1291,13 +1294,19 @@ def session_rows() -> list[dict[str, Any]]:
             if child.is_dir()
         )
         name = session_dir.name
+        routable = _session_dir_is_addressable(name)
+        zip_path = zips.get(name)
         row = {
             "session_id": name,
             "cameras": cameras,
             "processed": datetime.fromtimestamp(mtime).strftime("%d %b %Y, %H:%M"),
             "verdict_kind": kind,
             "verdict_label": label,
-            "link": f"/sessions/{name}" if _session_dir_is_addressable(name) else None,
+            "link": f"/sessions/{name}" if routable else None,
+            "download": (
+                f"/sessions/{name}/download" if routable and zip_path else None
+            ),
+            "download_size": format_file_size(zip_path) if zip_path else "",
         }
         found.append((mtime, row))
     found.sort(key=lambda item: item[0], reverse=True)
@@ -1325,6 +1334,121 @@ def _session_dir(session_id: str) -> Path:
     if not (session_dir / SESSION_METRICS_CSV).is_file():
         raise HTTPException(status_code=404, detail="Session not found")
     return session_dir
+
+
+def format_file_size(path: Path) -> str:
+    """Describe a file's size in plain units (``"125 MB"``, ``"1.2 GB"``).
+
+    Args:
+        path: File to measure.
+
+    Returns:
+        The size text, or ``""`` when the file cannot be read.
+    """
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return ""
+    if size >= 1e9:
+        return f"{size / 1e9:.1f} GB"
+    if size >= 1e8:
+        return f"{size / 1e6:.0f} MB"
+    return f"{max(size / 1e6, 0.1):.1f} MB"
+
+
+def session_result_zips() -> dict[str, Path]:
+    """Map each session ID to the results zip of its newest job.
+
+    Jobs are taken newest first (folder names start with the submit time).
+    Only the newest job for a session counts: when a later run failed or is
+    still going, it has already replaced the earlier results, so the earlier
+    zip no longer matches the session folder and none is offered.
+
+    Returns:
+        ``{session_id: zip_path}`` for sessions whose newest job finished
+        and has a zip.
+    """
+    found: dict[str, Path] = {}
+    seen: set[str] = set()
+    if not JOB_ROOT.is_dir():
+        return found
+    for job_dir in sorted(JOB_ROOT.iterdir(), reverse=True):
+        config_path = job_dir / "job_config.json"
+        if not job_dir.is_dir() or not config_path.is_file():
+            continue
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        session_id = (
+            str(config.get("session_id") or "") if isinstance(config, dict) else ""
+        )
+        if not session_id or session_id in seen:
+            continue
+        seen.add(session_id)
+        try:
+            state = read_status(job_dir).get("state")
+        except (OSError, ValueError):
+            continue
+        if state != "complete":
+            continue
+        zip_path = result_zip_path(job_dir)
+        if zip_path is not None:
+            found[session_id] = zip_path
+    return found
+
+
+PORTAL_BAR_CSS = """
+.portal-bar { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem 1.25rem;
+  margin:0 0 1.25rem; padding:.75rem 1rem; border:1px solid #c6cad1;
+  border-radius:8px; background:#ffffff; font:inherit; }
+.portal-bar a { color:#005a8c; font-weight:600; }
+.portal-bar .portal-bar__download { background:#0072b2; color:#ffffff;
+  padding:.45rem .9rem; border-radius:6px; text-decoration:none; }
+.portal-bar .portal-bar__download:hover { background:#005a8c; }
+.portal-bar .portal-bar__hint { color:#5a6472; }
+@media print { .portal-bar { display:none; } }
+"""
+_BODY_TAG = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
+
+
+def with_portal_bar(html: str, session_id: str, zip_path: Path | None) -> str:
+    """Put the portal's navigation and download bar at the top of a report.
+
+    Only the copy the portal serves gets the bar; ``report.html`` on disk
+    (and inside the results zip, where it opens offline) is unchanged.
+
+    Args:
+        html: The report as written by ``video_analysis.session_report``.
+        session_id: Routable session ID (already checked by ``_slug``).
+        zip_path: The session's results zip, or None when there is none.
+
+    Returns:
+        The report with the bar inserted right after ``<body>``.
+    """
+    parts = ['<a href="/">&larr; All sessions</a>']
+    if zip_path is not None:
+        size = format_file_size(zip_path)
+        size_text = f" ({size})" if size else ""
+        parts.append(
+            f'<a class="portal-bar__download" href="/sessions/{session_id}/download"'
+            f" download>Download results zip{size_text}</a>"
+            '<span class="portal-bar__hint">Per-frame tables, figures, clips and '
+            "this report, for this session.</span>"
+        )
+    else:
+        parts.append(
+            '<span class="portal-bar__hint">No results zip for this session yet. '
+            "Open its job page to check on it.</span>"
+        )
+    bar = (
+        f"<style>{PORTAL_BAR_CSS}</style>"
+        f'<nav class="portal-bar" aria-label="Portal">{"".join(parts)}</nav>'
+    )
+    match = _BODY_TAG.search(html)
+    if match is None:
+        return bar + html
+    return html[: match.end()] + bar + html[match.end() :]
 
 
 ARCHIVE_DIR_NAME = "_archive"
@@ -1712,13 +1836,36 @@ def session_file(
     session_id: str,
     file_path: str,
     _: Annotated[None, Depends(require_auth)],
-) -> FileResponse:
+) -> Response:
     """Serve one file from a session folder (report, figure, clip or table).
 
-    Video clips support HTTP range requests through ``FileResponse``.
+    Video clips support HTTP range requests through ``FileResponse``. The
+    session's own ``report.html`` is served with the portal bar on top
+    (back to all sessions, download the results zip).
     """
-    path = resolve_session_file(_session_dir(session_id), file_path)
+    session_dir = _session_dir(session_id)
+    path = resolve_session_file(session_dir, file_path)
+    if path == (session_dir / SESSION_REPORT_HTML).resolve():
+        html = path.read_text(encoding="utf-8")
+        zip_path = session_result_zips().get(session_dir.name)
+        return HTMLResponse(with_portal_bar(html, session_dir.name, zip_path))
     return FileResponse(path, content_disposition_type="inline")
+
+
+@app.get("/sessions/{session_id}/download")
+def session_download(
+    session_id: str,
+    _: Annotated[None, Depends(require_auth)],
+) -> FileResponse:
+    """Download the session's results zip (from its newest finished job)."""
+    session_dir = _session_dir(session_id)
+    zip_path = session_result_zips().get(session_dir.name)
+    if zip_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="This session has no results zip. Open its job page to check on it.",
+        )
+    return FileResponse(zip_path, filename=f"{session_dir.name}_results.zip")
 
 
 @app.post("/uploads/init")
@@ -2085,9 +2232,8 @@ def job_detail(
     """Render one job status page."""
     safe_job_id = _slug(job_id)
     job_dir = JOB_ROOT / safe_job_id
-    status = read_status(job_dir)
     view = job_status_view(safe_job_id, job_dir)
-    result_zip = status.get("result_zip")
+    result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
     is_complete = view["state"] == "complete"
     return _render_page(
         "job_detail.html",
@@ -2096,7 +2242,8 @@ def job_detail(
         job=view,
         job_id=safe_job_id,
         show_annotate=view["annotate_url"] is not None,
-        show_download=bool(result_zip and Path(result_zip).exists()),
+        show_download=result_zip is not None,
+        download_size=format_file_size(result_zip) if result_zip else "",
         results_url=_results_url(job_dir) if is_complete else None,
         # A new or failed run must not show an earlier run's table.
         coverage_rows=_coverage_rows(job_dir) if is_complete else None,
@@ -2353,13 +2500,17 @@ def download_job(
     job_id: str,
     _: Annotated[None, Depends(require_auth)],
 ) -> FileResponse:
-    """Download a completed result archive."""
+    """Download a completed result archive.
+
+    The zip is looked up inside the job folder as it is now, not at the path
+    stored when the job finished (that path goes stale if the data moves).
+    """
     safe_job_id = _slug(job_id)
-    status = read_status(JOB_ROOT / safe_job_id)
-    result_zip = status.get("result_zip")
-    if not result_zip or not Path(result_zip).exists():
+    job_dir = JOB_ROOT / safe_job_id
+    result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
+    if result_zip is None:
         raise HTTPException(status_code=404, detail="Result archive not available")
-    return FileResponse(result_zip, filename=Path(result_zip).name)
+    return FileResponse(result_zip, filename=result_zip.name)
 
 
 @app.get("/jobs/{job_id}/log", response_class=HTMLResponse)
