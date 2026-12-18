@@ -112,6 +112,8 @@ def _resolve_ultralytics_device(device_preference: str) -> str:
     resolved = resolve_device(device_preference)
     if resolved == "cuda":
         return "0"
+    if resolved.startswith("cuda:"):
+        return resolved.split(":", 1)[1]
     if resolved == "mps":
         return "mps"
     return "cpu"
@@ -304,7 +306,7 @@ def _run_offline_two_person(
         raise ValueError(
             "tracker_backend=offline tracks exactly two people (max_persons=2)."
         )
-    device = "cuda:0" if ultra_device == "0" else ultra_device
+    device = f"cuda:{ultra_device}" if ultra_device.isdigit() else ultra_device
     cache = build_detection_cache(
         image_paths=images,
         frame_idx=list(range(len(images))),
@@ -616,7 +618,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image-folder", required=True, type=str)
     parser.add_argument("--output-json", required=True, type=str)
     parser.add_argument(
-        "--device", default="auto", choices=["auto", "cpu", "cuda", "mps"]
+        "--device",
+        default="auto",
+        help="Compute device (auto, cpu, cuda, cuda:<index>, or mps).",
     )
     parser.add_argument("--conf", default=0.25, type=float)
     parser.add_argument("--iou", default=0.7, type=float)

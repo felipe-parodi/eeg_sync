@@ -77,7 +77,7 @@ function Start-CloudflareTunnel {
     # over TCP and uploads complete normally. Same quick tunnel, same URL.
     $proc = Start-Process -FilePath 'cloudflared' -ArgumentList @(
         'tunnel', '--config', 'NUL', '--no-autoupdate', '--protocol', 'http2',
-        '--url', "http://localhost:$Port"
+        '--url', "http://127.0.0.1:$Port"
     ) -RedirectStandardOutput $LogPath `
       -RedirectStandardError $ErrLogPath `
       -NoNewWindow -PassThru
@@ -175,7 +175,7 @@ try {
     # running: start the server again with the new code. The tunnel keeps
     # running, so the public URL stays the same.
     do {
-        uv run video-processing-portal
+        uv run --extra portal video-processing-portal
         $portalExit = $LASTEXITCODE
         if ($portalExit -eq 3) {
             Write-Host "Restarting the portal with the latest code (same public URL) ..."
