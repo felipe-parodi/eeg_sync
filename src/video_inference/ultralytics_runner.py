@@ -592,7 +592,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image-folder", required=True, type=str)
     parser.add_argument("--output-json", required=True, type=str)
     parser.add_argument(
-        "--device", default="auto", choices=["auto", "cpu", "cuda", "mps"]
+        "--device",
+        default="auto",
+        help="Compute device (auto, cpu, cuda, cuda:<index>, or mps).",
     )
     parser.add_argument("--conf", default=0.25, type=float)
     parser.add_argument("--iou", default=0.7, type=float)

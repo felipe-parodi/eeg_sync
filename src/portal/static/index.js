@@ -590,13 +590,38 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let activeCsrfToken = CSRF_TOKEN;
+
+async function refreshCsrfToken() {
+  try {
+    const res = await fetch("/auth/csrf", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data && data.csrf_token) {
+      activeCsrfToken = data.csrf_token;
+      return true;
+    }
+  } catch (err) {
+    return false;
+  }
+  return false;
+}
+
 async function postFormData(url, formData) {
-  const response = await fetch(url, {
-    method: "POST",
-    body: formData,
-    headers: { "X-CSRF-Token": CSRF_TOKEN, Accept: "application/json" },
-    credentials: "same-origin",
-  });
+  const send = () =>
+    fetch(url, {
+      method: "POST",
+      body: formData,
+      headers: { "X-CSRF-Token": activeCsrfToken, Accept: "application/json" },
+      credentials: "same-origin",
+    });
+  let response = await send();
+  if (response.status === 403 && (await refreshCsrfToken())) {
+    response = await send();
+  }
   if (response.status === 401 || response.redirected) {
     throw new Error("Your login session expired. Open /login in a new tab to sign in again, then retry.");
   }
@@ -609,7 +634,7 @@ function postChunkFormData(url, formData, onProgress) {
     const request = new XMLHttpRequest();
     request.open("POST", url);
     request.withCredentials = true;
-    request.setRequestHeader("X-CSRF-Token", CSRF_TOKEN);
+    request.setRequestHeader("X-CSRF-Token", activeCsrfToken);
     request.setRequestHeader("Accept", "application/json");
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
@@ -753,7 +778,7 @@ form.addEventListener("submit", async (event) => {
     if (activeJobId) {
       fetch(`/uploads/${activeJobId}/abort`, {
         method: "POST",
-        headers: { "X-CSRF-Token": CSRF_TOKEN, Accept: "application/json" },
+        headers: { "X-CSRF-Token": activeCsrfToken, Accept: "application/json" },
         credentials: "same-origin",
       }).catch(() => {});
     }

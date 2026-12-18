@@ -152,9 +152,8 @@
     }
     const status = document.getElementById("save-status");
     status.textContent = "Saving...";
-    let res;
-    try {
-      res = await fetch(D.save_url, {
+    async function saveOnce() {
+      return await fetch(D.save_url, {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -164,6 +163,23 @@
         },
         body: JSON.stringify({ labeler: document.getElementById("labeler").value, labels }),
       });
+    }
+    let res;
+    try {
+      res = await saveOnce();
+      if (res.status === 403) {
+        const csrfRes = await fetch("/auth/csrf", {
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" },
+        });
+        if (csrfRes.ok) {
+          const data = await csrfRes.json();
+          if (data && data.csrf_token) {
+            D.csrf = data.csrf_token;
+            res = await saveOnce();
+          }
+        }
+      }
     } catch (err) {
       status.textContent = "Could not reach the portal. Your answers are still on this page; please try saving again.";
       return;

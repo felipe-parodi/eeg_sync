@@ -565,7 +565,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--checkpoint-path", default="", type=str)
     run_parser.add_argument("--mhr-path", default="", type=str)
     run_parser.add_argument(
-        "--device", default="auto", choices=["auto", "cpu", "cuda", "mps"]
+        "--device",
+        default="auto",
+        help="Compute device (auto, cpu, cuda, cuda:<index>, or mps).",
     )
     run_parser.add_argument(
         "--inference-backend",

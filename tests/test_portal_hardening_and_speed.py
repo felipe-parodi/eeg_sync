@@ -771,3 +771,45 @@ def test_migrate_script_does_not_move_conflicted_portal_uploads_into_videos(
     assert not (tmp_path / "data/videos/portal_uploads").exists()
     assert (tmp_path / "video_inference/data/portal_uploads/job1/a.mp4").exists()
     assert any("a.mp4" in c for c in report["conflicts"])
+
+
+def test_auth_csrf_endpoint_recovers_after_relogin(portal_env: Path) -> None:
+    with TestClient(portal_app.app, base_url="https://testserver") as test_client:
+        # Unauthenticated request returns 401 (never 303 redirect).
+        unauth = test_client.get("/auth/csrf", follow_redirects=False)
+        assert unauth.status_code == 401
+
+        login = test_client.post(
+            "/login", data={"password": "test-password"}, follow_redirects=False
+        )
+        assert login.status_code == 303
+        token = test_client.cookies.get("portal_session")
+        assert token is not None
+
+        resp = test_client.get("/auth/csrf")
+        assert resp.status_code == 200
+        assert resp.json()["csrf_token"] == portal_app.csrf_token_for_session(token)
+
+
+def test_cli_parsers_accept_indexed_cuda_device() -> None:
+    from video_inference.pipeline import build_arg_parser as pipeline_parser
+    from video_inference.ultralytics_runner import build_arg_parser as ultra_parser
+
+    p_args = pipeline_parser().parse_args(
+        ["run", "--session-id", "S1", "--video-a", "a.mp4", "--device", "cuda:1"]
+    )
+    assert p_args.device == "cuda:1"
+
+    u_args = ultra_parser().parse_args(
+        [
+            "--model-path",
+            "yolo.pt",
+            "--image-folder",
+            "f",
+            "--output-json",
+            "o.json",
+            "--device",
+            "cuda:1",
+        ]
+    )
+    assert u_args.device == "cuda:1"

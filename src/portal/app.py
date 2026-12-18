@@ -644,7 +644,7 @@ _API_JOB_SUFFIXES = ("/annotations", "/gaze-labels", "/status.json")
 def _is_json_or_upload_request(request: Request) -> bool:
     """Return whether failed auth should be reported as 401 instead of 303."""
     path = request.url.path
-    if path.startswith("/uploads/"):
+    if path.startswith("/uploads/") or path.startswith("/auth/"):
         return True
     if path.startswith("/jobs/") and path.endswith(_API_JOB_SUFFIXES):
         return True
@@ -1989,6 +1989,16 @@ def login(request: Request, password: Annotated[str, Form()]) -> RedirectRespons
         secure=cookie_secure(),
     )
     return response
+
+
+@app.get("/auth/csrf")
+def auth_csrf(session_token: Annotated[str, Depends(require_auth)]) -> dict[str, str]:
+    """Return the active CSRF token for the current authenticated session.
+
+    Lets a previously opened tab refresh its CSRF token after the colleague
+    signs back in via ``/login`` in another tab without losing unsaved labels.
+    """
+    return {"csrf_token": csrf_token_for_session(session_token)}
 
 
 @app.post("/logout")

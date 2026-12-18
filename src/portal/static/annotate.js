@@ -2,7 +2,7 @@
 // The CSRF token and job id come from data attributes on #annotate-form.
 (function () {
   const form = document.getElementById("annotate-form");
-  const CSRF_TOKEN = form.dataset.csrfToken;
+  let CSRF_TOKEN = form.dataset.csrfToken;
   const JOB_ID = form.dataset.jobId;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const cards = Array.from(document.querySelectorAll(".anchor-card"));
@@ -106,9 +106,8 @@
       payload[cam] = Object.values(state[cam]);
     });
     submit.disabled = true;
-    let res;
-    try {
-      res = await fetch(ev.target.action, {
+    async function submitOnce() {
+      return await fetch(ev.target.action, {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -118,6 +117,23 @@
         },
         body: JSON.stringify({ annotations: payload }),
       });
+    }
+    let res;
+    try {
+      res = await submitOnce();
+      if (res.status === 403) {
+        const csrfRes = await fetch("/auth/csrf", {
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" },
+        });
+        if (csrfRes.ok) {
+          const data = await csrfRes.json();
+          if (data && data.csrf_token) {
+            CSRF_TOKEN = data.csrf_token;
+            res = await submitOnce();
+          }
+        }
+      }
     } catch (err) {
       alert("Could not reach the portal. Your labels are still on this page; please try submitting again.");
       submit.disabled = false;
