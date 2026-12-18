@@ -573,6 +573,9 @@ def extract_frames_ffmpeg(
             executed=False,
         )
 
+    if overwrite:
+        _clear_existing_extracted_frames(destination)
+
     try:
         completed = subprocess.run(command, check=True, capture_output=True, text=True)
     except FileNotFoundError as error:

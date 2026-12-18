@@ -28,7 +28,7 @@ import webbrowser
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
 from video_inference.paths import TRAINING_DATA_DIR
@@ -38,6 +38,34 @@ VERDICT_FIELDS = ["id", "image", "frame_path", "left_is_a", "verdict"]
 
 DEFAULT_MANIFEST = TRAINING_DATA_DIR / "frame_manifest.csv"
 DEFAULT_OUT = TRAINING_DATA_DIR / "verify"
+
+
+def filter_manifest_rows(
+    rows: List[Dict[str, str]], split: str = "test"
+) -> List[Dict[str, str]]:
+    """Filter manifest rows to a requested split (or ``'all'`` for unfiltered).
+
+    Args:
+        rows: Manifest rows read from ``frame_manifest.csv``.
+        split: Split name to retain (``"test"``, ``"val"``, ``"train"``, or
+            ``"all"``).
+
+    Returns:
+        Matching rows.
+
+    Raises:
+        ValueError: If no rows match the requested split.
+    """
+    if split == "all":
+        filtered = list(rows)
+    else:
+        filtered = [row for row in rows if row.get("split") == split]
+    if not filtered:
+        raise ValueError(
+            f"No manifest rows matched split={split!r} "
+            "(pass --split all to include every split)."
+        )
+    return filtered
 
 
 def stratified_sample(
@@ -124,6 +152,7 @@ def build_verify_set(
     imgsz: int = 960,
     device: str = "0",
     max_persons: int = 4,
+    split: Optional[str] = None,
 ) -> Path:
     """Render blind side-by-side A/B pairs and a verdicts CSV. Returns CSV path."""
     import cv2
@@ -132,6 +161,8 @@ def build_verify_set(
 
     from .evaluate import _draw_pose
 
+    if split is not None:
+        rows = filter_manifest_rows(rows, split)
     model_a, model_b = YOLO(resolve_weights(weights_a)), YOLO(
         resolve_weights(weights_b)
     )
@@ -435,6 +466,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     build.add_argument("--n", default=150, type=int)
     build.add_argument("--seed", default=0, type=int)
     build.add_argument("--device", default="0", type=str)
+    build.add_argument(
+        "--split",
+        default="test",
+        choices=["test", "val", "train", "all"],
+        help="Manifest split to sample from (default: test to avoid grading on training frames).",
+    )
     review = sub.add_parser("review", help="Click through pairs in the browser.")
     review.add_argument("--out-dir", default=str(DEFAULT_OUT), type=str)
     review.add_argument("--name-a", default="model_a", type=str)
@@ -455,6 +492,7 @@ def main() -> None:
     if args.command == "build":
         with open(args.manifest, encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
+        rows = filter_manifest_rows(rows, args.split)
         csv_path = build_verify_set(
             args.weights_a,
             args.weights_b,

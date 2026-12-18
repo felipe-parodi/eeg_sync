@@ -31,14 +31,22 @@ def augmentation_transforms() -> list:
     labels. These match the deployment domain (low-res, compressed, blurred).
     """
     import albumentations as A  # noqa: N812
+    import cv2
 
     return [
-        A.Downscale(scale_range=(0.25, 0.75), p=0.3),  # low-res / upscaling
+        A.Downscale(
+            scale_range=(0.5, 0.85),
+            interpolation_pair={
+                "downscale": cv2.INTER_AREA,
+                "upscale": cv2.INTER_LINEAR,
+            },
+            p=0.3,
+        ),  # low-res / upscaling without nearest-neighbor destruction
         A.ImageCompression(quality_range=(30, 80), p=0.3),  # JPEG/codec artifacts
         A.MotionBlur(blur_limit=7, p=0.2),  # motion smear
         A.ToGray(p=0.1),  # lighting/white-balance
         A.ChannelDropout(p=0.05),  # drop a colour channel
-        A.GaussNoise(p=0.1),  # sensor noise
+        A.GaussNoise(std_range=(0.01, 0.05), p=0.1),  # realistic sensor noise
     ]
 
 
@@ -88,6 +96,9 @@ class TrainConfig:
     freeze: int = 10
     mosaic: float = 0.0
     lr0: float = 0.001
+    # Explicit optimizer prevents Ultralytics' optimizer="auto" from silently
+    # overriding lr0 (e.g., to AdamW(lr=0.002) or SGD(lr=0.01) on >10k iters).
+    optimizer: str = "AdamW"
     # Domain augmentation. Pose-safe geometric knobs (small rotation +
     # perspective; flip/scale/translate/erasing keep Ultralytics defaults) plus
     # custom pixel-only Albumentations matched to compressed GoPro footage.
@@ -121,29 +132,39 @@ def train_student(config: TrainConfig, model: Optional[Any] = None) -> Path:
 
         model = YOLO(resolve_weights(config.base_weights))
 
+    prev_albumentations_init = None
+    aug_module = None
     if config.augment:
+        import ultralytics.data.augment as aug_module
+
+        prev_albumentations_init = aug_module.Albumentations.__init__
         install_custom_albumentations()
 
-    results = model.train(
-        data=str(config.data_yaml),
-        epochs=config.epochs,
-        imgsz=config.imgsz,
-        batch=config.batch,
-        device=config.device,
-        project=str(config.project),
-        name=config.name,
-        patience=config.patience,
-        workers=config.workers,
-        seed=config.seed,
-        freeze=config.freeze,
-        mosaic=config.mosaic,
-        lr0=config.lr0,
-        degrees=config.degrees,
-        perspective=config.perspective,
-        pretrained=True,
-        exist_ok=True,
-        verbose=True,
-    )
+    try:
+        results = model.train(
+            data=str(config.data_yaml),
+            epochs=config.epochs,
+            imgsz=config.imgsz,
+            batch=config.batch,
+            device=config.device,
+            project=str(config.project),
+            name=config.name,
+            patience=config.patience,
+            workers=config.workers,
+            seed=config.seed,
+            freeze=config.freeze,
+            mosaic=config.mosaic,
+            lr0=config.lr0,
+            optimizer=config.optimizer,
+            degrees=config.degrees,
+            perspective=config.perspective,
+            pretrained=True,
+            exist_ok=True,
+            verbose=True,
+        )
+    finally:
+        if aug_module is not None and prev_albumentations_init is not None:
+            aug_module.Albumentations.__init__ = prev_albumentations_init
     save_dir = _resolve_save_dir(model, results)
     return save_dir / "weights" / "best.pt"
 
@@ -168,6 +189,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mosaic", default=0.0, type=float)
     parser.add_argument("--lr0", default=0.001, type=float)
+    parser.add_argument("--optimizer", default="AdamW", type=str)
+    parser.add_argument(
+        "--augment", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--degrees", default=8.0, type=float)
+    parser.add_argument("--perspective", default=0.0005, type=float)
     return parser
 
 
@@ -188,6 +215,10 @@ def main() -> None:
         freeze=args.freeze,
         mosaic=args.mosaic,
         lr0=args.lr0,
+        optimizer=args.optimizer,
+        augment=args.augment,
+        degrees=args.degrees,
+        perspective=args.perspective,
     )
     best = train_student(config)
     print(f"Best checkpoint: {best}")

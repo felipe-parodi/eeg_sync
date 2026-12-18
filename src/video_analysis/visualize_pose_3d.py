@@ -9,12 +9,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
-import matplotlib.pyplot as plt
-import pandas as pd
-
-from video_analysis.visualize_pose_tracks import COCO17_EDGES, TRACK_COLORS
 
 matplotlib.use("Agg")  # non-interactive backend for headless rendering
+
+import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from video_analysis.visualize_pose_tracks import (  # noqa: E402
+    COCO17_EDGES,
+    TRACK_COLORS,
+)
 
 
 @dataclass
@@ -218,7 +222,8 @@ def _render_frame_3d(
     ax.set_ylabel("Z (depth)")
     ax.set_zlabel("Y (up)")
     ax.set_title(f"Frame {frame_idx}", fontsize=12, fontweight="bold")
-    ax.view_init(elev=config.elev, azim=azim_override or config.azim)
+    azim = config.azim if azim_override is None else azim_override
+    ax.view_init(elev=config.elev, azim=azim)
 
     fig.tight_layout()
     return fig

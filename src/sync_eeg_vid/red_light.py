@@ -144,9 +144,12 @@ def _open(video_path: str | Path) -> tuple[object, float, int]:
     _require_cv2()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
+        cap.release()
         raise ValueError(f"Could not open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1 << 31
+    raw_fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = float(raw_fps) if raw_fps and raw_fps > 0 else 30.0
+    raw_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    total = raw_total if raw_total > 0 else 0
     return cap, fps, total
 
 
@@ -161,19 +164,38 @@ def _resize(frame: np.ndarray, width: int) -> tuple[np.ndarray, float]:
 
 def _background(
     cap: object, fps: float, total: int, start_s: float, end_s: float
-) -> np.ndarray:
-    """Median frame of the camera's usual view, sampled every few seconds."""
+) -> np.ndarray | None:
+    """Median frame of the camera's usual view, sampled every few seconds.
+
+    Returns ``None`` if no frames can be decoded (e.g. empty video or
+    unknown/zero/negative frame count with no readable frames).
+    """
+    frames: list[np.ndarray] = []
+    if total <= 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        for _ in range(150):
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            frames.append(_resize(frame, WORK_WIDTH)[0])
+        if not frames:
+            return None
+        return np.median(np.stack(frames), axis=0).astype(np.int16)
+
     lo = max(0, int((start_s - 600) * fps))
     hi = min(total, int((end_s + 600) * fps))
+    if hi <= lo:
+        return None
     picks = np.linspace(
         lo, max(lo, hi - 1), num=min(150, max(1, (hi - lo) // max(1, int(fps))))
     )
-    frames = []
     for idx in picks.astype(int):
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ok, frame = cap.read()
-        if ok:
+        if ok and frame is not None:
             frames.append(_resize(frame, WORK_WIDTH)[0])
+    if not frames:
+        return None
     return np.median(np.stack(frames), axis=0).astype(np.int16)
 
 
@@ -200,28 +222,52 @@ def find_presentation_windows(
         most LED sightings first.
     """
     cap, fps, total = _open(video_path)
-    start_s = start_s or 0.0
-    end_s = min(end_s if end_s is not None else total / fps, total / fps)
-    bg = _background(cap, fps, total, start_s, end_s)
-    samples: list[tuple[float, bool]] = []  # (time, LED seen) for covered samples
-    t = start_s
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
-    stride = max(1, int(round(step_s * fps)))
-    idx = int(round(t * fps))
-    while idx / fps <= end_s:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if (idx - int(round(start_s * fps))) % stride == 0:
-            small, _ = _resize(frame, WORK_WIDTH)
-            covered = (
-                np.abs(small.astype(np.int16) - bg).sum(-1) > COVER_DIFF_MIN
-            ).mean()
-            if covered >= HOLD_COVERED_MIN:
-                led = max((c.area_frac for c in _frame_candidates(small)), default=0.0)
-                samples.append((idx / fps, led >= HOLD_LED_MIN_AREA_FRAC))
-        idx += 1
-    cap.release()
+    try:
+        start_bound = max(0.0, start_s or 0.0)
+        if total > 0:
+            duration_s = total / fps
+            end_bound: float | None = min(
+                end_s if end_s is not None else duration_s, duration_s
+            )
+        else:
+            end_bound = end_s
+
+        if end_bound is not None and start_bound >= end_bound:
+            return []
+
+        bg = _background(
+            cap,
+            fps,
+            total,
+            start_bound,
+            end_bound if end_bound is not None else start_bound + 600.0,
+        )
+        if bg is None:
+            return []
+
+        samples: list[tuple[float, bool]] = []  # (time, LED seen) for covered samples
+        start_idx = int(round(start_bound * fps))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
+        stride = max(1, int(round(step_s * fps)))
+        idx = start_idx
+        while end_bound is None or idx / fps <= end_bound:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if (idx - start_idx) % stride == 0:
+                small, _ = _resize(frame, WORK_WIDTH)
+                covered = (
+                    np.abs(small.astype(np.int16) - bg).sum(-1) > COVER_DIFF_MIN
+                ).mean()
+                if covered >= HOLD_COVERED_MIN:
+                    led = max(
+                        (c.area_frac for c in _frame_candidates(small)), default=0.0
+                    )
+                    samples.append((idx / fps, led >= HOLD_LED_MIN_AREA_FRAC))
+            idx += 1
+    finally:
+        cap.release()
+
     runs: list[tuple[float, float, list[float]]] = []  # close-ups + LED sighting times
     for t, led_seen in samples:
         if runs and t - runs[-1][1] <= max_gap_s:
@@ -238,7 +284,11 @@ def find_presentation_windows(
     # Report the span where the LED was seen (+- 1 sample), most sightings first.
     holds.sort(key=len, reverse=True)
     return [
-        (max(start_s, led[0] - step_s), min(end_s, led[-1] + step_s)) for led in holds
+        (
+            max(start_bound, led[0] - step_s),
+            led[-1] + step_s if end_bound is None else min(end_bound, led[-1] + step_s),
+        )
+        for led in holds
     ]
 
 
@@ -280,7 +330,7 @@ def _onsets_in_range(
         rise = lit_arr[i] - baseline
         # An onset is the unlit LED body, seen just before at the same spot,
         # turning bright; red things entering the view already bright are not.
-        before = dim_boxes[max(0, i - base_n // 2) : i]
+        before = dim_boxes[max(0, i - max(1, base_n // 2)) : i]
         was_dim = any(b is not None and _overlap(b, boxes[i]) for b in before)
         if lit_arr[i] >= LIT_ABS_MIN and rise >= LIT_RISE_MIN and was_dim:
             keep = max(LIT_ABS_MIN, baseline + LIT_RISE_MIN / 2)
@@ -309,6 +359,19 @@ def _onsets_in_range(
     return events
 
 
+def _merge_frame_ranges(ranges: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent ``[first, last)`` frame ranges."""
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(ranges):
+        if last <= first:
+            continue
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
 def detect_red_light_events(
     video_path: str | Path,
     start_s: float | None = None,
@@ -335,14 +398,40 @@ def detect_red_light_events(
     """
     if holds is None:
         holds = find_presentation_windows(video_path, start_s, end_s)
+    if not holds:
+        return []
     cap, fps, total = _open(video_path)
-    events: list[RedLightEvent] = []
-    for hold_start, hold_end in sorted(holds):
-        lo = max(hold_start - margin_s, start_s or 0.0)
-        hi = min(hold_end + margin_s, end_s if end_s is not None else total / fps)
-        first, last = int(round(lo * fps)), min(total, int(round(hi * fps)) + 1)
-        events.extend(_onsets_in_range(cap, fps, first, last, min_gap_s))
-    cap.release()
+    try:
+        start_bound = max(0.0, start_s or 0.0)
+        if total > 0:
+            end_bound: float | None = min(
+                end_s if end_s is not None else total / fps, total / fps
+            )
+        else:
+            end_bound = end_s
+
+        raw_ranges: list[tuple[int, int]] = []
+        for hold_start, hold_end in sorted(holds):
+            lo = max(hold_start - margin_s, start_bound)
+            hi = (
+                hold_end + margin_s
+                if end_bound is None
+                else min(hold_end + margin_s, end_bound)
+            )
+            if hi < lo:
+                continue
+            first = max(0, int(round(lo * fps)))
+            last = int(round(hi * fps)) + 1
+            if total > 0:
+                last = min(total, last)
+            if first < last:
+                raw_ranges.append((first, last))
+
+        events: list[RedLightEvent] = []
+        for first, last in _merge_frame_ranges(raw_ranges):
+            events.extend(_onsets_in_range(cap, fps, first, last, min_gap_s))
+    finally:
+        cap.release()
     return sorted(events, key=lambda e: e.onset_s)
 
 

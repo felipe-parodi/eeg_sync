@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
+import numpy as np
 import pandas as pd
+
+TIMESTAMP_MATCH_TOLERANCE_S = 0.02
+DEFAULT_FALLBACK_FPS = 5.0
 
 COCO17_EDGES: Tuple[Tuple[int, int], ...] = (
     (0, 1),
@@ -46,7 +53,7 @@ class VisualizationConfig:
     output_video: str
     input_json: str = "intermediate/inference_raw.json"
     frames_dir: str = "frames"
-    output_fps: float = 12.0
+    output_fps: Optional[float] = None
     # Draw every keypoint by default. Smoothing/interpolation has already
     # updated positions, and filled keypoints are flagged and drawn muted, so
     # gating on the (stale) detector confidence would needlessly hide joints.
@@ -80,6 +87,145 @@ def _dim_color(color: Tuple[int, int, int]) -> Tuple[int, int, int]:
     return tuple(int(0.4 * channel + 0.6 * 170) for channel in color)
 
 
+def _keypoint_name_to_index(name: str) -> Optional[int]:
+    """Parse ``kp_NNN`` into its 0-based COCO keypoint index, else None."""
+    if isinstance(name, str) and name.startswith("kp_"):
+        try:
+            idx = int(name[3:])
+            return idx if idx >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_output_fps(frames_dir: Path, configured_fps: Optional[float]) -> float:
+    """Resolve output FPS from explicit config, extraction_info.json, or fallback."""
+    if (
+        configured_fps is not None
+        and math.isfinite(configured_fps)
+        and configured_fps > 0
+    ):
+        return float(configured_fps)
+    info_path = frames_dir / "extraction_info.json"
+    if info_path.is_file():
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            for key in ("achieved_fps", "target_fps", "fps"):
+                val = info.get(key)
+                if val is not None:
+                    fps = float(val)
+                    if math.isfinite(fps) and fps > 0:
+                        return fps
+        except Exception:
+            pass
+    index_path = frames_dir / "frame_index.csv"
+    if index_path.is_file():
+        try:
+            index = pd.read_csv(index_path)
+            if "timestamp_s" in index.columns and len(index) > 1:
+                ts = np.unique(index["timestamp_s"].to_numpy(dtype=float))
+                diffs = np.diff(ts)
+                diffs = diffs[diffs > 1e-6]
+                if diffs.size > 0:
+                    fps = 1.0 / float(np.median(diffs))
+                    if math.isfinite(fps) and fps > 0:
+                        return fps
+        except Exception:
+            pass
+    return DEFAULT_FALLBACK_FPS
+
+
+class _VideoFrameWriter:
+    """Write BGR frames to H.264 MP4 via ffmpeg, falling back to OpenCV mp4v."""
+
+    def __init__(self, output_path: Path, width: int, height: int, fps: float) -> None:
+        self.output_path = output_path
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._cv_writer: Optional[Any] = None
+        self.codec = "mp4v"
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is not None:
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                f"{fps:.6f}",
+                "-i",
+                "-",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(output_path),
+            ]
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                self.codec = "libx264"
+                return
+            except OSError:
+                self._proc = None
+
+        writer = cv2.VideoWriter(
+            str(output_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height),
+        )
+        if not writer.isOpened():
+            raise RuntimeError(f"Failed to open video writer at: {output_path}")
+        self._cv_writer = writer
+
+    def write(self, image: np.ndarray) -> None:
+        if self._proc is not None and self._proc.stdin is not None:
+            self._proc.stdin.write(np.ascontiguousarray(image).tobytes())
+        elif self._cv_writer is not None:
+            self._cv_writer.write(image)
+
+    def close(self) -> None:
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            if proc.stderr is not None:
+                proc.stderr.close()
+            rc = proc.wait()
+            if rc != 0:
+                msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"ffmpeg failed writing {self.output_path} (exit {rc}): {msg}"
+                )
+        if self._cv_writer is not None:
+            self._cv_writer.release()
+            self._cv_writer = None
+
+
 def _draw_person(
     image,
     person: Dict[str, object],
@@ -92,19 +238,21 @@ def _draw_person(
 
     bbox = person.get("bbox_xyxy", [])
     if draw_bbox and isinstance(bbox, Sequence) and len(bbox) >= 4:
-        x1, y1, x2, y2 = [int(float(value)) for value in bbox[:4]]
-        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
-        label = f"{track_label} id={track_id}"
-        cv2.putText(
-            image,
-            label,
-            (x1, max(20, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            color,
-            2,
-            cv2.LINE_AA,
-        )
+        vals = [float(value) for value in bbox[:4]]
+        if all(math.isfinite(v) for v in vals):
+            x1, y1, x2, y2 = [int(v) for v in vals]
+            cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+            label = f"{track_label} id={track_id}"
+            cv2.putText(
+                image,
+                label,
+                (x1, max(20, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
 
     keypoints = person.get("keypoints_3d", [])
     # Each parsed point is (x, y, conf, filled). ``filled`` marks a keypoint
@@ -113,14 +261,19 @@ def _draw_person(
     # shown while observed vs filled stays distinguishable.
     parsed_points: List[Optional[Tuple[int, int, float, bool]]] = []
     for keypoint in keypoints:
-        if not isinstance(keypoint, Sequence) or len(keypoint) < 2:
+        if keypoint is None or not isinstance(keypoint, Sequence) or len(keypoint) < 2:
             parsed_points.append(None)
             continue
-        x = int(float(keypoint[0]))
-        y = int(float(keypoint[1]))
+        fx = float(keypoint[0])
+        fy = float(keypoint[1])
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            parsed_points.append(None)
+            continue
         conf = float(keypoint[3]) if len(keypoint) >= 4 else 1.0
+        if not math.isfinite(conf):
+            conf = 0.0
         filled = bool(keypoint[4]) if len(keypoint) >= 5 else False
-        parsed_points.append((x, y, conf, filled))
+        parsed_points.append((int(fx), int(fy), conf, filled))
 
     for edge_start, edge_end in COCO17_EDGES:
         if edge_start >= len(parsed_points) or edge_end >= len(parsed_points):
@@ -180,14 +333,12 @@ def _load_frames_from_csv(
     ``start_s``/``end_s`` limit the work to one clip: a portal overlay renders
     30 s, and building entries for a whole session made each clip take ~9 s.
     """
-    import numpy as np
-
     pose_df = pd.read_csv(pose_path)
     tracks_df = pd.read_csv(tracks_path)
-    # Nearest-timestamp matching looks at most 0.5 s away, so CSV rows further
-    # than that outside the window can never be used.
-    lo = -np.inf if start_s is None else start_s - 0.5
-    hi = np.inf if end_s is None else end_s + 0.5
+    # Nearest-timestamp matching looks at most TIMESTAMP_MATCH_TOLERANCE_S away,
+    # so CSV rows further than that outside the window can never be used.
+    lo = -np.inf if start_s is None else start_s - TIMESTAMP_MATCH_TOLERANCE_S
+    hi = np.inf if end_s is None else end_s + TIMESTAMP_MATCH_TOLERANCE_S
     pose_df = pose_df[(pose_df["timestamp_s"] >= lo) & (pose_df["timestamp_s"] <= hi)]
     tracks_df = tracks_df[
         (tracks_df["timestamp_s"] >= lo) & (tracks_df["timestamp_s"] <= hi)
@@ -229,32 +380,46 @@ def _load_frames_from_csv(
     for img_ts, img_name, real_fidx in zip(
         frame_timestamps, frame_image_names, frame_real_indices
     ):
-        # A frame with nobody tracked within 0.5 s is still rendered, raw,
-        # so the check clip shows the gap (and a window where nobody was
-        # tracked at all still yields a clip instead of an error).
+        # A frame with nobody tracked within TIMESTAMP_MATCH_TOLERANCE_S is
+        # still rendered raw so the check clip shows the gap honestly instead
+        # of smearing a stale skeleton across dropouts.
         persons: List[Dict[str, object]] = []
         if len(csv_ts_array):
             nearest_idx = int(np.argmin(np.abs(csv_ts_array - img_ts)))
             nearest_ts = csv_ts_array[nearest_idx]
-            near = abs(nearest_ts - img_ts) <= 0.5
+            near = abs(nearest_ts - img_ts) <= TIMESTAMP_MATCH_TOLERANCE_S
         else:
             near = False
         t_rows = tracks_by_ts[nearest_ts] if near else tracks_df.iloc[0:0]
         p_rows = pose_by_ts.get(nearest_ts, pose_df.iloc[0:0]) if near else None
         for _, t_row in t_rows.iterrows():
             tid = int(t_row["track_id"])
-            person_pose = p_rows[p_rows["track_id"] == tid].sort_values("keypoint_name")
+            person_pose = p_rows[p_rows["track_id"] == tid]
             has_interp = "interpolated" in person_pose.columns
-            keypoints_3d = [
-                [
-                    float(r["x_m"]),
-                    float(r["y_m"]),
-                    float(r["z_m"]),
-                    float(r["keypoint_confidence"]),
-                    bool(r["interpolated"]) if has_interp else False,
+            keypoints_3d: List[Optional[List[object]]] = [None] * 17
+            for r in person_pose.itertuples(index=False):
+                kp_idx = _keypoint_name_to_index(str(r.keypoint_name))
+                if kp_idx is None:
+                    continue
+                x_val = float(r.x_m)
+                y_val = float(r.y_m)
+                z_val = float(r.z_m)
+                conf_val = float(r.keypoint_confidence)
+                if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                    continue
+                if not math.isfinite(z_val):
+                    z_val = 0.0
+                if not math.isfinite(conf_val):
+                    conf_val = 0.0
+                if kp_idx >= len(keypoints_3d):
+                    keypoints_3d.extend([None] * (kp_idx - len(keypoints_3d) + 1))
+                keypoints_3d[kp_idx] = [
+                    x_val,
+                    y_val,
+                    z_val,
+                    conf_val,
+                    bool(r.interpolated) if has_interp else False,
                 ]
-                for _, r in person_pose.iterrows()
-            ]
             persons.append(
                 {
                     "track_id": tid,
@@ -336,76 +501,73 @@ def render_pose_track_video(config: VisualizationConfig) -> Dict[str, object]:
             f"Could not load first frame image: {frames_dir / str(first_image_name)}"
         )
     height, width = first_image.shape[:2]
+    output_fps = _resolve_output_fps(frames_dir, config.output_fps)
 
-    writer = cv2.VideoWriter(
-        str(output_path),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        config.output_fps,
-        (width, height),
-    )
-    if not writer.isOpened():
-        raise RuntimeError(f"Failed to open video writer at: {output_path}")
+    writer = _VideoFrameWriter(output_path, width, height, output_fps)
 
     rendered = 0
     skipped = 0
-    for frame_entry in frames:
-        image_name = frame_entry.get("image_name")
-        frame_path = frames_dir / str(image_name)
-        image = cv2.imread(str(frame_path))
-        if image is None:
-            skipped += 1
-            continue
+    try:
+        for frame_entry in frames:
+            image_name = frame_entry.get("image_name")
+            frame_path = frames_dir / str(image_name)
+            image = cv2.imread(str(frame_path))
+            if image is None:
+                skipped += 1
+                continue
 
-        for person in frame_entry.get("persons", []):
-            _draw_person(
-                image=image,
-                person=person,
-                keypoint_conf_thresh=config.keypoint_conf_thresh,
-                draw_bbox=config.draw_bbox,
+            for person in frame_entry.get("persons", []):
+                _draw_person(
+                    image=image,
+                    person=person,
+                    keypoint_conf_thresh=config.keypoint_conf_thresh,
+                    draw_bbox=config.draw_bbox,
+                )
+
+            # Build overlay text with actual timestamp when available.
+            ts = frame_entry.get("timestamp_s")
+            real_fidx = frame_entry.get("real_frame_idx")
+            if ts is not None:
+                mins = int(float(ts) // 60)
+                secs = float(ts) % 60
+                ts_str = f"{mins}:{secs:04.1f}"
+            else:
+                ts_str = None
+
+            if ts_str and real_fidx is not None:
+                info = f"{ts_str} (frame {real_fidx}) {image_name}"
+            else:
+                info = f"frame={frame_entry.get('frame_idx', '?')} {image_name}"
+
+            if config.block_name:
+                info = f"[{config.block_name}] {info}"
+
+            cv2.putText(
+                image,
+                info,
+                (20, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
             )
+            writer.write(image)
+            rendered += 1
 
-        # Build overlay text with actual timestamp when available.
-        ts = frame_entry.get("timestamp_s")
-        real_fidx = frame_entry.get("real_frame_idx")
-        if ts is not None:
-            mins = int(float(ts) // 60)
-            secs = float(ts) % 60
-            ts_str = f"{mins}:{secs:04.1f}"
-        else:
-            ts_str = None
+            if rendered % 200 == 0:
+                print(f"[video-visualize] rendered {rendered} frames")
+    finally:
+        writer.close()
 
-        if ts_str and real_fidx is not None:
-            info = f"{ts_str} (frame {real_fidx}) {image_name}"
-        else:
-            info = f"frame={frame_entry.get('frame_idx', '?')} {image_name}"
-
-        if config.block_name:
-            info = f"[{config.block_name}] {info}"
-
-        cv2.putText(
-            image,
-            info,
-            (20, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        writer.write(image)
-        rendered += 1
-
-        if rendered % 200 == 0:
-            print(f"[video-visualize] rendered {rendered} frames")
-
-    writer.release()
     summary = {
         "camera_dir": str(camera_dir),
         "source": source_label,
         "output_video": str(output_path),
         "rendered_frames": rendered,
         "skipped_frames": skipped,
-        "output_fps": config.output_fps,
+        "output_fps": output_fps,
+        "codec": writer.codec,
     }
     return summary
 
@@ -421,7 +583,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--input-json", default="intermediate/inference_raw.json", type=str
     )
     parser.add_argument("--frames-dir", default="frames", type=str)
-    parser.add_argument("--output-fps", default=12.0, type=float)
+    parser.add_argument(
+        "--output-fps",
+        default=None,
+        type=float,
+        help="Output video FPS (default: read from frames/extraction_info.json or 5.0).",
+    )
     parser.add_argument("--keypoint-conf-thresh", default=0.0, type=float)
     parser.add_argument("--max-frames", default=None, type=int)
     parser.add_argument("--start-frame", default=0, type=int)

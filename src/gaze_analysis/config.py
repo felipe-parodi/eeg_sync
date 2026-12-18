@@ -32,6 +32,15 @@ class SessionBlock:
 
 
 @dataclass
+class ExclusionWindow:
+    """A time window to exclude (for example when an extra person enters)."""
+
+    start_s: float
+    end_s: float
+    reason: str = ""
+
+
+@dataclass
 class SessionConfig:
     """Top-level configuration for a gaze analysis session.
 
@@ -45,6 +54,10 @@ class SessionConfig:
         session_blocks: Labeled time windows for analysis (all cameras).
         session_blocks_by_camera: Per-camera windows on each camera's own
             clock. When present, they take precedence over session_blocks.
+        input_blocks_by_camera: Original unsplit per-camera task windows
+            before extra-person exclusions were cut out (optional).
+        extra_person_windows_by_camera: Per-camera time windows excluded
+            because an extra person was visible (optional).
     """
 
     session_id: str
@@ -55,6 +68,10 @@ class SessionConfig:
     camera_mappings: List[CameraPersonMapping] = field(default_factory=list)
     session_blocks: List[SessionBlock] = field(default_factory=list)
     session_blocks_by_camera: Dict[str, List[SessionBlock]] = field(
+        default_factory=dict
+    )
+    input_blocks_by_camera: Dict[str, List[SessionBlock]] = field(default_factory=dict)
+    extra_person_windows_by_camera: Dict[str, List[ExclusionWindow]] = field(
         default_factory=dict
     )
 
@@ -70,11 +87,23 @@ class SessionConfig:
         """
         return self.session_blocks_by_camera.get(camera_id, self.session_blocks)
 
-    def get_session_block(self, name: str) -> SessionBlock:
+    def input_blocks_for_camera(self, camera_id: str) -> List[SessionBlock]:
+        """Return the original unsplit task blocks for one camera, if stored."""
+        return self.input_blocks_by_camera.get(camera_id, [])
+
+    def extra_person_windows_for_camera(self, camera_id: str) -> List[ExclusionWindow]:
+        """Return extra-person exclusion windows for one camera, if stored."""
+        return self.extra_person_windows_by_camera.get(camera_id, [])
+
+    def get_session_block(
+        self, name: str, camera_id: Optional[str] = None
+    ) -> SessionBlock:
         """Return the session block with the given name.
 
         Args:
             name: Block name (e.g. "grocery_free_play").
+            camera_id: Optional camera identifier. When provided, look up the
+                block on that camera's clock first via ``blocks_for_camera``.
 
         Returns:
             The matching SessionBlock.
@@ -82,10 +111,15 @@ class SessionConfig:
         Raises:
             KeyError: If no block exists with that name.
         """
-        for block in self.session_blocks:
+        blocks = (
+            self.blocks_for_camera(camera_id)
+            if camera_id is not None
+            else self.session_blocks
+        )
+        for block in blocks:
             if block.name == name:
                 return block
-        available = [b.name for b in self.session_blocks]
+        available = [b.name for b in blocks]
         raise KeyError(f"No session block named '{name}'. Available: {available}")
 
     def get_camera_mapping(self, camera_id: str) -> CameraPersonMapping:
@@ -134,6 +168,32 @@ def _validate_raw(data: Dict[str, Any]) -> None:
                 f"start_s ({block['start_s']}) must be <= end_s ({block['end_s']})"
             )
 
+    for camera_id, blocks in (data.get("session_blocks_by_camera") or {}).items():
+        for block in blocks:
+            if block.get("start_s", 0) > block.get("end_s", 0):
+                raise ValueError(
+                    f"Block '{block.get('name', '?')}' ({camera_id}): "
+                    f"start_s ({block['start_s']}) must be <= end_s ({block['end_s']})"
+                )
+
+    for camera_id, blocks in (data.get("input_blocks_by_camera") or {}).items():
+        for block in blocks:
+            if block.get("start_s", 0) > block.get("end_s", 0):
+                raise ValueError(
+                    f"Input block '{block.get('name', '?')}' ({camera_id}): "
+                    f"start_s ({block['start_s']}) must be <= end_s ({block['end_s']})"
+                )
+
+    for camera_id, windows in (
+        data.get("extra_person_windows_by_camera") or {}
+    ).items():
+        for window in windows:
+            if window.get("start_s", 0) > window.get("end_s", 0):
+                raise ValueError(
+                    f"Extra-person window ({camera_id}): "
+                    f"start_s ({window['start_s']}) must be <= end_s ({window['end_s']})"
+                )
+
 
 def load_session_config(path: Path | str) -> SessionConfig:
     """Load and validate a session config from a JSON file.
@@ -175,10 +235,30 @@ def load_session_config(path: Path | str) -> SessionConfig:
             for b in raw
         ]
 
+    def _exclusions(raw: List[Dict[str, Any]]) -> List[ExclusionWindow]:
+        return [
+            ExclusionWindow(
+                start_s=float(w["start_s"]),
+                end_s=float(w["end_s"]),
+                reason=str(w.get("reason", "")),
+            )
+            for w in raw
+        ]
+
     session_blocks = _blocks(data.get("session_blocks", []))
     session_blocks_by_camera = {
         camera_id: _blocks(blocks)
         for camera_id, blocks in (data.get("session_blocks_by_camera") or {}).items()
+    }
+    input_blocks_by_camera = {
+        camera_id: _blocks(blocks)
+        for camera_id, blocks in (data.get("input_blocks_by_camera") or {}).items()
+    }
+    extra_person_windows_by_camera = {
+        camera_id: _exclusions(windows)
+        for camera_id, windows in (
+            data.get("extra_person_windows_by_camera") or {}
+        ).items()
     }
 
     return SessionConfig(
@@ -190,6 +270,8 @@ def load_session_config(path: Path | str) -> SessionConfig:
         camera_mappings=camera_mappings,
         session_blocks=session_blocks,
         session_blocks_by_camera=session_blocks_by_camera,
+        input_blocks_by_camera=input_blocks_by_camera,
+        extra_person_windows_by_camera=extra_person_windows_by_camera,
     )
 
 
@@ -229,6 +311,7 @@ def resolve_time_range(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
     time_block: Optional[str] = None,
+    camera_id: Optional[str] = None,
 ) -> Tuple[float, float]:
     """Resolve CLI time-range arguments into a (start_s, end_s) pair.
 
@@ -240,6 +323,8 @@ def resolve_time_range(
         start_s: Explicit start time in seconds (None = session start).
         end_s: Explicit end time in seconds (None = session end).
         time_block: Named session block whose range to use.
+        camera_id: Optional camera identifier so per-camera block clocks are
+            used when available.
 
     Returns:
         (start_s, end_s) tuple.
@@ -248,7 +333,7 @@ def resolve_time_range(
         KeyError: If time_block name is not found in session_config.
     """
     if time_block is not None:
-        block = session_config.get_session_block(time_block)
+        block = session_config.get_session_block(time_block, camera_id=camera_id)
         return (block.start_s, block.end_s)
 
     return (

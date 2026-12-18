@@ -47,8 +47,13 @@ TASK_COLUMNS = (
 )
 CAMERA_TO_ID = {"SHORT": "camera_a", "TALL": "camera_b"}
 
-_MMSS = re.compile(r"(\d{1,2}):(\d{2})")
-_RANGE = re.compile(r"(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})")
+_HHMMSS = re.compile(r"(\d+):(\d{2}):(\d{2})")
+_MMSS = re.compile(r"(\d+):(\d{2})")
+_RANGE = re.compile(r"(\d+:\d{2}(?::\d{2})?)\s*[-–]\s*(\d+:\d{2}(?::\d{2})?)")
+_EXTRA_PERSON_KW = re.compile(
+    r"\b(?:extra\s+person|experimenters?|ras?|3rd\s+person|third\s+person)\b",
+    re.IGNORECASE,
+)
 
 # Manual exclusions that are not encoded as "Extra Person" ranges. The 1018 pair
 # left to re-fit the EEG headband mid-Grocery; those frames have 0-1 people, so
@@ -60,14 +65,22 @@ MANUAL_EXCLUSIONS: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {
 
 
 def parse_mmss(value: object) -> Optional[float]:
-    """Return seconds for the first ``MM:SS`` found in ``value``, else None.
+    """Return seconds for the first ``HH:MM:SS`` or ``MM:SS`` found in ``value``.
 
     Tolerates trailing prose so cells like ``"22:52 video ends"`` parse to the
     embedded time. Returns None for empty cells or cells with no time.
     """
     if value is None:
         return None
-    match = _MMSS.search(str(value))
+    text = str(value)
+    match_hms = _HHMMSS.search(text)
+    if match_hms is not None:
+        return (
+            int(match_hms.group(1)) * 3600
+            + int(match_hms.group(2)) * 60
+            + int(match_hms.group(3))
+        )
+    match = _MMSS.search(text)
     if match is None:
         return None
     return int(match.group(1)) * 60 + int(match.group(2))
@@ -158,8 +171,8 @@ def subtract_exclusions(
 
 
 def extra_person_exclusions(notes: str) -> List[Exclusion]:
-    """Parse explicit ``Extra Person MM:SS-MM:SS`` ranges from a NOTES cell."""
-    if "extra person" not in notes.lower():
+    """Parse explicit extra-person / experimenter / RA time ranges from NOTES."""
+    if not _EXTRA_PERSON_KW.search(notes):
         return []
     out: List[Exclusion] = []
     for start_text, end_text in _RANGE.findall(notes):
@@ -172,7 +185,9 @@ def extra_person_exclusions(notes: str) -> List[Exclusion]:
 def _build_windows(row: Dict[str, object]) -> List[TimeWindow]:
     """Build task windows for a row, recovering a missing end from the note."""
     notes = str(row.get("notes") or "")
-    note_cut = parse_mmss(notes)  # first MM:SS in the note (the cut time)
+    # Strip explicit time ranges (e.g. exclusion windows) before looking for a
+    # single cutoff timestamp so an exclusion start is not mistaken for a cut.
+    note_cut = parse_mmss(_RANGE.sub(" ", notes))
     windows: List[TimeWindow] = []
     for name, start_key, end_key in TASK_COLUMNS:
         start_s = parse_mmss(row.get(start_key))
@@ -246,7 +261,12 @@ def read_xlsx_rows(
     )
     out: List[Dict[str, object]] = []
     for values in rows[1:]:  # skip header
-        out.append({key: values[index] for index, key in enumerate(keys)})
+        out.append(
+            {
+                key: values[index] if index < len(values) else None
+                for index, key in enumerate(keys)
+            }
+        )
     return out
 
 

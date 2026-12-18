@@ -48,6 +48,7 @@ class DetCache:
     embeddings: np.ndarray
     image_size: tuple[int, int]
     clutter_scores: np.ndarray | None = None
+    window_names: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -73,25 +74,35 @@ class DetCache:
         }
         if self.clutter_scores is not None:
             payload["clutter_scores"] = self.clutter_scores
+        if self.window_names is not None:
+            payload["window_names"] = np.asarray(self.window_names, dtype=str)
         np.savez_compressed(path, **payload)
 
     @classmethod
     def load(cls, path: Path) -> DetCache:
         """Load a cache written by :meth:`save`."""
-        data = np.load(path)
-        width, height = (int(v) for v in data["image_size"])
-        clutter = data["clutter_scores"] if "clutter_scores" in data else None
-        return cls(
-            frame_idx=data["frame_idx"],
-            timestamp_s=data["timestamp_s"],
-            offsets=data["offsets"],
-            boxes=data["boxes"],
-            conf=data["conf"],
-            keypoints=data["keypoints"],
-            embeddings=data["embeddings"],
-            image_size=(width, height),
-            clutter_scores=clutter,
-        )
+        with np.load(path, allow_pickle=False) as data:
+            width, height = (int(v) for v in data["image_size"])
+            clutter = (
+                data["clutter_scores"] if "clutter_scores" in data.files else None
+            )
+            window_names = (
+                data["window_names"].astype(str)
+                if "window_names" in data.files
+                else None
+            )
+            return cls(
+                frame_idx=data["frame_idx"],
+                timestamp_s=data["timestamp_s"],
+                offsets=data["offsets"],
+                boxes=data["boxes"],
+                conf=data["conf"],
+                keypoints=data["keypoints"],
+                embeddings=data["embeddings"],
+                image_size=(width, height),
+                clutter_scores=clutter,
+                window_names=window_names,
+            )
 
     def to_frames(self, conf_min: float = 0.0) -> list:
         """Convert to per-frame ``offline_assoc.FrameDetections``.
@@ -113,6 +124,11 @@ class DetCache:
             clutter_slice = (
                 self.clutter_scores[keep] if self.clutter_scores is not None else None
             )
+            wname = (
+                str(self.window_names[i])
+                if self.window_names is not None and i < len(self.window_names)
+                else None
+            )
             frames.append(
                 FrameDetections(
                     frame_idx=int(self.frame_idx[i]),
@@ -122,6 +138,7 @@ class DetCache:
                     keypoints=self.keypoints[keep],
                     embeddings=self.embeddings[keep],
                     clutter_scores=clutter_slice,
+                    window_name=wname,
                 )
             )
         return frames
@@ -169,7 +186,7 @@ def batch_reid_features(
             reid.forward(reid.inference_preprocess(batch))
         )
     feats = np.asarray(feats, dtype=np.float32)
-    return feats / np.linalg.norm(feats, axis=-1, keepdims=True)
+    return feats / np.maximum(np.linalg.norm(feats, axis=-1, keepdims=True), 1e-12)
 
 
 VALID_REID_MODELS = ("osnet", "siglip2", "hybrid")
@@ -190,6 +207,7 @@ def build_detection_cache(
     siglip2_model: str | Path = "google/siglip2-base-patch16-naflex",
     siglip2_clutter_gate: bool = False,
     clutter_bank_thr: float = 0.25,
+    window_names: Sequence[str] | None = None,
 ) -> DetCache:
     """Run the pose model and ReID on frames and cache every detection.
 
@@ -202,7 +220,7 @@ def build_detection_cache(
         imgsz: Inference size.
         batch_size: Frames per model call.
         device: Torch device (``cuda:0``, ``cpu``, ...).
-        half: Use half precision (ignored on CPU).
+        half: Use half precision (CUDA only).
         progress: Print a progress line every ~10% of frames.
         reid_model: Opt-in ReID backend: ``"osnet"`` (default), ``"siglip2"``,
             or ``"hybrid"`` (L2-concat of OSNet + SigLIP 2).
@@ -210,6 +228,7 @@ def build_detection_cache(
         siglip2_clutter_gate: When True, compute and store SigLIP 2 4-negative
             prompt clutter bank probabilities (``p_person_bank``) per detection.
         clutter_bank_thr: Clutter probability threshold for SigLIP 2 backend.
+        window_names: Optional per-frame analysis window name.
 
     Returns:
         The populated detection cache.
@@ -222,8 +241,7 @@ def build_detection_cache(
     import cv2
     from ultralytics import YOLO
 
-    on_cpu = str(device).startswith("cpu")
-    use_half = half and not on_cpu
+    use_half = half and str(device).startswith("cuda")
     model = YOLO(resolve_weights(model_path))
 
     reid: Any = None
@@ -272,53 +290,66 @@ def build_detection_cache(
     image_size = (0, 0)
     chunks = [paths[s : s + batch_size] for s in range(0, len(paths), batch_size)]
     pool = ThreadPoolExecutor(max_workers=8)
+    reid_pool = ThreadPoolExecutor(max_workers=1)
+
+    def _read_one(path: Path) -> np.ndarray:
+        img = cv2.imread(str(path))
+        if img is None:
+            raise RuntimeError(f"Failed to read frame image: {path}")
+        return img
 
     def _read(chunk: list[Path]) -> list[np.ndarray]:
-        return list(pool.map(lambda p: cv2.imread(str(p)), chunk))
+        return list(pool.map(_read_one, chunk))
 
-    pending = pool.submit(_read, chunks[0]) if chunks else None
-    reid_pool = ThreadPoolExecutor(max_workers=1)
-    step = max(1, len(chunks) // 10)
-    for n in range(len(chunks)):
-        images = pending.result()
-        if n + 1 < len(chunks):
-            pending = pool.submit(_read, chunks[n + 1])
-        results = model(
-            images,
-            conf=conf,
-            iou=0.7,
-            imgsz=imgsz,
-            device=device,
-            half=use_half,
-            verbose=False,
-            classes=[0],
-        )
-        chunk_boxes = []
-        for image, result in zip(images, results):
-            image_size = (image.shape[1], image.shape[0])
-            b = result.boxes.xyxy.cpu().numpy().astype(np.float32)
-            c = result.boxes.conf.cpu().numpy().astype(np.float32)
-            k = np.concatenate(
-                [
-                    result.keypoints.xy.cpu().numpy(),
-                    result.keypoints.conf.cpu().numpy()[..., None],
-                ],
-                axis=-1,
-            ).astype(np.float32)
-            chunk_boxes.append(b)
-            boxes.append(b)
-            confs.append(c)
-            kpts.append(k.reshape(-1, 17, 3))
-            offsets.append(offsets[-1] + len(b))
-        # ReID runs in a background thread so its CPU-side cropping overlaps
-        # with YOLO on the next batch.
-        embs.append(reid_pool.submit(_compute_batch_reid, images, chunk_boxes))
-        if progress and (n + 1) % step == 0:
-            done = min(len(paths), (n + 1) * batch_size)
-            print(f"[detect] {done}/{len(paths)} frames", flush=True)
-    reid_results = [future.result() for future in embs]
-    reid_pool.shutdown()
-    pool.shutdown()
+    reid_results: list[tuple[np.ndarray, np.ndarray | None]] = []
+    try:
+        pending = pool.submit(_read, chunks[0]) if chunks else None
+        pending_reid = None
+        step = max(1, len(chunks) // 10)
+        for n in range(len(chunks)):
+            images = pending.result()
+            if n + 1 < len(chunks):
+                pending = pool.submit(_read, chunks[n + 1])
+            results = model(
+                images,
+                conf=conf,
+                iou=0.7,
+                imgsz=imgsz,
+                device=device,
+                half=use_half,
+                verbose=False,
+                classes=[0],
+            )
+            chunk_boxes = []
+            for image, result in zip(images, results):
+                image_size = (image.shape[1], image.shape[0])
+                b = result.boxes.xyxy.cpu().numpy().astype(np.float32)
+                c = result.boxes.conf.cpu().numpy().astype(np.float32)
+                kxy = result.keypoints.xy.cpu().numpy()
+                kconf = (
+                    result.keypoints.conf.cpu().numpy()
+                    if result.keypoints.conf is not None
+                    else np.ones(kxy.shape[:2], dtype=np.float32)
+                )
+                k = np.concatenate([kxy, kconf[..., None]], axis=-1).astype(np.float32)
+                chunk_boxes.append(b)
+                boxes.append(b)
+                confs.append(c)
+                kpts.append(k.reshape(-1, 17, 3))
+                offsets.append(offsets[-1] + len(b))
+            # Bound in-flight ReID futures to 1 so uncompressed BGR batches
+            # cannot pile up in RAM when CPU cropping lags YOLO.
+            if pending_reid is not None:
+                reid_results.append(pending_reid.result())
+            pending_reid = reid_pool.submit(_compute_batch_reid, images, chunk_boxes)
+            if progress and (n + 1) % step == 0:
+                done = min(len(paths), (n + 1) * batch_size)
+                print(f"[detect] {done}/{len(paths)} frames", flush=True)
+        if pending_reid is not None:
+            reid_results.append(pending_reid.result())
+    finally:
+        reid_pool.shutdown(wait=True)
+        pool.shutdown(wait=True)
     emb_arrays = [pair[0] for pair in reid_results]
     clutter_arrays = [pair[1] for pair in reid_results if pair[1] is not None]
     dim = max((e.shape[1] for e in emb_arrays if e.size), default=512)
@@ -343,6 +374,11 @@ def build_detection_cache(
         ),
         image_size=image_size,
         clutter_scores=clutter_scores,
+        window_names=(
+            np.asarray(list(window_names), dtype=str)
+            if window_names is not None
+            else None
+        ),
     )
 
 
@@ -400,6 +436,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         device = resolve_device(device)
     if device == "cuda":
         device = "cuda:0"
+    win_names = (
+        index_df["window_name"].fillna("").astype(str).tolist()
+        if "window_name" in index_df.columns
+        else None
+    )
     cache = build_detection_cache(
         image_paths=[frames_dir / name for name in index_df["image_name"]],
         frame_idx=index_df["frame_idx"].astype(int).tolist(),
@@ -414,6 +455,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         siglip2_model=args.siglip2_model,
         siglip2_clutter_gate=args.siglip2_clutter_gate,
         clutter_bank_thr=args.clutter_bank_thr,
+        window_names=win_names,
     )
     out_path = args.camera_dir / args.output
     cache.save(out_path)
