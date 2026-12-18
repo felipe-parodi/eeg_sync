@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -159,6 +160,8 @@ class AssocConfig:
     static_max_motion: float = 0.03
     fill_max_gap_s: float = 3.0
     fill_iou: float = 0.4
+    siglip2_clutter_gate: bool = False
+    clutter_bank_thr: float = 0.25
 
 
 @dataclass
@@ -171,6 +174,7 @@ class FrameDetections:
     conf: np.ndarray  # (n,)
     keypoints: np.ndarray  # (n, 17, 3)
     embeddings: np.ndarray  # (n, d), L2-normalized
+    clutter_scores: np.ndarray | None = None  # (n,) optional SigLIP 2 P(person_bank)
 
 
 @dataclass
@@ -191,6 +195,7 @@ class Tracklet:
     boxes: list[np.ndarray] = field(default_factory=list)
     confs: list[float] = field(default_factory=list)
     embs: list[np.ndarray] = field(default_factory=list)
+    clutter_scores: list[float] = field(default_factory=list)
     last_t: float = 0.0
 
     def add(
@@ -201,6 +206,7 @@ class Tracklet:
         conf: float,
         emb: np.ndarray,
         t: float,
+        clutter_score: float | None = None,
     ) -> None:
         """Append one detection."""
         self.frames.append(pos)
@@ -208,7 +214,15 @@ class Tracklet:
         self.boxes.append(box)
         self.confs.append(conf)
         self.embs.append(emb)
+        if clutter_score is not None:
+            self.clutter_scores.append(float(clutter_score))
         self.last_t = t
+
+    def median_clutter_score(self) -> float | None:
+        """Median SigLIP 2 ``p_person_bank`` score across detections, or ``None``."""
+        if not self.clutter_scores:
+            return None
+        return float(np.median(self.clutter_scores))
 
     @property
     def weight(self) -> float:
@@ -238,6 +252,7 @@ class Tracklet:
     def split(self, at_pos: int) -> tuple[Tracklet, Tracklet]:
         """Split into frames before ``at_pos`` and frames from ``at_pos`` on."""
         a, b = Tracklet(), Tracklet()
+        has_clutter = len(self.clutter_scores) == len(self.frames)
         for i, pos in enumerate(self.frames):
             target = a if pos < at_pos else b
             target.frames.append(pos)
@@ -245,6 +260,8 @@ class Tracklet:
             target.boxes.append(self.boxes[i])
             target.confs.append(self.confs[i])
             target.embs.append(self.embs[i])
+            if has_clutter:
+                target.clutter_scores.append(self.clutter_scores[i])
         return a, b
 
 
@@ -371,8 +388,19 @@ def build_tracklets(
                     ended.add(r)
                     continue
                 d = int(cand[c])
+                c_score = (
+                    float(frame.clutter_scores[d])
+                    if frame.clutter_scores is not None
+                    else None
+                )
                 active[r].add(
-                    pos, d, frame.boxes[d], float(frame.conf[d]), frame.embeddings[d], t
+                    pos,
+                    d,
+                    frame.boxes[d],
+                    float(frame.conf[d]),
+                    frame.embeddings[d],
+                    t,
+                    clutter_score=c_score,
                 )
                 matched_dets.add(d)
         if ended:
@@ -382,6 +410,11 @@ def build_tracklets(
             if int(d) in matched_dets:
                 continue
             tr = Tracklet()
+            c_score = (
+                float(frame.clutter_scores[int(d)])
+                if frame.clutter_scores is not None
+                else None
+            )
             tr.add(
                 pos,
                 int(d),
@@ -389,6 +422,7 @@ def build_tracklets(
                 float(frame.conf[d]),
                 frame.embeddings[d],
                 t,
+                clutter_score=c_score,
             )
             active.append(tr)
     return finished + active
@@ -605,6 +639,21 @@ def _is_static_false_positive(
     height = float(np.median(boxes[:, 3] - boxes[:, 1]))
     motion = float(np.max(np.std(centers, axis=0))) / max(height, 1.0)
     return motion < cfg.static_max_motion
+
+
+def _is_clutter_tracklet(tr: Tracklet, times: np.ndarray, cfg: AssocConfig) -> bool:
+    """Decide whether a tracklet is background clutter.
+
+    When ``cfg.siglip2_clutter_gate`` is enabled and the tracklet carries
+    SigLIP 2 ``p_person_bank`` scores, rejects crops below ``cfg.clutter_bank_thr``
+    and rescues still-seated humans above it. Otherwise falls back to
+    :func:`_is_static_false_positive`.
+    """
+    if cfg.siglip2_clutter_gate:
+        med = tr.median_clutter_score()
+        if med is not None:
+            return med < cfg.clutter_bank_thr
+    return _is_static_false_positive(tr, times, cfg)
 
 
 SizeModel = tuple[float, float, float, float]  # slope, parent icpt, child icpt, sigma
@@ -830,7 +879,7 @@ def associate_two_people(
         )
     labels = dict(forced) if forced else _seed_without_anchors(tracklets)
 
-    static = np.asarray([_is_static_false_positive(tr, times, cfg) for tr in tracklets])
+    static = np.asarray([_is_clutter_tracklet(tr, times, cfg) for tr in tracklets])
     coverage = np.asarray([_coverage_reward(tr) for tr in tracklets])
     chains: dict[str, list[int]] = {
         r: [k for k, v in forced.items() if v == r] for r in ROLES
@@ -1108,6 +1157,62 @@ def summarize_assignment(assign: pd.DataFrame, n_frames: int, n_anchors: int) ->
     }
 
 
+def _apply_siglip2_to_frames(
+    frames: Sequence[FrameDetections],
+    frames_dir: str | Path,
+    *,
+    reid_model: str = "osnet",
+    siglip2_model: str = "google/siglip2-base-patch16-naflex",
+    clutter_bank_thr: float = 0.25,
+    compute_clutter: bool = False,
+    device: str = "auto",
+) -> None:
+    """Opt-in helper to attach SigLIP 2 embeddings / clutter scores to loaded frames."""
+    import cv2
+
+    from video_inference.device import resolve_device
+    from video_inference.siglip2_reid import SigLIP2Backend, combine_hybrid_embeddings
+
+    fdir = Path(frames_dir)
+    index_path = fdir / "frame_index.csv"
+    if not index_path.exists():
+        raise FileNotFoundError(
+            f"SigLIP 2 scoring requested but frame index is missing: {index_path}"
+        )
+    idx_df = pd.read_csv(index_path)
+    name_by_idx = dict(zip(idx_df["frame_idx"].astype(int), idx_df["image_name"]))
+    resolved = resolve_device(device)
+    if resolved == "cuda":
+        resolved = "cuda:0"
+    backend = SigLIP2Backend(
+        siglip2_model,
+        device=resolved,
+        half=not resolved.startswith("cpu"),
+        clutter_bank_thr=clutter_bank_thr,
+    )
+    pad_frac = 0.10 if compute_clutter else 0.0
+    for frame in frames:
+        if len(frame.boxes) == 0:
+            if compute_clutter:
+                frame.clutter_scores = np.zeros((0,), dtype=np.float32)
+            continue
+        img_name = name_by_idx.get(int(frame.frame_idx))
+        if img_name is None:
+            continue
+        img = cv2.imread(str(fdir / img_name))
+        if img is None:
+            continue
+        scores = backend.score_crops([img], [frame.boxes], pad_frac=pad_frac)
+        if compute_clutter:
+            frame.clutter_scores = scores.p_person_bank
+        if reid_model == "siglip2":
+            frame.embeddings = scores.embeddings
+        elif reid_model == "hybrid":
+            frame.embeddings = combine_hybrid_embeddings(
+                frame.embeddings, scores.embeddings
+            )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Assign parent/child identities from a camera's detection cache.
 
@@ -1140,6 +1245,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--tracks-output", default="tracks_2d_filtered.csv")
     parser.add_argument("--pose-output", default="pose_3d_filtered.csv")
     parser.add_argument("--summary-output", default="two_person_summary.json")
+    parser.add_argument(
+        "--reid-model",
+        choices=("osnet", "siglip2", "hybrid"),
+        default="osnet",
+        help="Opt-in ReID representation (default: osnet from cache).",
+    )
+    parser.add_argument(
+        "--siglip2-clutter-gate",
+        action="store_true",
+        default=False,
+        help="Opt-in SigLIP 2 4-negative clutter bank gate.",
+    )
+    parser.add_argument(
+        "--siglip2-model",
+        default="google/siglip2-base-patch16-naflex",
+        help="Local path or HF ID for SigLIP 2 NaFlex when --reid-model!=osnet or --siglip2-clutter-gate.",
+    )
+    parser.add_argument(
+        "--clutter-bank-thr",
+        type=float,
+        default=0.25,
+        help="SigLIP 2 clutter bank probability threshold (default: 0.25).",
+    )
     args = parser.parse_args(argv)
 
     camera_dir = args.camera_dir
@@ -1151,12 +1279,27 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     cache = DetCache.load(cache_path)
     frames = cache.to_frames()
+    if args.reid_model in ("siglip2", "hybrid") or (
+        args.siglip2_clutter_gate and cache.clutter_scores is None
+    ):
+        _apply_siglip2_to_frames(
+            frames,
+            camera_dir / "frames",
+            reid_model=args.reid_model,
+            siglip2_model=args.siglip2_model,
+            clutter_bank_thr=args.clutter_bank_thr,
+            compute_clutter=args.siglip2_clutter_gate,
+        )
     anchors: list[AnchorBoxes] = []
     if args.anchors_json is not None and args.anchors_json.exists():
         labels = json.loads(args.anchors_json.read_text(encoding="utf-8"))
         tracks = pd.read_csv(camera_dir / args.anchor_tracks)
         anchors = anchors_from_portal_labels(labels, tracks)
-    assign = associate_two_people(frames, anchors, AssocConfig())
+    assoc_cfg = AssocConfig(
+        siglip2_clutter_gate=args.siglip2_clutter_gate,
+        clutter_bank_thr=args.clutter_bank_thr,
+    )
+    assign = associate_two_people(frames, anchors, assoc_cfg)
     tracks_df, pose_df = assignment_to_tables(assign, frames)
     tracks_df.to_csv(camera_dir / args.tracks_output, index=False)
     pose_df.to_csv(camera_dir / args.pose_output, index=False)

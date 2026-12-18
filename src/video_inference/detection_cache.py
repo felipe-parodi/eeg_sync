@@ -47,6 +47,7 @@ class DetCache:
     keypoints: np.ndarray
     embeddings: np.ndarray
     image_size: tuple[int, int]
+    clutter_scores: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -60,23 +61,26 @@ class DetCache:
     def save(self, path: Path) -> None:
         """Save the cache to a compressed ``.npz`` file."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            path,
-            frame_idx=self.frame_idx,
-            timestamp_s=self.timestamp_s,
-            offsets=self.offsets,
-            boxes=self.boxes,
-            conf=self.conf,
-            keypoints=self.keypoints,
-            embeddings=self.embeddings,
-            image_size=np.asarray(self.image_size),
-        )
+        payload: dict[str, Any] = {
+            "frame_idx": self.frame_idx,
+            "timestamp_s": self.timestamp_s,
+            "offsets": self.offsets,
+            "boxes": self.boxes,
+            "conf": self.conf,
+            "keypoints": self.keypoints,
+            "embeddings": self.embeddings,
+            "image_size": np.asarray(self.image_size),
+        }
+        if self.clutter_scores is not None:
+            payload["clutter_scores"] = self.clutter_scores
+        np.savez_compressed(path, **payload)
 
     @classmethod
     def load(cls, path: Path) -> DetCache:
         """Load a cache written by :meth:`save`."""
         data = np.load(path)
         width, height = (int(v) for v in data["image_size"])
+        clutter = data["clutter_scores"] if "clutter_scores" in data else None
         return cls(
             frame_idx=data["frame_idx"],
             timestamp_s=data["timestamp_s"],
@@ -86,6 +90,7 @@ class DetCache:
             keypoints=data["keypoints"],
             embeddings=data["embeddings"],
             image_size=(width, height),
+            clutter_scores=clutter,
         )
 
     def to_frames(self, conf_min: float = 0.0) -> list:
@@ -105,6 +110,9 @@ class DetCache:
             sl = self.frame_dets(i)
             keep = np.arange(sl.start, sl.stop)
             keep = keep[self.conf[keep] >= conf_min]
+            clutter_slice = (
+                self.clutter_scores[keep] if self.clutter_scores is not None else None
+            )
             frames.append(
                 FrameDetections(
                     frame_idx=int(self.frame_idx[i]),
@@ -113,6 +121,7 @@ class DetCache:
                     conf=self.conf[keep],
                     keypoints=self.keypoints[keep],
                     embeddings=self.embeddings[keep],
+                    clutter_scores=clutter_slice,
                 )
             )
         return frames
@@ -163,6 +172,9 @@ def batch_reid_features(
     return feats / np.linalg.norm(feats, axis=-1, keepdims=True)
 
 
+VALID_REID_MODELS = ("osnet", "siglip2", "hybrid")
+
+
 def build_detection_cache(
     image_paths: Sequence[Path],
     frame_idx: Sequence[int],
@@ -174,6 +186,10 @@ def build_detection_cache(
     device: str = "cuda:0",
     half: bool = True,
     progress: bool = False,
+    reid_model: str = "osnet",
+    siglip2_model: str | Path = "google/siglip2-base-patch16-naflex",
+    siglip2_clutter_gate: bool = False,
+    clutter_bank_thr: float = 0.25,
 ) -> DetCache:
     """Run the pose model and ReID on frames and cache every detection.
 
@@ -188,18 +204,67 @@ def build_detection_cache(
         device: Torch device (``cuda:0``, ``cpu``, ...).
         half: Use half precision (ignored on CPU).
         progress: Print a progress line every ~10% of frames.
+        reid_model: Opt-in ReID backend: ``"osnet"`` (default), ``"siglip2"``,
+            or ``"hybrid"`` (L2-concat of OSNet + SigLIP 2).
+        siglip2_model: Local path or HF model ID for SigLIP 2 NaFlex.
+        siglip2_clutter_gate: When True, compute and store SigLIP 2 4-negative
+            prompt clutter bank probabilities (``p_person_bank``) per detection.
+        clutter_bank_thr: Clutter probability threshold for SigLIP 2 backend.
 
     Returns:
         The populated detection cache.
     """
+    if reid_model not in VALID_REID_MODELS:
+        raise ValueError(
+            f"Unsupported reid_model '{reid_model}'. Expected one of {VALID_REID_MODELS}."
+        )
+
     import cv2
-    from boxmot.reid.core.reid import ReID
     from ultralytics import YOLO
 
     on_cpu = str(device).startswith("cpu")
     use_half = half and not on_cpu
     model = YOLO(resolve_weights(model_path))
-    reid = ReID(path=None, device=device, half=use_half).model
+
+    reid: Any = None
+    if reid_model in ("osnet", "hybrid"):
+        from boxmot.reid.core.reid import ReID
+
+        reid = ReID(path=None, device=device, half=use_half).model
+
+    siglip_backend: Any = None
+    if reid_model in ("siglip2", "hybrid") or siglip2_clutter_gate:
+        from video_inference.siglip2_reid import SigLIP2Backend
+
+        siglip_backend = SigLIP2Backend(
+            siglip2_model,
+            device=device,
+            half=use_half,
+            clutter_bank_thr=clutter_bank_thr,
+        )
+
+    def _compute_batch_reid(
+        batch_images: Sequence[np.ndarray], batch_boxes: Sequence[np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        if reid_model == "osnet" and siglip_backend is None:
+            return batch_reid_features(reid, batch_images, batch_boxes), None
+        from video_inference.siglip2_reid import combine_hybrid_embeddings
+
+        sig_scores = siglip_backend.score_crops(
+            batch_images, batch_boxes, pad_frac=0.10 if siglip2_clutter_gate else 0.0
+        )
+        clutter_p = sig_scores.p_person_bank if siglip2_clutter_gate else None
+        if reid_model == "osnet":
+            feats = batch_reid_features(reid, batch_images, batch_boxes)
+            return feats, clutter_p
+        if reid_model == "siglip2":
+            return sig_scores.embeddings, clutter_p
+        osnet_feats = batch_reid_features(reid, batch_images, batch_boxes)
+        if len(osnet_feats) == 0 and len(sig_scores.embeddings) == 0:
+            dim = osnet_feats.shape[1] + sig_scores.embeddings.shape[1]
+            return np.zeros((0, dim), np.float32), clutter_p
+        return combine_hybrid_embeddings(osnet_feats, sig_scores.embeddings), clutter_p
+
     paths = list(image_paths)
 
     offsets = [0]
@@ -247,14 +312,23 @@ def build_detection_cache(
             offsets.append(offsets[-1] + len(b))
         # ReID runs in a background thread so its CPU-side cropping overlaps
         # with YOLO on the next batch.
-        embs.append(reid_pool.submit(batch_reid_features, reid, images, chunk_boxes))
+        embs.append(reid_pool.submit(_compute_batch_reid, images, chunk_boxes))
         if progress and (n + 1) % step == 0:
             done = min(len(paths), (n + 1) * batch_size)
             print(f"[detect] {done}/{len(paths)} frames", flush=True)
-    embs = [future.result() for future in embs]
+    reid_results = [future.result() for future in embs]
     reid_pool.shutdown()
     pool.shutdown()
-    dim = max((e.shape[1] for e in embs if e.size), default=512)
+    emb_arrays = [pair[0] for pair in reid_results]
+    clutter_arrays = [pair[1] for pair in reid_results if pair[1] is not None]
+    dim = max((e.shape[1] for e in emb_arrays if e.size), default=512)
+    clutter_scores: np.ndarray | None = None
+    if siglip2_clutter_gate:
+        clutter_scores = (
+            np.concatenate(clutter_arrays).astype(np.float32)
+            if clutter_arrays
+            else np.zeros(0, np.float32)
+        )
     return DetCache(
         frame_idx=np.asarray(frame_idx),
         timestamp_s=np.asarray(timestamp_s, dtype=float),
@@ -263,9 +337,88 @@ def build_detection_cache(
         conf=np.concatenate(confs) if confs else np.zeros(0, np.float32),
         keypoints=np.concatenate(kpts) if kpts else np.zeros((0, 17, 3), np.float32),
         embeddings=(
-            np.concatenate([e.reshape(-1, dim) for e in embs])
-            if embs
+            np.concatenate([e.reshape(-1, dim) for e in emb_arrays])
+            if emb_arrays
             else np.zeros((0, dim), np.float32)
         ),
         image_size=image_size,
+        clutter_scores=clutter_scores,
     )
+
+
+def build_arg_parser() -> Any:
+    """Build CLI parser for ``python -m video_inference.detection_cache``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Build a per-camera detection cache (detections.npz) with ReID embeddings."
+    )
+    parser.add_argument("--camera-dir", type=Path, required=True)
+    parser.add_argument("--model", default="yolo11l-pose.pt")
+    parser.add_argument("--output", default="intermediate/detections.npz")
+    parser.add_argument("--conf", type=float, default=DEFAULT_CACHE_CONF)
+    parser.add_argument("--imgsz", type=int, default=960)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument(
+        "--reid-model",
+        choices=VALID_REID_MODELS,
+        default="osnet",
+        help="Opt-in ReID backend (default: osnet).",
+    )
+    parser.add_argument(
+        "--siglip2-model",
+        default="google/siglip2-base-patch16-naflex",
+        help="Local path or HF model ID for SigLIP 2 NaFlex.",
+    )
+    parser.add_argument(
+        "--siglip2-clutter-gate",
+        action="store_true",
+        default=False,
+        help="Opt-in: compute and cache SigLIP 2 clutter-bank scores per detection.",
+    )
+    parser.add_argument(
+        "--clutter-bank-thr",
+        type=float,
+        default=0.25,
+        help="SigLIP 2 clutter bank probability threshold (default: 0.25).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entry point for building ``intermediate/detections.npz``."""
+    import pandas as pd
+
+    from video_inference.device import resolve_device
+
+    args = build_arg_parser().parse_args(argv)
+    frames_dir = args.camera_dir / "frames"
+    index_df = pd.read_csv(frames_dir / "frame_index.csv")
+    device = args.device
+    if not str(device).startswith("cuda:"):
+        device = resolve_device(device)
+    if device == "cuda":
+        device = "cuda:0"
+    cache = build_detection_cache(
+        image_paths=[frames_dir / name for name in index_df["image_name"]],
+        frame_idx=index_df["frame_idx"].astype(int).tolist(),
+        timestamp_s=index_df["timestamp_s"].astype(float).tolist(),
+        model_path=args.model,
+        conf=args.conf,
+        imgsz=args.imgsz,
+        batch_size=args.batch_size,
+        device=device,
+        progress=True,
+        reid_model=args.reid_model,
+        siglip2_model=args.siglip2_model,
+        siglip2_clutter_gate=args.siglip2_clutter_gate,
+        clutter_bank_thr=args.clutter_bank_thr,
+    )
+    out_path = args.camera_dir / args.output
+    cache.save(out_path)
+    print(f"[detect-cache] wrote {out_path} ({cache.n_frames} frames)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,642 @@
+"""3D metric depth estimation (DA3METRIC-LARGE) and depth-gated gaze helpers.
+
+Loads ``depth-anything/DA3METRIC-LARGE`` 1:1 into native
+``transformers.DepthAnythingForDepthEstimation`` (zero extra dependencies; all
+402 depth weights map cleanly) using DA3's canonical metric formula
+``Z = (f / 300) * exp(raw)``, plus 3D metric torso distance
+(:func:`compute_torso_distance_3d`) and partner-gaze depth gating
+(:func:`depth_gate_partner_gaze`, default ``delta_z_m=0.20``).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+DEFAULT_DA3_MODEL = "depth-anything/DA3METRIC-LARGE"
+DEFAULT_DA3_INPUT_SIZE: tuple[int, int] = (504, 280)  # (width, height) = 36x20 patches
+DEFAULT_HFOV_DEG = 86.0
+DEFAULT_DEPTH_GATE_DELTA_Z_M = 0.20
+TORSO_KP_INDICES: tuple[int, ...] = (5, 6, 11, 12)
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+# Auxiliary sky-head keys in DA3METRIC-LARGE not used by depth estimation.
+_DA3_IGNORED_PREFIXES = ("model.head.scratch.sky_output_conv2.",)
+# Unused HF parameters in DepthAnythingForDepthEstimation inference.
+_HF_ALLOWED_MISSING = frozenset(
+    {
+        "backbone.embeddings.mask_token",
+        "neck.fusion_stage.layers.0.residual_layer1.convolution1.weight",
+        "neck.fusion_stage.layers.0.residual_layer1.convolution1.bias",
+        "neck.fusion_stage.layers.0.residual_layer1.convolution2.weight",
+        "neck.fusion_stage.layers.0.residual_layer1.convolution2.bias",
+    }
+)
+
+
+@dataclass(frozen=True)
+class TorsoDistance3D:
+    """Metric 3D torso separation between parent and child in one frame.
+
+    Attributes:
+        distance_m: 3D Euclidean torso distance in meters (``nan`` if invalid).
+        parent_xyz_m: Parent 3D torso coordinates ``(X, Y, Z)`` in meters.
+        child_xyz_m: Child 3D torso coordinates ``(X, Y, Z)`` in meters.
+        parent_z_m: Parent torso depth ``Z`` in meters.
+        child_z_m: Child torso depth ``Z`` in meters.
+        delta_z_m: Absolute depth separation ``|Z_parent - Z_child|`` in meters.
+    """
+
+    distance_m: float
+    parent_xyz_m: tuple[float, float, float]
+    child_xyz_m: tuple[float, float, float]
+    parent_z_m: float
+    child_z_m: float
+    delta_z_m: float
+
+
+def focal_px_from_hfov(width_px: float, hfov_deg: float = DEFAULT_HFOV_DEG) -> float:
+    """Compute horizontal pinhole focal length in pixels from image width and HFOV."""
+    if width_px <= 0 or not (0.0 < hfov_deg < 180.0):
+        raise ValueError(
+            f"Expected width_px > 0 and 0 < hfov_deg < 180, got {width_px}, {hfov_deg}."
+        )
+    return float(0.5 * width_px / math.tan(math.radians(hfov_deg) * 0.5))
+
+
+def raw_to_metric_depth(
+    raw_depth: np.ndarray,
+    focal_px: float,
+    *,
+    scale_factor: float = 1.0,
+    clip_raw: tuple[float, float] = (-10.0, 10.0),
+) -> np.ndarray:
+    """Convert DA3METRIC-LARGE raw log-depth to metric meters: ``Z = (f/300) * exp(raw)``.
+
+    Args:
+        raw_depth: Unclipped raw head prediction array.
+        focal_px: Focal length in pixels at the DA3 input width (e.g. ``504``).
+        scale_factor: Optional camera calibration multiplier (e.g. GoPro wide-angle
+            scale factor).
+        clip_raw: Safety clamp on ``raw_depth`` before ``exp`` to avoid overflow.
+
+    Returns:
+        Metric depth map in meters (float32).
+    """
+    raw = np.clip(np.asarray(raw_depth, dtype=np.float32), clip_raw[0], clip_raw[1])
+    coeff = float(scale_factor) * (float(focal_px) / 300.0)
+    return (coeff * np.exp(raw)).astype(np.float32)
+
+
+def sample_depth_patch(
+    depth_map: np.ndarray,
+    x_px: float,
+    y_px: float,
+    *,
+    radius_px: int = 4,
+) -> float:
+    """Sample robust median positive depth in a square patch around ``(x_px, y_px)``."""
+    dmap = np.asarray(depth_map, dtype=np.float32)
+    if (
+        dmap.ndim != 2
+        or dmap.size == 0
+        or not (math.isfinite(x_px) and math.isfinite(y_px))
+    ):
+        return float("nan")
+    img_h, img_w = dmap.shape
+    cx = int(np.clip(round(float(x_px)), 0, img_w - 1))
+    cy = int(np.clip(round(float(y_px)), 0, img_h - 1))
+    rad = max(0, int(radius_px))
+    patch = dmap[
+        max(0, cy - rad) : min(img_h, cy + rad + 1),
+        max(0, cx - rad) : min(img_w, cx + rad + 1),
+    ]
+    valid = patch[np.isfinite(patch) & (patch > 0.0)]
+    if valid.size == 0:
+        return float("nan")
+    return float(np.median(valid))
+
+
+def backproject_pixel_3d(
+    x_px: float,
+    y_px: float,
+    z_m: float,
+    *,
+    fx: float,
+    cx: float,
+    cy: float,
+    fy: float | None = None,
+) -> tuple[float, float, float]:
+    """Back-project pixel ``(x_px, y_px)`` with depth ``z_m`` into camera 3D meters."""
+    if not (
+        math.isfinite(x_px) and math.isfinite(y_px) and math.isfinite(z_m) and z_m > 0.0
+    ):
+        return (float("nan"), float("nan"), float("nan"))
+    fy_val = float(fx if fy is None else fy)
+    x_m = (float(x_px) - float(cx)) * float(z_m) / float(fx)
+    y_m = (float(y_px) - float(cy)) * float(z_m) / fy_val
+    return (float(x_m), float(y_m), float(z_m))
+
+
+def _torso_point_and_depth(
+    depth_map: np.ndarray,
+    kps: np.ndarray | None,
+    box: Sequence[float] | None,
+    *,
+    kp_conf_thr: float,
+    patch_radius_px: int,
+) -> tuple[float, float, float]:
+    """Return ``(u_px, v_px, z_m)`` for one person's torso (keypoints with box fallback)."""
+    pts: list[tuple[float, float]] = []
+    zs: list[float] = []
+    if kps is not None:
+        arr = np.asarray(kps, dtype=np.float64).reshape(-1, 3)
+        for k in TORSO_KP_INDICES:
+            if (
+                k < len(arr)
+                and np.isfinite(arr[k, :2]).all()
+                and arr[k, 2] >= kp_conf_thr
+            ):
+                px, py = float(arr[k, 0]), float(arr[k, 1])
+                pts.append((px, py))
+                z_val = sample_depth_patch(depth_map, px, py, radius_px=patch_radius_px)
+                if math.isfinite(z_val):
+                    zs.append(z_val)
+
+    if pts:
+        u_px = float(np.mean([p[0] for p in pts]))
+        v_px = float(np.mean([p[1] for p in pts]))
+        z_m = (
+            float(np.median(zs))
+            if zs
+            else sample_depth_patch(depth_map, u_px, v_px, radius_px=patch_radius_px)
+        )
+        return u_px, v_px, z_m
+
+    if box is not None and len(box) == 4 and all(math.isfinite(float(v)) for v in box):
+        x1, y1, x2, y2 = (float(v) for v in box)
+        u_px = 0.5 * (x1 + x2)
+        v_px = y1 + 0.45 * (y2 - y1)
+        z_m = sample_depth_patch(depth_map, u_px, v_px, radius_px=patch_radius_px)
+        return u_px, v_px, z_m
+
+    return float("nan"), float("nan"), float("nan")
+
+
+def compute_torso_distance_3d(
+    depth_map: np.ndarray,
+    parent_kps: np.ndarray | None,
+    child_kps: np.ndarray | None,
+    *,
+    parent_box: Sequence[float] | None = None,
+    child_box: Sequence[float] | None = None,
+    fx: float | None = None,
+    fy: float | None = None,
+    cx: float | None = None,
+    cy: float | None = None,
+    hfov_deg: float = DEFAULT_HFOV_DEG,
+    kp_conf_thr: float = 0.25,
+    patch_radius_px: int = 4,
+) -> TorsoDistance3D:
+    """Compute metric 3D torso-to-torso distance (meters) from a metric depth map.
+
+    Samples robust median depth across confident COCO torso keypoints
+    (shoulders 5/6, hips 11/12; falls back to body-box center), back-projects
+    both torsos with pinhole intrinsics, and computes 3D Euclidean distance.
+
+    Args:
+        depth_map: 2D metric depth map ``(H, W)`` in meters.
+        parent_kps: Parent ``(17, 3)`` keypoints ``(x, y, conf)`` in ``depth_map``
+            pixel coordinates, or ``None``.
+        child_kps: Child ``(17, 3)`` keypoints ``(x, y, conf)``, or ``None``.
+        parent_box: Optional fallback ``(x1, y1, x2, y2)`` box for parent.
+        child_box: Optional fallback ``(x1, y1, x2, y2)`` box for child.
+        fx: Horizontal focal length in pixels (inferred from ``hfov_deg`` if omitted).
+        fy: Vertical focal length in pixels (defaults to ``fx``).
+        cx: Principal point X in pixels (defaults to ``W / 2``).
+        cy: Principal point Y in pixels (defaults to ``H / 2``).
+        hfov_deg: Assumed horizontal FOV in degrees when ``fx`` is omitted.
+        kp_conf_thr: Minimum torso keypoint confidence.
+        patch_radius_px: Half-width of median depth sampling patch.
+
+    Returns:
+        :class:`TorsoDistance3D` with metric distance and 3D coordinates.
+    """
+    dmap = np.asarray(depth_map, dtype=np.float32)
+    img_h, img_w = dmap.shape[:2]
+    fx_val = focal_px_from_hfov(img_w, hfov_deg) if fx is None else float(fx)
+    fy_val = fx_val if fy is None else float(fy)
+    cx_val = 0.5 * img_w if cx is None else float(cx)
+    cy_val = 0.5 * img_h if cy is None else float(cy)
+
+    pu, pv, pz = _torso_point_and_depth(
+        dmap,
+        parent_kps,
+        parent_box,
+        kp_conf_thr=kp_conf_thr,
+        patch_radius_px=patch_radius_px,
+    )
+    cu, cv, cz = _torso_point_and_depth(
+        dmap,
+        child_kps,
+        child_box,
+        kp_conf_thr=kp_conf_thr,
+        patch_radius_px=patch_radius_px,
+    )
+
+    p_xyz = backproject_pixel_3d(pu, pv, pz, fx=fx_val, fy=fy_val, cx=cx_val, cy=cy_val)
+    c_xyz = backproject_pixel_3d(cu, cv, cz, fx=fx_val, fy=fy_val, cx=cx_val, cy=cy_val)
+
+    if all(math.isfinite(v) for v in p_xyz) and all(math.isfinite(v) for v in c_xyz):
+        dist = float(
+            math.sqrt(
+                (p_xyz[0] - c_xyz[0]) ** 2
+                + (p_xyz[1] - c_xyz[1]) ** 2
+                + (p_xyz[2] - c_xyz[2]) ** 2
+            )
+        )
+        dz = abs(pz - cz)
+    else:
+        dist = float("nan")
+        dz = float("nan")
+
+    return TorsoDistance3D(
+        distance_m=dist,
+        parent_xyz_m=p_xyz,
+        child_xyz_m=c_xyz,
+        parent_z_m=pz,
+        child_z_m=cz,
+        delta_z_m=dz,
+    )
+
+
+def depth_gate_partner_gaze(
+    is_partner_2d: np.ndarray | Sequence[bool] | bool,
+    z_gaze_m: np.ndarray | Sequence[float] | float,
+    z_partner_m: np.ndarray | Sequence[float] | float,
+    *,
+    delta_z_m: float = DEFAULT_DEPTH_GATE_DELTA_Z_M,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Gate 2D partner-looking hits using metric depth consistency ``|Z_gaze - Z_partner| <= delta_z_m``.
+
+    Eliminates 2D bounding-box false positives where the gaze ray actually lands
+    on a background wall/shelf or foreground object at a different depth than
+    the partner. When either depth sample is missing/NaN or non-positive, the
+    2D prediction passes through conservatively unchanged.
+
+    Args:
+        is_partner_2d: Boolean mask (or scalar) of 2D partner-looking hits.
+        z_gaze_m: Metric depth (meters) at the predicted 2D gaze target.
+        z_partner_m: Metric depth (meters) of the partner (head/torso).
+        delta_z_m: Maximum allowed ``|Z_gaze - Z_partner|`` in meters (default 0.20 m).
+
+    Returns:
+        ``(gated_is_partner, demoted_mask)`` as boolean NumPy arrays.
+    """
+    hit_2d = np.asarray(is_partner_2d, dtype=bool)
+    zg = np.asarray(z_gaze_m, dtype=np.float64)
+    zp = np.asarray(z_partner_m, dtype=np.float64)
+    hit_2d, zg, zp = np.broadcast_arrays(hit_2d, zg, zp)
+
+    valid_z = np.isfinite(zg) & np.isfinite(zp) & (zg > 0.0) & (zp > 0.0)
+    with np.errstate(invalid="ignore"):
+        mismatch = valid_z & (np.abs(zg - zp) > float(delta_z_m))
+    demoted = hit_2d & mismatch
+    gated = hit_2d & ~demoted
+    return gated.astype(bool), demoted.astype(bool)
+
+
+def depth_gate_gaze_labels(
+    labels_2d: Sequence[str],
+    z_gaze_m: Sequence[float] | np.ndarray,
+    z_partner_m: Sequence[float] | np.ndarray,
+    *,
+    delta_z_m: float = DEFAULT_DEPTH_GATE_DELTA_Z_M,
+    partner_labels: Sequence[str] = ("partner_face", "partner_body"),
+    demoted_label: str = "not_partner",
+) -> tuple[list[str], np.ndarray]:
+    """Demote 2D ``partner_face`` / ``partner_body`` labels to ``not_partner`` on depth mismatch."""
+    partner_set = set(partner_labels)
+    is_partner = np.asarray([lbl in partner_set for lbl in labels_2d], dtype=bool)
+    _, demoted = depth_gate_partner_gaze(
+        is_partner, z_gaze_m, z_partner_m, delta_z_m=delta_z_m
+    )
+    out = [
+        demoted_label if bool(dem) else str(lbl) for lbl, dem in zip(labels_2d, demoted)
+    ]
+    return out, demoted
+
+
+# ---------------------------------------------------------------------------
+# 1:1 Transformers loader & batched FP16 inference for DA3METRIC-LARGE
+# ---------------------------------------------------------------------------
+
+
+def build_da3_state_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map all 402 DA3METRIC-LARGE depth weights 1:1 to ``DepthAnythingForDepthEstimation``."""
+    hf_sd: dict[str, Any] = {}
+
+    # 1. DINOv2-Large backbone embeddings & layernorm
+    hf_sd["backbone.embeddings.cls_token"] = raw["model.backbone.pretrained.cls_token"]
+    hf_sd["backbone.embeddings.position_embeddings"] = raw[
+        "model.backbone.pretrained.pos_embed"
+    ]
+    hf_sd["backbone.embeddings.patch_embeddings.projection.weight"] = raw[
+        "model.backbone.pretrained.patch_embed.proj.weight"
+    ]
+    hf_sd["backbone.embeddings.patch_embeddings.projection.bias"] = raw[
+        "model.backbone.pretrained.patch_embed.proj.bias"
+    ]
+    hf_sd["backbone.layernorm.weight"] = raw["model.backbone.pretrained.norm.weight"]
+    hf_sd["backbone.layernorm.bias"] = raw["model.backbone.pretrained.norm.bias"]
+
+    # 2. DINOv2-Large 24 transformer blocks
+    for i in range(24):
+        sp = f"model.backbone.pretrained.blocks.{i}"
+        dp = f"backbone.encoder.layer.{i}"
+        hf_sd[f"{dp}.norm1.weight"] = raw[f"{sp}.norm1.weight"]
+        hf_sd[f"{dp}.norm1.bias"] = raw[f"{sp}.norm1.bias"]
+        hf_sd[f"{dp}.norm2.weight"] = raw[f"{sp}.norm2.weight"]
+        hf_sd[f"{dp}.norm2.bias"] = raw[f"{sp}.norm2.bias"]
+        wq, wk, wv = raw[f"{sp}.attn.qkv.weight"].chunk(3, dim=0)
+        bq, bk, bv = raw[f"{sp}.attn.qkv.bias"].chunk(3, dim=0)
+        hf_sd[f"{dp}.attention.attention.query.weight"] = wq
+        hf_sd[f"{dp}.attention.attention.query.bias"] = bq
+        hf_sd[f"{dp}.attention.attention.key.weight"] = wk
+        hf_sd[f"{dp}.attention.attention.key.bias"] = bk
+        hf_sd[f"{dp}.attention.attention.value.weight"] = wv
+        hf_sd[f"{dp}.attention.attention.value.bias"] = bv
+        hf_sd[f"{dp}.attention.output.dense.weight"] = raw[f"{sp}.attn.proj.weight"]
+        hf_sd[f"{dp}.attention.output.dense.bias"] = raw[f"{sp}.attn.proj.bias"]
+        hf_sd[f"{dp}.layer_scale1.lambda1"] = raw[f"{sp}.ls1.gamma"]
+        hf_sd[f"{dp}.layer_scale2.lambda1"] = raw[f"{sp}.ls2.gamma"]
+        hf_sd[f"{dp}.mlp.fc1.weight"] = raw[f"{sp}.mlp.fc1.weight"]
+        hf_sd[f"{dp}.mlp.fc1.bias"] = raw[f"{sp}.mlp.fc1.bias"]
+        hf_sd[f"{dp}.mlp.fc2.weight"] = raw[f"{sp}.mlp.fc2.weight"]
+        hf_sd[f"{dp}.mlp.fc2.bias"] = raw[f"{sp}.mlp.fc2.bias"]
+
+    # 3. DPT reassemble stage
+    for i in range(4):
+        hf_sd[f"neck.reassemble_stage.layers.{i}.projection.weight"] = raw[
+            f"model.head.projects.{i}.weight"
+        ]
+        hf_sd[f"neck.reassemble_stage.layers.{i}.projection.bias"] = raw[
+            f"model.head.projects.{i}.bias"
+        ]
+        if i in (0, 1, 3):
+            hf_sd[f"neck.reassemble_stage.layers.{i}.resize.weight"] = raw[
+                f"model.head.resize_layers.{i}.weight"
+            ]
+            hf_sd[f"neck.reassemble_stage.layers.{i}.resize.bias"] = raw[
+                f"model.head.resize_layers.{i}.bias"
+            ]
+
+    # 4. DPT scratch lateral convs
+    for i in range(4):
+        hf_sd[f"neck.convs.{i}.weight"] = raw[
+            f"model.head.scratch.layer{i + 1}_rn.weight"
+        ]
+
+    # 5. DPT feature fusion stage (reversed order: refinenet4 -> layers.0, ..., refinenet1 -> layers.3)
+    for hf_idx, da_idx in ((0, 4), (1, 3), (2, 2), (3, 1)):
+        sp = f"model.head.scratch.refinenet{da_idx}"
+        dp = f"neck.fusion_stage.layers.{hf_idx}"
+        hf_sd[f"{dp}.projection.weight"] = raw[f"{sp}.out_conv.weight"]
+        hf_sd[f"{dp}.projection.bias"] = raw[f"{sp}.out_conv.bias"]
+        for rcu_idx in (1, 2):
+            src_rcu = f"{sp}.resConfUnit{rcu_idx}"
+            dst_rcu = f"{dp}.residual_layer{rcu_idx}"
+            if f"{src_rcu}.conv1.weight" in raw:
+                hf_sd[f"{dst_rcu}.convolution1.weight"] = raw[f"{src_rcu}.conv1.weight"]
+                hf_sd[f"{dst_rcu}.convolution1.bias"] = raw[f"{src_rcu}.conv1.bias"]
+                hf_sd[f"{dst_rcu}.convolution2.weight"] = raw[f"{src_rcu}.conv2.weight"]
+                hf_sd[f"{dst_rcu}.convolution2.bias"] = raw[f"{src_rcu}.conv2.bias"]
+
+    # 6. Depth head
+    hf_sd["head.conv1.weight"] = raw["model.head.scratch.output_conv1.weight"]
+    hf_sd["head.conv1.bias"] = raw["model.head.scratch.output_conv1.bias"]
+    hf_sd["head.conv2.weight"] = raw["model.head.scratch.output_conv2.0.weight"]
+    hf_sd["head.conv2.bias"] = raw["model.head.scratch.output_conv2.0.bias"]
+    hf_sd["head.conv3.weight"] = raw["model.head.scratch.output_conv2.2.weight"]
+    hf_sd["head.conv3.bias"] = raw["model.head.scratch.output_conv2.2.bias"]
+
+    return hf_sd
+
+
+def _resolve_da3_checkpoint(weights_path: str | Path) -> Path:
+    path = Path(weights_path)
+    if path.is_file():
+        return path
+    if path.is_dir():
+        direct = path / "model.safetensors"
+        if direct.exists():
+            return direct
+        snaps = path / "snapshots"
+        if snaps.is_dir():
+            matches = sorted(snaps.glob("*/model.safetensors"))
+            if matches:
+                return matches[-1]
+        matches = sorted(path.rglob("*.safetensors"))
+        if matches:
+            return matches[0]
+    raise FileNotFoundError(f"DA3METRIC-LARGE safetensors not found at: {weights_path}")
+
+
+def load_da3_metric_large(
+    weights_path: str | Path,
+    *,
+    device: str = "cuda",
+    half: bool = True,
+) -> Any:
+    """Load ``DA3METRIC-LARGE`` 1:1 into ``transformers.DepthAnythingForDepthEstimation``.
+
+    Replaces the head's final ReLU/Sigmoid with ``nn.Identity()`` so forward
+    output ``predicted_depth`` returns unclipped raw log-depth for
+    ``Z = (f / 300) * exp(raw)``.
+
+    Args:
+        weights_path: Path to ``model.safetensors`` or directory containing it.
+        device: Torch device (``"cuda"``, ``"cuda:0"``, ``"cpu"``, ...).
+        half: Cast model to FP16 when running on GPU.
+
+    Returns:
+        Evaluated ``DepthAnythingForDepthEstimation`` model on ``device``.
+    """
+    import torch
+    import torch.nn as nn
+    from safetensors.torch import load_file
+    from transformers import (
+        DepthAnythingConfig,
+        DepthAnythingForDepthEstimation,
+        Dinov2Config,
+    )
+
+    ckpt = _resolve_da3_checkpoint(weights_path)
+    raw = load_file(str(ckpt))
+
+    backbone_cfg = Dinov2Config(
+        hidden_size=1024,
+        num_hidden_layers=24,
+        num_attention_heads=16,
+        mlp_ratio=4,
+        image_size=518,
+        patch_size=14,
+        out_features=["stage5", "stage12", "stage18", "stage24"],
+        reshape_hidden_states=False,
+    )
+    cfg = DepthAnythingConfig(
+        backbone_config=backbone_cfg,
+        reassemble_hidden_size=1024,
+        reassemble_factors=[4, 2, 1, 0.5],
+        neck_hidden_sizes=[256, 512, 1024, 1024],
+        fusion_hidden_size=256,
+        head_in_index=-1,
+        head_hidden_size=32,
+        depth_estimation_type="relative",
+        max_depth=1,
+    )
+    model = DepthAnythingForDepthEstimation(cfg)
+    hf_sd = build_da3_state_dict(raw)
+    missing, unexpected = model.load_state_dict(hf_sd, strict=False)
+    bad_missing = [k for k in missing if k not in _HF_ALLOWED_MISSING]
+    if bad_missing or unexpected:
+        raise RuntimeError(
+            f"DA3METRIC-LARGE key mismatch: {len(bad_missing)} missing "
+            f"({bad_missing[:5]}), {len(unexpected)} unexpected ({unexpected[:5]})."
+        )
+
+    # Preserve unclipped raw log-depth for Z = (f / 300) * exp(raw).
+    model.head.activation2 = nn.Identity()
+    model.head.max_depth = 1.0
+
+    on_cpu = str(device).startswith("cpu")
+    dtype = torch.float16 if (half and not on_cpu) else torch.float32
+    model.to(device=device, dtype=dtype).eval()
+    return model
+
+
+def preprocess_da3_batch(
+    images: Sequence[np.ndarray],
+    *,
+    input_size: tuple[int, int] = DEFAULT_DA3_INPUT_SIZE,
+    input_format: str = "bgr",
+    device: str = "cpu",
+    dtype: Any | None = None,
+) -> Any:
+    """Resize images to ``(width, height)`` (divisible by 14) and ImageNet-normalize."""
+    import cv2
+    import torch
+
+    in_w, in_h = int(input_size[0]), int(input_size[1])
+    arrs = []
+    for im in images:
+        rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB) if input_format == "bgr" else im
+        resized = cv2.resize(rgb, (in_w, in_h), interpolation=cv2.INTER_CUBIC)
+        arrs.append(resized)
+    batch = np.stack(arrs, axis=0)
+    use_dtype = torch.float32 if dtype is None else dtype
+    x = (
+        torch.from_numpy(batch)
+        .to(device=device, dtype=torch.float32)
+        .permute(0, 3, 1, 2)
+        / 255.0
+    )
+    mean = torch.tensor(_IMAGENET_MEAN, device=device, dtype=torch.float32).view(
+        1, 3, 1, 1
+    )
+    std = torch.tensor(_IMAGENET_STD, device=device, dtype=torch.float32).view(
+        1, 3, 1, 1
+    )
+    return ((x - mean) / std).to(use_dtype)
+
+
+def predict_metric_depth_batch(
+    model: Any,
+    images: Sequence[np.ndarray],
+    *,
+    input_size: tuple[int, int] = DEFAULT_DA3_INPUT_SIZE,
+    focal_px: float | None = None,
+    hfov_deg: float = DEFAULT_HFOV_DEG,
+    scale_factor: float = 1.0,
+    batch_size: int = 16,
+    input_format: str = "bgr",
+    device: str | None = None,
+    half: bool = True,
+    resize_to_orig: bool = True,
+) -> list[np.ndarray]:
+    """Run batched FP16 DA3METRIC-LARGE inference and return metric depth maps (meters).
+
+    Args:
+        model: Model from :func:`load_da3_metric_large` (or mock callable returning
+            an object with ``.predicted_depth``).
+        images: Sequence of ``(H, W, 3)`` uint8 images (BGR by default).
+        input_size: ``(width, height)`` multiple of 14 (default ``(504, 280)``).
+        focal_px: Focal length at ``input_size[0]`` pixels; inferred from
+            ``hfov_deg`` when omitted.
+        hfov_deg: Assumed horizontal FOV in degrees (default 86 deg).
+        scale_factor: Optional global metric calibration multiplier.
+        batch_size: Frames per forward pass.
+        input_format: ``"bgr"`` or ``"rgb"``.
+        device: Torch device override (inferred from ``model`` when omitted).
+        half: Use FP16 inputs on GPU.
+        resize_to_orig: Bilinearly resize each depth map to the source frame's
+            ``(H, W)``.
+
+    Returns:
+        List of 2D float32 metric depth maps in meters.
+    """
+    import cv2
+    import torch
+
+    if not images:
+        return []
+
+    if device is None:
+        try:
+            device = str(next(model.parameters()).device)
+        except (AttributeError, StopIteration):
+            device = "cpu"
+    on_cpu = str(device).startswith("cpu")
+    use_dtype = torch.float16 if (half and not on_cpu) else torch.float32
+    try:
+        use_dtype = next(model.parameters()).dtype
+    except (AttributeError, StopIteration):
+        pass
+
+    f_in = (
+        focal_px_from_hfov(input_size[0], hfov_deg)
+        if focal_px is None
+        else float(focal_px)
+    )
+    depth_maps: list[np.ndarray] = []
+    step = max(1, int(batch_size))
+
+    for start in range(0, len(images), step):
+        chunk = images[start : start + step]
+        pixel_values = preprocess_da3_batch(
+            chunk,
+            input_size=input_size,
+            input_format=input_format,
+            device=device,
+            dtype=use_dtype,
+        )
+        with torch.inference_mode():
+            pred = model(pixel_values=pixel_values).predicted_depth
+        raw_np = pred.float().cpu().numpy()
+        for idx, raw_frame in enumerate(raw_np):
+            z_map = raw_to_metric_depth(raw_frame, f_in, scale_factor=scale_factor)
+            if resize_to_orig:
+                orig_h, orig_w = int(chunk[idx].shape[0]), int(chunk[idx].shape[1])
+                if z_map.shape != (orig_h, orig_w):
+                    z_map = cv2.resize(
+                        z_map, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
+                    ).astype(np.float32)
+            depth_maps.append(z_map)
+    return depth_maps

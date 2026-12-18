@@ -74,13 +74,25 @@ def _inside(
     return hit & ~np.isnan(box).any(axis=1)
 
 
-def classify_frames(frames: pd.DataFrame) -> pd.Series:
+def classify_frames(
+    frames: pd.DataFrame,
+    *,
+    depth_gate: bool = False,
+    delta_z_m: float = 0.20,
+) -> pd.Series:
     """Assign one gaze category per frame.
 
     Args:
         frames: Table from :func:`build_frame_table` (pixel gaze points
             ``p_gx/p_gy/c_gx/c_gy``, in/out scores ``p_in/c_in``, and box
             tuples ``p_head/c_head/p_body/c_body``; ``None`` when missing).
+        depth_gate: Opt-in 3D metric depth gating via
+            :func:`gaze_analysis.depth_metric.depth_gate_partner_gaze`. When
+            True and depth columns (``p_gaze_z_m``, ``c_z_m``, ``c_gaze_z_m``,
+            ``p_z_m``) are present in ``frames``, partner-looking hits with
+            ``|Z_gaze - Z_partner| > delta_z_m`` are demoted.
+        delta_z_m: Maximum metric depth mismatch in meters when ``depth_gate``
+            is True (default ``0.20``).
 
     Returns:
         Category per row (index aligned with ``frames``).
@@ -96,6 +108,20 @@ def classify_frames(frames: pd.DataFrame) -> pd.Series:
     c_face = c_in & _inside(cx, cy, p_head, FACE_SCALE)
     p_on = p_face | (p_in & _inside(px, py, c_body))
     c_on = c_face | (c_in & _inside(cx, cy, p_body))
+
+    if depth_gate:
+        from gaze_analysis.depth_metric import depth_gate_partner_gaze
+
+        if {"p_gaze_z_m", "c_z_m"}.issubset(frames.columns):
+            p_gz = frames["p_gaze_z_m"].to_numpy(float)
+            c_z = frames["c_z_m"].to_numpy(float)
+            p_face, _ = depth_gate_partner_gaze(p_face, p_gz, c_z, delta_z_m=delta_z_m)
+            p_on, _ = depth_gate_partner_gaze(p_on, p_gz, c_z, delta_z_m=delta_z_m)
+        if {"c_gaze_z_m", "p_z_m"}.issubset(frames.columns):
+            c_gz = frames["c_gaze_z_m"].to_numpy(float)
+            p_z = frames["p_z_m"].to_numpy(float)
+            c_face, _ = depth_gate_partner_gaze(c_face, c_gz, p_z, delta_z_m=delta_z_m)
+            c_on, _ = depth_gate_partner_gaze(c_on, c_gz, p_z, delta_z_m=delta_z_m)
 
     head_h = np.nanmean(
         np.stack([p_head[:, 3] - p_head[:, 1], c_head[:, 3] - c_head[:, 1]]), axis=0
@@ -246,17 +272,25 @@ def build_frame_table(
     return frames.reset_index(drop=True)
 
 
-def gaze_categories(frames: pd.DataFrame, smooth: bool = True) -> pd.DataFrame:
+def gaze_categories(
+    frames: pd.DataFrame,
+    smooth: bool = True,
+    *,
+    depth_gate: bool = False,
+    delta_z_m: float = 0.20,
+) -> pd.DataFrame:
     """Classify a frame table and absorb one-frame blips.
 
     Args:
         frames: Table from :func:`build_frame_table`.
         smooth: Absorb single-frame category changes.
+        depth_gate: Opt-in 3D metric depth gating (see :func:`classify_frames`).
+        delta_z_m: Depth mismatch threshold in meters when ``depth_gate=True``.
 
     Returns:
         ``frame_idx``, ``timestamp_s``, ``gaze_category`` per frame.
     """
-    cats = classify_frames(frames)
+    cats = classify_frames(frames, depth_gate=depth_gate, delta_z_m=delta_z_m)
     if smooth:
         cats = absorb_blips(cats, frames["frame_idx"])
     return pd.DataFrame(
