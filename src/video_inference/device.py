@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Callable, Literal
 
-Device = Literal["cpu", "cuda", "mps"]
-DevicePreference = Literal["auto", "cpu", "cuda", "mps"]
+Device = str
+DevicePreference = str
 InferenceMode = Literal["auto", "full", "body"]
+_CUDA_INDEX_RE = re.compile(r"^cuda:(\d+)$")
 
 
 def resolve_device(
@@ -18,17 +20,19 @@ def resolve_device(
     Resolve execution device from a user preference.
 
     Args:
-        preference: Requested device mode.
+        preference: Requested device mode (``auto``, ``cpu``, ``cuda``,
+            ``cuda:<index>``, or ``mps``).
         cuda_available_fn: Optional detector for CUDA availability.
         mps_available_fn: Optional detector for MPS (Apple Silicon) availability.
 
     Returns:
-        "cuda", "mps", or "cpu".
+        "cuda", "cuda:<index>", "mps", or "cpu".
     """
-    if preference not in {"auto", "cpu", "cuda", "mps"}:
+    is_indexed_cuda = bool(_CUDA_INDEX_RE.match(preference))
+    if preference not in {"auto", "cpu", "cuda", "mps"} and not is_indexed_cuda:
         raise ValueError(
             f"Invalid device preference '{preference}'. "
-            "Expected one of: auto, cpu, cuda, mps."
+            "Expected one of: auto, cpu, cuda, cuda:<index>, mps."
         )
 
     if cuda_available_fn is None or mps_available_fn is None:
@@ -49,10 +53,10 @@ def resolve_device(
 
     if preference == "cpu":
         return "cpu"
-    if preference == "cuda":
+    if preference == "cuda" or is_indexed_cuda:
         if not cuda_available:
             raise RuntimeError("CUDA requested but no CUDA device is available.")
-        return "cuda"
+        return preference
     if preference == "mps":
         if not mps_available:
             raise RuntimeError("MPS requested but no MPS device is available.")
@@ -81,10 +85,11 @@ def resolve_inference_mode(
             "Expected one of: auto, full, body."
         )
 
+    is_cuda = device == "cuda" or device.startswith("cuda:")
     if requested_mode == "auto":
-        return "full" if device == "cuda" else "body"
+        return "full" if is_cuda else "body"
 
-    if requested_mode == "full" and device != "cuda":
+    if requested_mode == "full" and not is_cuda:
         # Upstream has CUDA-hardcoded paths in full mode.
         return "body"
 

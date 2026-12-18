@@ -29,7 +29,11 @@
     const img = card.querySelector(".anchor-frame img");
     if (!svg || !img) return;
     svg.replaceChildren();
-    if (!btn || !btn.dataset.bbox || !img.naturalWidth) return;
+    if (!btn || !btn.dataset.bbox) return;
+    if (!img.naturalWidth) {
+      img.addEventListener("load", () => markParentBox(card, btn), { once: true });
+      return;
+    }
     const [x1, y1, x2, y2] = btn.dataset.bbox.split(",").map(Number);
     svg.setAttribute("viewBox", "0 0 " + img.naturalWidth + " " + img.naturalHeight);
     const rect = document.createElementNS(SVG_NS, "rect");
@@ -102,11 +106,28 @@
       payload[cam] = Object.values(state[cam]);
     });
     submit.disabled = true;
-    const res = await fetch(ev.target.action, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-csrf-token": CSRF_TOKEN },
-      body: JSON.stringify({ annotations: payload }),
-    });
+    let res;
+    try {
+      res = await fetch(ev.target.action, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "x-csrf-token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({ annotations: payload }),
+      });
+    } catch (err) {
+      alert("Could not reach the portal. Your labels are still on this page; please try submitting again.");
+      submit.disabled = false;
+      return;
+    }
+    if (res.status === 401 || res.redirected) {
+      alert("Your login session expired. Open /login in a new tab to sign in again, then click Submit again so your labels are not lost.");
+      submit.disabled = false;
+      return;
+    }
     if (res.ok) {
       window.location = "/jobs/" + JOB_ID;
       return;

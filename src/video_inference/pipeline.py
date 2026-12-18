@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -464,6 +464,27 @@ def _run_camera_job(
     )
 
 
+def _cuda_device_count() -> int:
+    """Return available CUDA GPU count, or 0 when CUDA/torch is unavailable."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.device_count())
+    except Exception:  # noqa: BLE001 - optional GPU probe
+        pass
+    return 0
+
+
+def _camera_config_for_parallel(
+    config: PipelineConfig, camera_index: int, gpu_count: int
+) -> PipelineConfig:
+    """Pin each parallel camera to its own CUDA device when 2+ GPUs exist."""
+    if gpu_count >= 2 and config.device in {"cuda", "auto"}:
+        return replace(config, device=f"cuda:{camera_index % gpu_count}")
+    return config
+
+
 def run_pipeline(
     config: PipelineConfig,
     executor_factory: Optional[Callable[..., Any]] = None,
@@ -473,7 +494,9 @@ def run_pipeline(
     Args:
         config: Pipeline configuration. With ``parallel_cameras`` the cameras
             run concurrently (one process each by default): the GPU is mostly
-            idle during the CPU-bound parts of a single camera.
+            idle during the CPU-bound parts of a single camera, and when two
+            or more CUDA GPUs are available each camera is pinned to its own
+            GPU (``cuda:0``, ``cuda:1``).
         executor_factory: ``concurrent.futures`` executor class used for
             parallel cameras (tests pass a thread pool).
 
@@ -488,6 +511,7 @@ def run_pipeline(
     if config.parallel_cameras and len(cameras) > 1:
         from concurrent.futures import ProcessPoolExecutor
 
+        gpu_count = _cuda_device_count() if config.device in {"cuda", "auto"} else 0
         factory = executor_factory or ProcessPoolExecutor
         with factory(max_workers=len(cameras)) as pool:
             futures = [
@@ -496,9 +520,9 @@ def run_pipeline(
                     camera_id,
                     video_path,
                     session_dir,
-                    config,
+                    _camera_config_for_parallel(config, idx, gpu_count),
                 )
-                for camera_id, video_path in cameras
+                for idx, (camera_id, video_path) in enumerate(cameras)
             ]
             camera_summaries = [future.result() for future in futures]
     else:

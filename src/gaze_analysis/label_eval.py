@@ -83,8 +83,13 @@ def score_gaze_predictions(
         of image size, as in the GazeFollow benchmark).
     """
     width, height = image_size
+    if labels.empty:
+        return {"n_labels": 0}
+    label_frames = set(labels["frame_idx"].astype(int))
+    gaze_sub = gaze[gaze["frame_idx"].isin(label_frames)]
+    tracks_sub = tracks[tracks["frame_idx"].isin(label_frames)]
     gaze_by_key = {
-        (int(r.frame_idx), int(r.track_id)): r for r in gaze.itertuples(index=False)
+        (int(r.frame_idx), int(r.track_id)): r for r in gaze_sub.itertuples(index=False)
     }
     box_by_key = {
         (int(r.frame_idx), int(r.track_id)): (
@@ -93,7 +98,7 @@ def score_gaze_predictions(
             r.bbox_x2,
             r.bbox_y2,
         )
-        for r in tracks.itertuples(index=False)
+        for r in tracks_sub.itertuples(index=False)
     }
     rows = []
     for label in labels.itertuples(index=False):

@@ -937,7 +937,7 @@ def main() -> None:
     npz_path = camera_dir / args.gaze_npz
     if npz_path.exists():
         npz_data = np.load(npz_path)
-        heatmaps = npz_data["heatmaps"]
+        heatmaps = npz_data["heatmaps"].astype(np.float32, copy=False)
         hm_keys = list(npz_data["keys"])
     else:
         heatmaps = np.array([])

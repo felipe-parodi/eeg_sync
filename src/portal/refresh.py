@@ -91,7 +91,11 @@ def needs_refresh(job_dir: Path, output_root: Path) -> bool:
 
 
 def refresh_steps(
-    job_dir: Path, output_root: Path, python: str = sys.executable
+    job_dir: Path,
+    output_root: Path,
+    python: str = sys.executable,
+    *,
+    include_all_sessions: bool = True,
 ) -> list[CommandStep]:
     """The numbers-only steps for one job, using current folder locations.
 
@@ -102,9 +106,12 @@ def refresh_steps(
         job_dir: Portal job folder.
         output_root: Folder holding one folder per session.
         python: Python interpreter to run the steps with.
+        include_all_sessions: Pass ``--all-sessions-root`` to ``session_report``
+            so study-wide CSVs are rebuilt. Batch refresh passes ``False`` and
+            rebuilds the study tables atomically once at the end.
 
     Returns:
-        Pose metrics (and the gaze dashboard when gaze was run) per camera,
+        Pose metrics (and gaze metrics/dashboard when gaze was run) per camera,
         then the session report.
     """
     job_dir = Path(job_dir)
@@ -135,37 +142,73 @@ def refresh_steps(
                 ],
             )
         )
-        if (camera_dir / "synchrony_metrics.csv").exists():
+        has_gaze_heatmap = (camera_dir / "gaze_heatmap.csv").exists()
+        if has_gaze_heatmap:
+            gaze_inputs = [
+                "--pose-input",
+                "pose_3d_smooth.csv",
+                "--tracks-input",
+                "tracks_2d_smooth.csv",
+            ]
+            steps.append(
+                CommandStep(
+                    name=f"gaze synchrony {camera_id}",
+                    argv=[
+                        python,
+                        "-m",
+                        "gaze_analysis.synchrony",
+                        *common,
+                        *gaze_inputs,
+                    ],
+                )
+            )
+            steps.append(
+                CommandStep(
+                    name=f"gaze metrics {camera_id}",
+                    argv=[
+                        python,
+                        "-m",
+                        "video_analysis.gaze_metrics",
+                        *common,
+                        *gaze_inputs,
+                    ],
+                )
+            )
+        if has_gaze_heatmap or (camera_dir / "synchrony_metrics.csv").exists():
             steps.append(
                 CommandStep(
                     name=f"gaze dashboard {camera_id}",
                     argv=[python, "-m", "gaze_analysis.plotting", *common],
                 )
             )
-    steps.append(
-        CommandStep(
-            name="session report",
-            argv=[
-                python,
-                "-m",
-                "video_analysis.session_report",
-                "--session-dir",
-                str(session_dir),
-                "--all-sessions-root",
-                str(output_root),
-            ],
-        )
-    )
+    report_argv = [
+        python,
+        "-m",
+        "video_analysis.session_report",
+        "--session-dir",
+        str(session_dir),
+    ]
+    if include_all_sessions:
+        report_argv.extend(["--all-sessions-root", str(output_root)])
+    steps.append(CommandStep(name="session report", argv=report_argv))
     return steps
 
 
-def refresh_job(job_dir: Path, output_root: Path, repo_root: Path) -> None:
+def refresh_job(
+    job_dir: Path,
+    output_root: Path,
+    repo_root: Path,
+    *,
+    include_all_sessions: bool = True,
+) -> None:
     """Recalculate one finished job's numbers and rebuild its results zip.
 
     Args:
         job_dir: Portal job folder.
         output_root: Folder holding one folder per session.
         repo_root: Working directory for the steps.
+        include_all_sessions: Whether the session-report step should also
+            rebuild study-wide CSVs.
 
     Raises:
         Exception: Whatever a step raised; the job is then left unmarked.
@@ -178,7 +221,9 @@ def refresh_job(job_dir: Path, output_root: Path, repo_root: Path) -> None:
             f"\n=== Recalculating numbers with metric definitions "
             f"{METRICS_VERSION} (no video processing) ===\n"
         )
-    for step in refresh_steps(job_dir, output_root):
+    for step in refresh_steps(
+        job_dir, output_root, include_all_sessions=include_all_sessions
+    ):
         run_command_step(step, cwd=repo_root, log_path=log_path)
     zip_path = bundle_result_zip(job_dir, session_id, Path(output_root) / session_id)
     # Keep the stored path in step with the rebuilt zip (an older folder
@@ -195,6 +240,30 @@ def refresh_job(job_dir: Path, output_root: Path, repo_root: Path) -> None:
     )
 
 
+def _newest_outdated_jobs(job_root: Path, output_root: Path) -> list[Path]:
+    """Return outdated jobs deduplicated to the newest job per ``session_id``.
+
+    Walks job folders newest-first so an older superseded job for a replaced
+    session is never refreshed on top of the newer run's outputs.
+    """
+    seen_sessions: set[str] = set()
+    selected: list[Path] = []
+    for job_dir in sorted(job_root.iterdir(), reverse=True):
+        if not job_dir.is_dir():
+            continue
+        session_id = _session_id(job_dir)
+        if session_id is None:
+            continue
+        key = session_id.lower()
+        if key in seen_sessions:
+            continue
+        seen_sessions.add(key)
+        if needs_refresh(job_dir, output_root):
+            selected.append(job_dir)
+    selected.reverse()
+    return selected
+
+
 def refresh_outdated_jobs(
     job_root: Path,
     output_root: Path,
@@ -203,6 +272,9 @@ def refresh_outdated_jobs(
     log: Callable[[str], None] = print,
 ) -> dict[str, int]:
     """Recalculate every finished job made with older metric definitions.
+
+    Deduplicates to the newest job per ``session_id`` and rebuilds the
+    study-wide CSV tables atomically once at the end.
 
     Args:
         job_root: Folder holding the portal job folders.
@@ -217,13 +289,10 @@ def refresh_outdated_jobs(
     """
     summary = {"refreshed": 0, "failed": 0}
     job_root = Path(job_root)
+    output_root = Path(output_root)
     if not job_root.is_dir():
         return summary
-    jobs = [
-        d
-        for d in sorted(job_root.iterdir())
-        if d.is_dir() and needs_refresh(d, output_root)
-    ]
+    jobs = _newest_outdated_jobs(job_root, output_root)
     if not jobs:
         return summary
     _refreshing.set()
@@ -232,7 +301,12 @@ def refresh_outdated_jobs(
             if lock is not None:
                 lock.acquire()
             try:
-                refresh_job(job_dir, output_root, repo_root)
+                refresh_job(
+                    job_dir,
+                    output_root,
+                    repo_root,
+                    include_all_sessions=False,
+                )
                 summary["refreshed"] += 1
                 log(f"Recalculated numbers for {job_dir.name}.")
             except Exception as error:  # noqa: BLE001 - one job must not stop the rest
@@ -241,6 +315,18 @@ def refresh_outdated_jobs(
                     f"Could not recalculate {job_dir.name} ({error}); "
                     "its earlier results are kept and it is retried next start."
                 )
+            finally:
+                if lock is not None:
+                    lock.release()
+        if summary["refreshed"] > 0:
+            from video_analysis.session_report import write_all_sessions_tables
+
+            if lock is not None:
+                lock.acquire()
+            try:
+                write_all_sessions_tables(output_root)
+            except Exception as error:  # noqa: BLE001
+                log(f"Could not rebuild all-sessions tables ({error}).")
             finally:
                 if lock is not None:
                     lock.release()

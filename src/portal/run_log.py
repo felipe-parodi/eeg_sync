@@ -72,9 +72,10 @@ def record_step(
         pass
 
 
-def _read_json(path: Path) -> dict:
+def _read_json(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -120,6 +121,8 @@ def _gpu_names() -> list[str]:
 
 
 def _seconds_between(a: str | None, b: str | None) -> float | None:
+    if a is None or b is None:
+        return None
     try:
         return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
     except (TypeError, ValueError):
@@ -134,7 +137,7 @@ def _phase_durations(timings: list[dict]) -> dict[str, float | None]:
     def span(rows: list[dict]) -> float | None:
         if not rows:
             return None
-        return max(r["ended"] for r in rows) - min(r["started"] for r in rows)
+        return float(max(r["ended"] for r in rows) - min(r["started"] for r in rows))
 
     wait = None
     if phase1 and phase2:
@@ -182,7 +185,7 @@ def _task_results(config: Any) -> list[dict]:
         for c in ("camera_id", "task", "valid_seconds_both", "quality_verdict")
         if c in table.columns
     ]
-    return table[cols].to_dict(orient="records")
+    return list(table[cols].to_dict(orient="records"))
 
 
 def _log_tail(job_dir: Path) -> list[str]:

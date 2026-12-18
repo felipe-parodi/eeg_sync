@@ -298,7 +298,8 @@ def heatmap_overlap(a: np.ndarray, b: np.ndarray) -> float:
     """
     out = []
     for hm in (a, b):
-        h = np.clip(np.asarray(hm, float) - np.median(hm), 0, None)
+        arr = np.asarray(hm, dtype=float)
+        h = np.clip(arr - np.median(arr), 0, None)
         s = h.sum()
         if s <= 0:
             return 0.0

@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
+import time
+import uuid
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -1180,24 +1184,50 @@ def build_phase2_steps(
                 ]
             )
 
-    bounds = camera_starts + [(None, len(steps))]
-    for (camera_id, start), (_, end) in zip(bounds, bounds[1:]):
+    bounds: list[tuple[str | None, int]] = [*camera_starts, (None, len(steps))]
+    for (step_camera_id, start), (_, end) in zip(bounds, bounds[1:]):
         for step in steps[start:end]:
-            step.camera_id = camera_id
+            step.camera_id = step_camera_id
     return steps
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically via temp file + ``os.replace``.
+
+    Retries briefly on Windows ``PermissionError`` when a concurrent reader
+    holds the file open.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def write_status(job_dir: Path, payload: dict[str, Any]) -> None:
-    """Write the current status JSON for a job.
+    """Write the current status JSON for a job atomically.
 
     Args:
         job_dir: Job working directory.
         payload: JSON-serializable status payload.
     """
-    job_dir.mkdir(parents=True, exist_ok=True)
-    (job_dir / "status.json").write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(job_dir / "status.json", json.dumps(payload, indent=2))
 
 
 def read_status(job_dir: Path) -> dict[str, Any]:
@@ -1207,14 +1237,18 @@ def read_status(job_dir: Path) -> dict[str, Any]:
         job_dir: Job working directory.
 
     Returns:
-        Status payload, or a minimal missing status.
+        Status payload, a minimal missing status, or an unknown status if the
+        file cannot be parsed.
     """
     path = job_dir / "status.json"
     if not path.exists():
         return {"state": "missing", "message": "No status file found."}
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"state": "unknown", "message": "Status file could not be read."}
     if not isinstance(payload, dict):
-        raise ValueError(f"Job status must be a JSON object: {path}")
+        return {"state": "unknown", "message": "Status file could not be read."}
     return payload
 
 
@@ -1569,6 +1603,32 @@ def build_session_report_step(config: PortalJobConfig) -> CommandStep:
     )
 
 
+def _cuda_device_count() -> int:
+    """Return available CUDA GPU count, or 0 when CUDA/torch is unavailable."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.device_count())
+    except Exception:  # noqa: BLE001 - optional GPU probe
+        pass
+    return 0
+
+
+def _pin_step_device(
+    step: CommandStep, target_device: str
+) -> tuple[CommandStep, str | None]:
+    """Return ``(step_with_device, pinned_device)`` when ``--device cuda|auto`` is present."""
+    if "--device" not in step.argv:
+        return step, None
+    idx = step.argv.index("--device")
+    if idx + 1 >= len(step.argv) or step.argv[idx + 1] not in {"cuda", "auto"}:
+        return step, None
+    argv = list(step.argv)
+    argv[idx + 1] = target_device
+    return replace(step, argv=argv), target_device
+
+
 def run_steps(
     steps: Sequence[CommandStep],
     cwd: Path,
@@ -1582,7 +1642,11 @@ def run_steps(
     Steps of one camera always run in order. With ``parallel_cameras`` the
     cameras' chains run concurrently; each writes its own log section, which
     is appended to ``log_path`` (camera A first) when the chains finish, so the
-    job log stays readable.
+    job log stays readable. When two or more CUDA GPUs are available,
+    ``gpu_heavy`` steps targeting ``cuda``/``auto`` are pinned per camera
+    (``camera_a -> cuda:0``, ``camera_b -> cuda:1``) with per-GPU locks; on a
+    single GPU (or steps without ``--device``), a shared GPU lock prevents
+    contention.
 
     Args:
         steps: Steps to run (``camera_id`` groups them).
@@ -1599,7 +1663,6 @@ def run_steps(
             every chain has stopped). The error carries the step's name as
             ``portal_step_name``.
     """
-    import threading
     from concurrent.futures import ThreadPoolExecutor
 
     groups: dict[str | None, list[CommandStep]] = {}
@@ -1642,15 +1705,32 @@ def run_steps(
         for key in groups
     }
 
-    gpu_lock = threading.Lock()
+    gpu_count = _cuda_device_count()
+    shared_gpu_lock = threading.Lock()
+    device_locks: dict[str, threading.Lock] = {
+        f"cuda:{i}": threading.Lock() for i in range(gpu_count)
+    }
+    camera_gpu: dict[str | None, str] = (
+        {key: f"cuda:{idx % gpu_count}" for idx, key in enumerate(groups)}
+        if gpu_count >= 2
+        else {}
+    )
 
     def run_chain(key: str | None) -> None:
         for step in groups[key]:
-            notify(step)
             if step.gpu_heavy:
-                with gpu_lock:
+                if gpu_count >= 2 and key in camera_gpu:
+                    step, pinned = _pin_step_device(step, camera_gpu[key])
+                    step_lock = (
+                        device_locks[pinned] if pinned is not None else shared_gpu_lock
+                    )
+                else:
+                    step_lock = shared_gpu_lock
+                with step_lock:
+                    notify(step)
                     run_one(step, part_logs[key])
             else:
+                notify(step)
                 run_one(step, part_logs[key])
 
     errors: list[BaseException] = []
@@ -1671,6 +1751,9 @@ def run_steps(
 
 
 RESULT_ZIP_EXCLUDED_DIRS = frozenset({"frames", "intermediate"})
+# Already-compressed formats: storing instead of re-deflating is ~5-10x faster
+# with virtually identical archive size.
+RESULT_ZIP_STORED_SUFFIXES = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".npz"})
 
 
 def make_result_zip(
@@ -1701,10 +1784,24 @@ def make_result_zip(
             rel = path.relative_to(session_output_dir)
             if any(part in RESULT_ZIP_EXCLUDED_DIRS for part in rel.parts):
                 continue
-            zf.write(path, path.relative_to(session_output_dir.parent))
+            compress_type = (
+                zipfile.ZIP_STORED
+                if path.suffix.lower() in RESULT_ZIP_STORED_SUFFIXES
+                else zipfile.ZIP_DEFLATED
+            )
+            zf.write(
+                path,
+                path.relative_to(session_output_dir.parent),
+                compress_type=compress_type,
+            )
         for source_path, archive_path in extra_files or []:
             if source_path.exists():
-                zf.write(source_path, archive_path)
+                compress_type = (
+                    zipfile.ZIP_STORED
+                    if source_path.suffix.lower() in RESULT_ZIP_STORED_SUFFIXES
+                    else zipfile.ZIP_DEFLATED
+                )
+                zf.write(source_path, archive_path, compress_type=compress_type)
 
 
 def bundle_result_zip(job_dir: Path, session_id: str, session_output_dir: Path) -> Path:
@@ -2171,6 +2268,15 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
         current_step = "extract anchors"
         write_status(config.job_dir, running_status(current_step, phase=1))
         anchor_summary = extract_job_anchor_frames(config)
+        total_anchors = sum(
+            int(entry.get("count", 0)) for entry in anchor_summary.values()
+        )
+        if total_anchors == 0:
+            raise ValueError(
+                "No frames with both the parent and the child were found in "
+                "the analysis blocks, so there are no frames to label. Check "
+                "that the task times match the video and try again."
+            )
         write_status(
             config.job_dir,
             {
@@ -2200,6 +2306,12 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
 
         run_log.write_run_record(config, "failed", error=error)
         raise
+    finally:
+        # Phase 2 reads extracted frames and CSVs under session_output_dir;
+        # the temporary rapid-compressed copy is no longer needed.
+        compressed_dir = COMPRESSED_DIR / config.job_id
+        if compressed_dir.exists():
+            shutil.rmtree(compressed_dir, ignore_errors=True)
 
 
 def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:

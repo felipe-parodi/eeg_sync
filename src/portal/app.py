@@ -94,6 +94,9 @@ class SessionState:
 
 
 SESSION_TOKENS: dict[str, SessionState] = {}
+# Explicitly logged-out tokens mapped to their expiry timestamp, so stateless
+# HMAC cookies cannot be replayed after /logout.
+REVOKED_TOKENS: dict[str, float] = {}
 LOGIN_FAILURES: dict[str, list[float]] = {}
 # This is intentionally process-local. Run the portal as a single uvicorn
 # worker; multiple workers would each have their own GPU job lock.
@@ -101,6 +104,9 @@ JOB_RUN_LOCK = threading.Lock()
 # Held while a labels submission checks the job is waiting and marks it
 # queued, so two quick submits can never both start phase 2.
 ANNOTATION_SUBMIT_LOCK = threading.Lock()
+# Guards upload state transitions (/chunk, /finish, /abort) and file creation.
+UPLOAD_STATE_LOCK = threading.Lock()
+_FINISHING_JOBS: set[str] = set()
 
 
 def validate_startup_configuration() -> None:
@@ -148,6 +154,39 @@ def _job_dirs() -> list[Path]:
     ]
 
 
+def _upload_last_activity_mtime(job_dir: Path) -> float:
+    """Most recent activity timestamp for an uploading job.
+
+    Checks both ``status.json`` and any chunk receipts under
+    ``UPLOAD_ROOT/<job_id>/chunk_receipts`` so an active upload taking longer
+    than ``STALE_UPLOAD_S`` is not mistakenly treated as abandoned.
+    """
+    latest = 0.0
+    try:
+        latest = (job_dir / "status.json").stat().st_mtime
+    except OSError:
+        pass
+    receipts_root = UPLOAD_ROOT / job_dir.name / "chunk_receipts"
+    if receipts_root.is_dir():
+        for receipt in receipts_root.rglob("*.json"):
+            try:
+                mtime = receipt.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > latest:
+                latest = mtime
+    return latest
+
+
+def _is_stale_upload(job_dir: Path, now: float | None = None) -> bool:
+    """True when an uploading job has had no activity for ``STALE_UPLOAD_S``."""
+    now = time.time() if now is None else now
+    last_activity = _upload_last_activity_mtime(job_dir)
+    if last_activity <= 0.0:
+        return True
+    return (now - last_activity) > STALE_UPLOAD_S
+
+
 def portal_is_idle(now: float | None = None) -> bool:
     """True when no job is uploading, queued or running.
 
@@ -164,10 +203,8 @@ def portal_is_idle(now: float | None = None) -> bool:
         state = str(read_status(job_dir).get("state", ""))
         if state not in ACTIVE_STATES:
             continue
-        if state == "uploading":
-            age = now - (job_dir / "status.json").stat().st_mtime
-            if age > STALE_UPLOAD_S:
-                continue
+        if state == "uploading" and _is_stale_upload(job_dir, now):
+            continue
         return False
     return True
 
@@ -286,11 +323,11 @@ async def _restart_when_idle_loop(started: CodeVersion | None = None) -> None:
             last_code_check = time.monotonic()
             try:
                 await asyncio.to_thread(check_for_code_update, started, REPO_ROOT)
-            except OSError:
+            except (OSError, ValueError):
                 pass
         try:
             due = restart_due()
-        except OSError:
+        except (OSError, ValueError):
             due = False
         if due:
             print(
@@ -432,6 +469,18 @@ app = FastAPI(title=PORTAL_DISPLAY_NAME, lifespan=portal_lifespan)
 app.mount("/static", PortalStaticFiles(directory=STATIC_DIR), name="static")
 
 
+@app.middleware("http")
+async def add_security_headers(
+    request: Request, call_next: Callable[..., Any]
+) -> Response:
+    """Attach standard browser hardening headers to every response."""
+    response: Response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
 def portal_password() -> str:
     """Return the configured shared portal password."""
     password = os.environ.get("PORTAL_PASSWORD")
@@ -494,45 +543,121 @@ def validate_upload_size_limits(video_a_size: int, video_b_size: int) -> None:
         )
 
 
-def create_session_token() -> str:
-    """Create a random server-side session token with an expiry."""
-    token = hmac.new(
+def _sign_session_payload(payload: str) -> str:
+    """Compute HMAC-SHA256 hex signature for a stateless session payload."""
+    return hmac.new(
         portal_secret_key().encode("utf-8"),
-        secrets.token_bytes(32),
+        payload.encode("utf-8"),
         "sha256",
     ).hexdigest()
+
+
+def _derive_csrf_token(token: str) -> str:
+    """Deterministically derive the CSRF token bound to a session token."""
+    return hmac.new(
+        portal_secret_key().encode("utf-8"),
+        f"csrf:{token}".encode("utf-8"),
+        "sha256",
+    ).hexdigest()
+
+
+def _parse_signed_token(token: str) -> int | None:
+    """Verify a stateless HMAC session token and return its expiry timestamp."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    nonce, exp_str, sig = parts
+    if not nonce or not sig:
+        return None
+    try:
+        exp_ts = int(exp_str)
+    except ValueError:
+        return None
+    expected = _sign_session_payload(f"{nonce}.{exp_str}")
+    if not secrets.compare_digest(sig, expected):
+        return None
+    return exp_ts
+
+
+def _prune_revoked_tokens(now: float) -> None:
+    expired = [tok for tok, exp in REVOKED_TOKENS.items() if exp < now]
+    for tok in expired:
+        REVOKED_TOKENS.pop(tok, None)
+
+
+def _revoke_session_token(token: str) -> None:
+    """Invalidate a session token across both RAM and stateless verification."""
+    now = time.time()
+    _prune_revoked_tokens(now)
+    state = SESSION_TOKENS.pop(token, None)
+    exp = state.expires_at if state is not None else (_parse_signed_token(token) or 0)
+    REVOKED_TOKENS[token] = max(float(exp), now + float(session_ttl_seconds()))
+
+
+def create_session_token() -> str:
+    """Create an HMAC-signed session token with TTL and deterministic CSRF."""
+    nonce = secrets.token_hex(16)
+    exp_ts = int(time.time()) + session_ttl_seconds()
+    payload = f"{nonce}.{exp_ts}"
+    token = f"{payload}.{_sign_session_payload(payload)}"
     SESSION_TOKENS[token] = SessionState(
-        expires_at=time.time() + session_ttl_seconds(),
-        csrf_token=secrets.token_urlsafe(32),
+        expires_at=float(exp_ts),
+        csrf_token=_derive_csrf_token(token),
     )
     return token
 
 
 def validate_session_token(token: str) -> bool:
-    """Return whether a session token exists and has not expired."""
+    """Return whether a session token is authentic, unrevoked, and unexpired."""
     if not token:
         return False
-    state = SESSION_TOKENS.get(token)
-    if state is None:
+    now = time.time()
+    if token in REVOKED_TOKENS:
+        if REVOKED_TOKENS[token] < now:
+            REVOKED_TOKENS.pop(token, None)
         return False
-    if state.expires_at < time.time():
-        SESSION_TOKENS.pop(token, None)
+    state = SESSION_TOKENS.get(token)
+    if state is not None:
+        if state.expires_at < now:
+            SESSION_TOKENS.pop(token, None)
+            return False
+        return True
+    exp_ts = _parse_signed_token(token)
+    if exp_ts is None or exp_ts < now:
         return False
     return True
 
 
 def csrf_token_for_session(token: str) -> str:
     """Return the CSRF token tied to an authenticated session."""
-    state = SESSION_TOKENS.get(token)
-    if state is None:
+    if not validate_session_token(token):
         raise HTTPException(status_code=401, detail="Login required")
-    return state.csrf_token
+    state = SESSION_TOKENS.get(token)
+    if state is not None:
+        return state.csrf_token
+    return _derive_csrf_token(token)
+
+
+_API_JOB_SUFFIXES = ("/annotations", "/gaze-labels", "/status.json")
 
 
 def _is_json_or_upload_request(request: Request) -> bool:
-    """Return whether failed auth should be reported as JSON/XHR status."""
-    accept = request.headers.get("accept", "")
-    return request.url.path.startswith("/uploads/") or "application/json" in accept
+    """Return whether failed auth should be reported as 401 instead of 303."""
+    path = request.url.path
+    if path.startswith("/uploads/"):
+        return True
+    if path.startswith("/jobs/") and path.endswith(_API_JOB_SUFFIXES):
+        return True
+    if path.startswith("/sessions/") and path.endswith("/exists"):
+        return True
+    headers = getattr(request, "headers", None) or {}
+    accept = headers.get("accept", "")
+    content_type = headers.get("content-type", "")
+    if "application/json" in accept or "application/json" in content_type:
+        return True
+    if headers.get("x-csrf-token"):
+        return True
+    return False
 
 
 def require_auth(request: Request) -> str:
@@ -592,6 +717,14 @@ def _slug(value: str) -> str:
     if not cleaned:
         raise ValueError("name cannot be empty")
     return cleaned
+
+
+def _slug_or_404(value: str, detail: str = "Not found") -> str:
+    """Sanitize a URL path segment or raise HTTP 404 when it has no valid chars."""
+    try:
+        return _slug(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=detail) from exc
 
 
 VIDEO_LABELS = {"camera_a": "Video A", "camera_b": "Video B"}
@@ -1541,12 +1674,18 @@ def _reserved_session_ids() -> set[str]:
     return {JOB_ROOT.name.lower(), ARCHIVE_DIR_NAME}
 
 
-def _active_job_for_session(safe_id: str, ignore_job_id: str = "") -> str | None:
+def _active_job_for_session(
+    safe_id: str, ignore_job_id: str = "", now: float | None = None
+) -> str | None:
     """Return a job that is still uploading or processing this session.
+
+    Abandoned uploads (no chunk or status activity for ``STALE_UPLOAD_S``) do
+    not block a session ID forever.
 
     Args:
         safe_id: Slugged session ID.
         ignore_job_id: Job to leave out (the caller's own job).
+        now: Optional current timestamp (for testing).
 
     Returns:
         The job ID, or None.
@@ -1557,7 +1696,10 @@ def _active_job_for_session(safe_id: str, ignore_job_id: str = "") -> str | None
         job_dir = meta_path.parent
         if job_dir.name == ignore_job_id:
             continue
-        if read_status(job_dir).get("state") not in ACTIVE_JOB_STATES:
+        state = str(read_status(job_dir).get("state", ""))
+        if state not in ACTIVE_JOB_STATES:
+            continue
+        if state == "uploading" and _is_stale_upload(job_dir, now):
             continue
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1775,10 +1917,25 @@ def resolve_session_file(session_dir: Path, relative_path: str) -> Path:
 
 
 def _client_host(request: Request) -> str:
-    """Return a stable rate-limit key for one client."""
-    if request.client is None:
-        return "unknown"
-    return str(request.client.host)
+    """Return a stable rate-limit key for one client.
+
+    When traffic arrives from loopback (Cloudflare Quick Tunnel or SSH reverse
+    tunnel), prefer ``CF-Connecting-IP`` (or the leftmost ``X-Forwarded-For``
+    hop) so one user's wrong password cannot lock out every lab collaborator.
+    """
+    client = getattr(request, "client", None)
+    host = str(client.host) if client is not None else "unknown"
+    headers = getattr(request, "headers", None)
+    if headers is not None and host in {"127.0.0.1", "::1"}:
+        cf_ip = str(headers.get("cf-connecting-ip", "")).strip()
+        if cf_ip:
+            return cf_ip
+        xff = str(headers.get("x-forwarded-for", "")).strip()
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+    return host
 
 
 def _record_failed_login(client_host: str) -> None:
@@ -1806,9 +1963,9 @@ def _login_is_rate_limited(client_host: str) -> bool:
 
 
 @app.get("/login", response_class=HTMLResponse)
-def login_page() -> HTMLResponse:
+def login_page(error: int = 0) -> HTMLResponse:
     """Render the login page."""
-    return _render_page("login.html", "Login")
+    return _render_page("login.html", "Login", login_error=bool(error))
 
 
 @app.post("/login")
@@ -1819,7 +1976,7 @@ def login(request: Request, password: Annotated[str, Form()]) -> RedirectRespons
         raise HTTPException(status_code=429, detail="Too many failed login attempts")
     if not secrets.compare_digest(password, portal_password()):
         _record_failed_login(client_host)
-        return RedirectResponse("/login", status_code=303)
+        return RedirectResponse("/login?error=1", status_code=303)
     LOGIN_FAILURES.pop(client_host, None)
     token = create_session_token()
     response = RedirectResponse("/", status_code=303)
@@ -1837,9 +1994,14 @@ def login(request: Request, password: Annotated[str, Form()]) -> RedirectRespons
 @app.post("/logout")
 def logout(session_token: Annotated[str, Depends(require_csrf)]) -> RedirectResponse:
     """Clear the current portal session."""
-    SESSION_TOKENS.pop(session_token, None)
+    _revoke_session_token(session_token)
     response = RedirectResponse("/login", status_code=303)
-    response.delete_cookie("portal_session")
+    response.delete_cookie(
+        "portal_session",
+        httponly=True,
+        samesite="strict",
+        secure=cookie_secure(),
+    )
     return response
 
 
@@ -2085,10 +2247,17 @@ async def upload_chunk(
             camera_id,
             camera_meta["original_filename"],
         )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        mode = "r+b" if output_path.exists() else "w+b"
+        with UPLOAD_STATE_LOCK:
+            state = str(read_status(job_dir).get("state", ""))
+            if state != "uploading" or safe_job_id in _FINISHING_JOBS:
+                raise SessionIdInUseError(
+                    f"Upload job {safe_job_id} is no longer accepting chunks (state: {state})."
+                )
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            if not output_path.exists():
+                output_path.touch()
         bytes_written = 0
-        with output_path.open(mode) as output_file:
+        with output_path.open("r+b") as output_file:
             output_file.seek(chunk_index * CHUNK_SIZE_BYTES)
             while True:
                 data = await chunk.read(1024 * 1024)
@@ -2106,6 +2275,10 @@ async def upload_chunk(
                 f"{expected_chunk_size} bytes, received {bytes_written} bytes"
             )
         mark_chunk_received(upload_dir, camera_id, chunk_index, bytes_written)
+        try:
+            os.utime(job_dir / "status.json", None)
+        except OSError:
+            pass
         return JSONResponse(
             {
                 "job_id": safe_job_id,
@@ -2114,12 +2287,46 @@ async def upload_chunk(
                 "received": bytes_written,
             }
         )
+    except SessionIdInUseError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+@app.post("/uploads/{job_id}/abort")
+def abort_chunked_upload(
+    job_id: str,
+    _: Annotated[str, Depends(require_csrf)],
+) -> JSONResponse:
+    """Cancel an in-progress upload, free its session ID, and remove partial files."""
+    safe_job_id = _slug_or_404(job_id, "Job not found")
+    job_dir = JOB_ROOT / safe_job_id
+    if not job_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Job not found")
+    with UPLOAD_STATE_LOCK:
+        state = str(read_status(job_dir).get("state", ""))
+        if state != "uploading" or safe_job_id in _FINISHING_JOBS:
+            return JSONResponse(
+                {"job_id": safe_job_id, "aborted": False, "state": state}
+            )
+        write_status(
+            job_dir,
+            {
+                "state": "failed",
+                "message": "Upload was cancelled or interrupted. You can start again.",
+                "stage": "upload",
+                "current_step": None,
+                "error": "Upload aborted by client.",
+            },
+        )
+    upload_dir = UPLOAD_ROOT / safe_job_id
+    if upload_dir.exists():
+        shutil.rmtree(upload_dir, ignore_errors=True)
+    return JSONResponse({"job_id": safe_job_id, "aborted": True})
+
+
 @app.post("/uploads/{job_id}/finish")
-async def finish_chunked_upload(
+def finish_chunked_upload(
     job_id: str,
     background_tasks: BackgroundTasks,
     _: Annotated[str, Depends(require_csrf)],
@@ -2131,11 +2338,21 @@ async def finish_chunked_upload(
     earlier results they are moved to ``OUTPUT_ROOT/_archive``. A failed
     check marks the job failed with the same plain message.
     """
+    finishing_registered = False
+    safe_job_id = ""
     try:
         safe_job_id = _slug(job_id)
         upload_dir = UPLOAD_ROOT / safe_job_id
         job_dir = JOB_ROOT / safe_job_id
         meta = _read_upload_meta(job_dir)
+        with UPLOAD_STATE_LOCK:
+            state = str(read_status(job_dir).get("state", ""))
+            if state != "uploading" or safe_job_id in _FINISHING_JOBS:
+                raise SessionIdInUseError(
+                    "This upload has already been finalized or is no longer active."
+                )
+            _FINISHING_JOBS.add(safe_job_id)
+            finishing_registered = True
         try:
             durations = check_uploaded_video_lengths(upload_dir, meta)
             must_archive = check_session_id_free(
@@ -2180,6 +2397,10 @@ async def finish_chunked_upload(
         raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    finally:
+        if finishing_registered:
+            with UPLOAD_STATE_LOCK:
+                _FINISHING_JOBS.discard(safe_job_id)
 
 
 # Job states the page keeps polling for; any other state is final for now.
@@ -2288,7 +2509,7 @@ def job_status_json(
     _: Annotated[None, Depends(require_auth)],
 ) -> JSONResponse:
     """Return the job's current status for the job page to poll."""
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="Job not found")
@@ -2301,7 +2522,7 @@ def job_detail(
     session_token: Annotated[str, Depends(require_auth)],
 ) -> HTMLResponse:
     """Render one job status page."""
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
     view = job_status_view(safe_job_id, job_dir)
     result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
@@ -2396,11 +2617,19 @@ def _coverage_rows(job_dir: Path) -> list[dict[str, Any]] | None:
     config_path = job_dir / "job_config.json"
     if not config_path.exists():
         return None
-    session_id = json.loads(config_path.read_text(encoding="utf-8")).get("session_id")
+    try:
+        session_id = json.loads(config_path.read_text(encoding="utf-8")).get(
+            "session_id"
+        )
+    except (OSError, ValueError):
+        return None
     metrics_path = OUTPUT_ROOT / str(session_id) / "session_metrics.csv"
     if not session_id or not metrics_path.exists():
         return None
-    table = pd.read_csv(metrics_path, dtype={"camera_id": str, "block": str})
+    try:
+        table = pd.read_csv(metrics_path, dtype={"camera_id": str, "block": str})
+    except (OSError, ValueError):
+        return None
     rows: list[dict[str, Any]] = []
     for row in table.itertuples():
         share = float(getattr(row, "coverage_both", 0) or 0)
@@ -2420,10 +2649,14 @@ def download_all_sessions_table(
     _: Annotated[None, Depends(require_auth)],
 ) -> FileResponse:
     """Download the combined metrics table across every processed session."""
-    from video_analysis.session_report import ALL_SESSIONS_CSV, build_all_sessions_table
+    from video_analysis.session_report import (
+        ALL_SESSIONS_CSV,
+        atomic_write_csv,
+        build_all_sessions_table,
+    )
 
     out = OUTPUT_ROOT / ALL_SESSIONS_CSV
-    build_all_sessions_table(OUTPUT_ROOT).to_csv(out, index=False)
+    atomic_write_csv(build_all_sessions_table(OUTPUT_ROOT), out)
     return FileResponse(out, filename=ALL_SESSIONS_CSV, media_type="text/csv")
 
 
@@ -2447,12 +2680,14 @@ def download_study_task_table(
 
 def _gaze_label_context(job_id: str) -> tuple[str, Path, dict[str, list], float]:
     """Return (safe job id, session dir, blocks per camera, frame rate)."""
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     config_path = JOB_ROOT / safe_job_id / "job_config.json"
     if not config_path.exists():
         raise HTTPException(status_code=404, detail="Job not found")
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    session_dir = OUTPUT_ROOT / _slug(str(config.get("session_id", "")))
+    session_dir = OUTPUT_ROOT / _slug_or_404(
+        str(config.get("session_id", "")), "Session not found"
+    )
     blocks = {
         camera_id: [SessionBlock(**block) for block in items]
         for camera_id, items in (config.get("blocks_by_camera") or {}).items()
@@ -2462,7 +2697,12 @@ def _gaze_label_context(job_id: str) -> tuple[str, Path, dict[str, list], float]
         raise HTTPException(
             status_code=404, detail="This job has no results to label yet"
         )
-    return safe_job_id, session_dir, blocks, float(config.get("frame_rate", 6.0))
+    return (
+        safe_job_id,
+        session_dir,
+        blocks,
+        float(config.get("frame_rate", PORTAL_DEFAULT_FRAME_RATE)),
+    )
 
 
 def _gaze_label_items(job_id: str) -> tuple[str, Path, dict[str, list[dict]]]:
@@ -2524,7 +2764,7 @@ def gaze_label_frame(
     _: Annotated[None, Depends(require_auth)],
 ) -> FileResponse:
     """Serve one frame image offered on the gaze labeling page."""
-    _, session_dir, items = _gaze_label_items(job_id)
+    _safe_job_id, session_dir, items = _gaze_label_items(job_id)
     names = {item["image_name"] for item in items.get(camera_id, [])}
     if image_name not in names:
         raise HTTPException(status_code=404, detail="Frame not found")
@@ -2562,7 +2802,15 @@ async def submit_gaze_labels(
     _csrf: Annotated[str, Depends(require_csrf)],
 ) -> JSONResponse:
     """Save the colleague's gaze labels next to the session outputs."""
-    saved = _save_gaze_label_submission(job_id, await request.json())
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Request body must be a JSON object"
+        )
+    saved = _save_gaze_label_submission(job_id, payload)
     return JSONResponse({"saved": saved})
 
 
@@ -2576,7 +2824,7 @@ def download_job(
     The zip is looked up inside the job folder as it is now, not at the path
     stored when the job finished (that path goes stale if the data moves).
     """
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
     result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
     if result_zip is None:
@@ -2590,7 +2838,7 @@ def job_log(
     session_token: Annotated[str, Depends(require_auth)],
 ) -> HTMLResponse:
     """Render the plain-text job log."""
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     log_path = JOB_ROOT / safe_job_id / "job.log"
     if not log_path.exists():
         raise HTTPException(status_code=404, detail="Log not available")
@@ -2680,9 +2928,11 @@ def anchor_image(
     _: Annotated[None, Depends(require_auth)],
 ) -> FileResponse:
     """Serve one rendered anchor JPEG."""
-    safe_job_id = _slug(job_id)
-    safe_camera = _slug(camera_id)
-    safe_filename = _slug(filename.replace(".jpg", "")) + ".jpg"
+    safe_job_id = _slug_or_404(job_id, "Anchor image not found")
+    safe_camera = _slug_or_404(camera_id, "Anchor image not found")
+    safe_filename = (
+        _slug_or_404(filename.replace(".jpg", ""), "Anchor image not found") + ".jpg"
+    )
     candidate = JOB_ROOT / safe_job_id / "anchors" / safe_camera / safe_filename
     if not candidate.exists() or not candidate.is_file():
         raise HTTPException(status_code=404, detail="Anchor image not found")
@@ -2695,10 +2945,10 @@ def annotate_job(
     session_token: Annotated[str, Depends(require_auth)],
 ) -> HTMLResponse:
     """Render the parent/child annotation page for a job."""
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
     manifests = _read_anchor_manifests(job_dir)
-    if not manifests:
+    if not manifests or not any(manifests.values()):
         raise HTTPException(
             status_code=404, detail="No anchor frames available for this job"
         )
@@ -2763,16 +3013,19 @@ async def submit_annotations(
     (queued, running, complete, failed), an empty submission, or a second
     submit returns 409 with a plain message, so phase 2 starts once.
     """
-    safe_job_id = _slug(job_id)
+    safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
     if not job_dir.exists():
         raise HTTPException(status_code=404, detail="Job not found")
     manifests = _read_anchor_manifests(job_dir)
-    if not manifests:
+    if not manifests or not any(manifests.values()):
         raise HTTPException(
             status_code=400, detail="No anchor frames to label for this job"
         )
-    body = await request.json()
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
     annotations = body.get("annotations") if isinstance(body, dict) else None
     annotations = annotations or {}
     if not isinstance(annotations, dict):
@@ -2850,7 +3103,7 @@ def main() -> None:
     """Run the portal with uvicorn."""
     import uvicorn
 
-    host = os.environ.get("PORTAL_HOST", "0.0.0.0")
+    host = os.environ.get("PORTAL_HOST", "127.0.0.1")
     port = int(os.environ.get("PORTAL_PORT", "8080"))
     uvicorn.run("portal.app:app", host=host, port=port)
 

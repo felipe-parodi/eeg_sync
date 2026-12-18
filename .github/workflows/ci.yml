@@ -34,8 +34,17 @@ jobs:
       - name: Check formatting with black
         run: black --check .
 
+      - name: Check portal JavaScript syntax
+        run: |
+          for f in src/portal/static/*.js; do
+            node --check "$f"
+          done
+
       - name: Run tests
         run: pytest tests/ -v --tb=short
+
+      - name: Type check portal
+        run: mypy --follow-imports=silent src/portal/
 
       - name: Type check (advisory)
         run: mypy src/sync_eeg_vid/ src/video_inference/ src/video_analysis/ src/gaze_analysis/ || true

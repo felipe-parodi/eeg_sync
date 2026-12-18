@@ -223,6 +223,23 @@ def compress_one_video(
 ) -> dict[str, Any]:
     """Compress one video and return a JSON-serializable summary."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not settings.overwrite and output_path.exists():
+        print(
+            f"Skipping {input_path.name}: {output_path.name} already exists "
+            "(--no-overwrite)."
+        )
+        return {
+            "input_path": str(input_path),
+            "output_path": str(output_path),
+            "encoder": None,
+            "input_size_mb": _size_mb(input_path),
+            "output_size_mb": _size_mb(output_path),
+            "warning": None,
+            "executed": False,
+            "skipped": True,
+            "command": [],
+        }
+
     errors: list[str] = []
     for encoder in encoders:
         command = build_ffmpeg_command(input_path, output_path, settings, encoder)
@@ -235,12 +252,19 @@ def compress_one_video(
                 "executed": False,
                 "command": command,
             }
+        existed_before = output_path.exists()
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                f"ffmpeg executable '{settings.ffmpeg_bin}' was not found. "
+                "Install ffmpeg and add it to PATH, or place ffmpeg.exe in the "
+                "same folder as this script (or pass --ffmpeg-bin)."
+            ) from error
         except subprocess.CalledProcessError as error:
             stderr = error.stderr.strip() if error.stderr else "no stderr"
             errors.append(f"{encoder}: {stderr}")
-            if output_path.exists():
+            if not existed_before and output_path.exists():
                 output_path.unlink()
             continue
 
