@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 # COCO keypoints 0-4 are head region: nose, left eye, right eye, left ear, right ear
 COCO_HEAD_KEYPOINTS = ["kp_000", "kp_001", "kp_002", "kp_003", "kp_004"]
@@ -137,14 +140,157 @@ def _head_bbox_from_body_bbox(
     return (x1, y1, x2, y2)
 
 
+def match_detected_heads_to_tracks(
+    tracks_df: pd.DataFrame,
+    heads_by_frame: Mapping[int, np.ndarray],
+    *,
+    image_width: int | None = None,
+    image_height: int | None = None,
+) -> dict[tuple[int, int], tuple[float, float, float, float]]:
+    """Match per-frame external head detections (e.g. Awiros) 1-to-1 to tracked people.
+
+    Args:
+        tracks_df: ``tracks_2d`` DataFrame with ``frame_idx``, ``track_id``,
+            and pixel ``bbox_x1..bbox_y2``.
+        heads_by_frame: Mapping ``frame_idx -> (M, 4)`` ``xyxy`` pixel head boxes.
+        image_width: Optional frame width; if both width and height are provided,
+            returned boxes are normalized to ``[0, 1]``. Otherwise returned in pixels.
+        image_height: Optional frame height for normalization.
+
+    Returns:
+        Dict ``(frame_idx, track_id) -> (x1, y1, x2, y2)`` ready to pass as
+        ``head_boxes`` to :func:`extract_head_bboxes`.
+    """
+    matched: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    if tracks_df.empty or not heads_by_frame:
+        return matched
+
+    normalize = image_width is not None and image_height is not None
+    for frame_idx, group in tracks_df.groupby("frame_idx", sort=False):
+        f_int = int(frame_idx)
+        h_raw = heads_by_frame.get(f_int)
+        if h_raw is None or len(h_raw) == 0:
+            continue
+        hb = np.asarray(h_raw, dtype=np.float64).reshape(-1, 4)
+        pb = group[["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]].to_numpy(float)
+        tids = group["track_id"].to_numpy(int)
+
+        cost = np.full((len(hb), len(pb)), 1e3, dtype=np.float64)
+        for i, h_box in enumerate(hb):
+            hcx = 0.5 * (h_box[0] + h_box[2])
+            hcy = 0.5 * (h_box[1] + h_box[3])
+            for j, p_box in enumerate(pb):
+                pw = max(1.0, p_box[2] - p_box[0])
+                ph = max(1.0, p_box[3] - p_box[1])
+                in_x = (p_box[0] - 0.15 * pw) <= hcx <= (p_box[2] + 0.15 * pw)
+                in_y = (p_box[1] - 0.20 * ph) <= hcy <= (p_box[1] + 0.70 * ph)
+                if in_x and in_y:
+                    top_dist = abs(h_box[1] - p_box[1]) / ph
+                    ctr_dist = abs(hcx - 0.5 * (p_box[0] + p_box[2])) / pw
+                    cost[i, j] = top_dist + 0.25 * ctr_dist
+
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for r, c in zip(row_ind, col_ind):
+            if cost[r, c] >= 100.0:
+                continue
+            hx1, hy1, hx2, hy2 = (float(v) for v in hb[r])
+            if normalize:
+                hx1 = max(0.0, min(1.0, hx1 / float(image_width)))
+                hy1 = max(0.0, min(1.0, hy1 / float(image_height)))
+                hx2 = max(0.0, min(1.0, hx2 / float(image_width)))
+                hy2 = max(0.0, min(1.0, hy2 / float(image_height)))
+            if hx2 > hx1 and hy2 > hy1:
+                matched[(f_int, int(tids[c]))] = (hx1, hy1, hx2, hy2)
+    return matched
+
+
+def _parse_head_boxes_override(
+    head_boxes: Mapping[tuple[int, int], Sequence[float]] | pd.DataFrame | None,
+    image_width: int,
+    image_height: int,
+    *,
+    normalized: bool | None = None,
+    default_source: str = "awiros_head",
+) -> dict[tuple[int, int], tuple[tuple[float, float, float, float], str]]:
+    """Normalize an opt-in external ``head_boxes`` override into ``(frame, track) -> (norm_box, source)``."""
+    if head_boxes is None:
+        return {}
+
+    raw_items: list[tuple[int, int, tuple[float, float, float, float], str]] = []
+    if isinstance(head_boxes, pd.DataFrame):
+        if head_boxes.empty:
+            return {}
+        if {"head_x1", "head_y1", "head_x2", "head_y2"}.issubset(head_boxes.columns):
+            cols = ("head_x1", "head_y1", "head_x2", "head_y2")
+            inferred_norm = True
+        elif {"bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}.issubset(head_boxes.columns):
+            cols = ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")
+            inferred_norm = False
+        elif {"x1", "y1", "x2", "y2"}.issubset(head_boxes.columns):
+            cols = ("x1", "y1", "x2", "y2")
+            inferred_norm = False
+        else:
+            raise ValueError(
+                "head_boxes DataFrame must contain head_x1..head_y2, bbox_x1..bbox_y2, or x1..y2."
+            )
+        has_src = "head_source" in head_boxes.columns
+        for row in head_boxes.itertuples(index=False):
+            coords = tuple(float(getattr(row, c)) for c in cols)
+            src = str(getattr(row, "head_source")) if has_src else default_source
+            raw_items.append((int(row.frame_idx), int(row.track_id), coords, src))
+    else:
+        inferred_norm = None
+        for (f_idx, tid), box in head_boxes.items():
+            if box is None or len(box) != 4:
+                continue
+            coords = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            raw_items.append((int(f_idx), int(tid), coords, default_source))
+
+    if not raw_items:
+        return {}
+
+    if normalized is None:
+        if inferred_norm is not None:
+            is_norm = inferred_norm
+        else:
+            max_coord = max(max(c) for _, _, c, _ in raw_items)
+            is_norm = max_coord <= 1.0 + 1e-6
+    else:
+        is_norm = bool(normalized)
+
+    parsed: dict[tuple[int, int], tuple[tuple[float, float, float, float], str]] = {}
+    for f_idx, tid, (x1, y1, x2, y2), src in raw_items:
+        if not np.isfinite([x1, y1, x2, y2]).all():
+            continue
+        if not is_norm:
+            x1 /= float(image_width)
+            y1 /= float(image_height)
+            x2 /= float(image_width)
+            y2 /= float(image_height)
+        nx1 = max(0.0, min(1.0, x1))
+        ny1 = max(0.0, min(1.0, y1))
+        nx2 = max(0.0, min(1.0, x2))
+        ny2 = max(0.0, min(1.0, y2))
+        if nx2 > nx1 and ny2 > ny1:
+            parsed[(f_idx, tid)] = ((nx1, ny1, nx2, ny2), src)
+    return parsed
+
+
 def extract_head_bboxes(
     pose_df: pd.DataFrame,
     tracks_df: pd.DataFrame,
     image_width: int = 854,
     image_height: int = 480,
     kp_conf_threshold: float = _DEFAULT_KP_CONF,
+    head_boxes: Mapping[tuple[int, int], Sequence[float]] | pd.DataFrame | None = None,
+    head_boxes_normalized: bool | None = None,
 ) -> pd.DataFrame:
     """Extract normalized head bounding boxes for every person in every frame.
+
+    Opt-in override: when ``head_boxes`` is supplied (e.g. Awiros full-head
+    detections keyed by ``(frame_idx, track_id)`` or a DataFrame), uses the
+    detected full-head box first (``head_source="awiros_head"``) and falls back
+    cleanly to the 5-keypoint path and body-bbox fallback whenever missing.
 
     Primary path: uses COCO head keypoints (kp_000-kp_004) when at least 2
     finite keypoints pass the confidence threshold. Adds 20% padding around
@@ -164,6 +310,10 @@ def extract_head_bboxes(
         image_width: Frame width in pixels.
         image_height: Frame height in pixels.
         kp_conf_threshold: Minimum keypoint confidence for head keypoints.
+        head_boxes: Optional external head box override mapping
+            ``(frame_idx, track_id) -> (x1, y1, x2, y2)`` or DataFrame.
+        head_boxes_normalized: Explicit coordinate convention for ``head_boxes``
+            (``True`` = ``[0, 1]``, ``False`` = pixels, ``None`` = auto-detect).
 
     Returns:
         DataFrame with columns: frame_idx, timestamp_s, track_id,
@@ -183,7 +333,35 @@ def extract_head_bboxes(
     base["_order"] = np.arange(len(base), dtype=int)
     base["timestamp_s"] = base["timestamp_s"].astype(float)
 
-    # Vectorized keypoint head boxes.
+    overrides = _parse_head_boxes_override(
+        head_boxes, image_width, image_height, normalized=head_boxes_normalized
+    )
+    ov_rows = pd.DataFrame(columns=[*HEAD_BBOX_COLUMNS, "_order"])
+    if overrides:
+        ov_records = [
+            {
+                "frame_idx": f_idx,
+                "track_id": tid,
+                "head_x1": box[0],
+                "head_y1": box[1],
+                "head_x2": box[2],
+                "head_y2": box[3],
+                "head_source": src,
+            }
+            for (f_idx, tid), (box, src) in overrides.items()
+        ]
+        ov_df = pd.DataFrame(ov_records)
+        ov_rows = base.merge(ov_df, on=["frame_idx", "track_id"], how="inner")[
+            [*HEAD_BBOX_COLUMNS, "_order"]
+        ]
+
+    if ov_rows.empty:
+        base_unmatched = base
+    else:
+        ov_orders = set(ov_rows["_order"].tolist())
+        base_unmatched = base[~base["_order"].isin(ov_orders)]
+
+    # Vectorized keypoint head boxes for non-overridden pairs.
     xs_all = pose_df["x_m"].to_numpy(dtype=float)
     ys_all = pose_df["y_m"].to_numpy(dtype=float)
     confs_all = pose_df["keypoint_confidence"].to_numpy(dtype=float)
@@ -194,7 +372,7 @@ def extract_head_bboxes(
         & np.isfinite(ys_all)
     )
     kp_rows = pd.DataFrame(columns=[*HEAD_BBOX_COLUMNS, "_order"])
-    if kp_mask.any():
+    if kp_mask.any() and not base_unmatched.empty:
         good_kps = pose_df.loc[kp_mask, ["frame_idx", "track_id", "x_m", "y_m"]].copy()
         good_kps["x_m"] = good_kps["x_m"].astype(float)
         good_kps["y_m"] = good_kps["y_m"].astype(float)
@@ -245,16 +423,16 @@ def extract_head_bboxes(
                 kp_valid["head_x2"] = hx2[valid_kp]
                 kp_valid["head_y2"] = hy2[valid_kp]
                 kp_valid["head_source"] = "keypoints"
-                kp_rows = base.merge(
+                kp_rows = base_unmatched.merge(
                     kp_valid, on=["frame_idx", "track_id"], how="inner"
                 )[[*HEAD_BBOX_COLUMNS, "_order"]]
 
     # Vectorized body-bbox fallback for remaining (frame_idx, track_id) pairs.
     if kp_rows.empty:
-        remaining = base
+        remaining = base_unmatched
     else:
         matched_orders = set(kp_rows["_order"].tolist())
-        remaining = base[~base["_order"].isin(matched_orders)]
+        remaining = base_unmatched[~base_unmatched["_order"].isin(matched_orders)]
 
     fb_rows = pd.DataFrame(columns=[*HEAD_BBOX_COLUMNS, "_order"])
     if not remaining.empty and not tracks_df.empty:
@@ -306,7 +484,7 @@ def extract_head_bboxes(
                     fb_valid["head_source"] = "body_bbox_fallback"
                     fb_rows = fb_valid[[*HEAD_BBOX_COLUMNS, "_order"]]
 
-    parts = [df for df in (kp_rows, fb_rows) if not df.empty]
+    parts = [df for df in (ov_rows, kp_rows, fb_rows) if not df.empty]
     if not parts:
         return pd.DataFrame(columns=HEAD_BBOX_COLUMNS)
 
