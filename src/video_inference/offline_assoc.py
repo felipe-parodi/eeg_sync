@@ -1187,7 +1187,7 @@ def _apply_siglip2_to_frames(
     backend = SigLIP2Backend(
         siglip2_model,
         device=resolved,
-        half=not resolved.startswith("cpu"),
+        half=resolved.startswith("cuda"),
         clutter_bank_thr=clutter_bank_thr,
     )
     pad_frac = 0.10 if compute_clutter else 0.0
