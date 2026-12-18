@@ -70,6 +70,7 @@ class SamplingConfig:
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
     max_videos: Optional[int] = None
+    all_train: bool = False
 
 
 def parse_video_name(filename: str) -> VideoMeta:
@@ -263,7 +264,7 @@ def extract_frame(
         True if the frame file was written.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    proc = subprocess.run(
         [
             ffmpeg_bin,
             "-hide_banner",
@@ -284,7 +285,7 @@ def extract_frame(
         text=True,
         check=False,
     )
-    return out_path.exists()
+    return proc.returncode == 0 and out_path.exists()
 
 
 def _sample_one_video(
@@ -323,7 +324,11 @@ def _sample_one_video(
         )
 
     keep = set(
-        dedup_indices([row["dhash"] for row in extracted], config.dedup_threshold)
+        select_indices(
+            [row["dhash"] for row in extracted],
+            config.dedup_mode,
+            config.dedup_threshold,
+        )
     )
     rows: List[Dict[str, object]] = []
     for index, row in enumerate(extracted):
@@ -386,16 +391,17 @@ def _write_manifest(rows: Sequence[Dict[str, object]], manifest_path: Path) -> P
 
 
 def sample_one_session(
-    session: "object", config: SamplingConfig
+    session: "object", config: SamplingConfig, split: str = "train"
 ) -> List[Dict[str, object]]:
     """Sample, extract, and dedup frames inside one session's valid spans.
 
     Args:
         session: A ``pose_training.timing.SessionTiming`` (video + spans).
         config: Sampling configuration (``sample_fps``, caps, dedup, codecs).
+        split: Dataset split assigned to this session's participant.
 
     Returns:
-        Manifest rows for the kept frames (all marked ``split='train'``).
+        Manifest rows for the kept frames.
     """
     spans = session.sampling_spans()
     timestamps = timestamps_in_spans(
@@ -422,7 +428,7 @@ def sample_one_session(
                 "frame_path": out_path,
                 "participant": session.participant_id,
                 "angle": session.camera,
-                "split": "train",
+                "split": split,
                 "source_video": session.video_path.name,
                 "source_timestamp_s": round(float(timestamp), 3),
                 "dhash": dhash(image),
@@ -445,10 +451,12 @@ def sample_one_session(
 
 
 def sample_sessions(sessions: Sequence["object"], config: SamplingConfig) -> Path:
-    """Window-aware, all-train sampling over timing sessions.
+    """Window-aware, participant-disjoint sampling over timing sessions.
 
-    Only sessions with a video on disk and at least one valid span are sampled;
-    every kept frame is assigned to the train split (no leave-one-session-out).
+    Only sessions with a video on disk and at least one valid span are sampled.
+    Participants are split into train/val/test via :func:`assign_splits` unless
+    ``config.all_train`` is True (intended only for final retrains after
+    hyperparameter lock).
 
     Args:
         sessions: ``SessionTiming`` records from ``pose_training.timing``.
@@ -463,11 +471,22 @@ def sample_sessions(sessions: Sequence["object"], config: SamplingConfig) -> Pat
     sampleable = [s for s in sessions if s.is_sampleable]
     if not sampleable:
         raise ValueError("No sampleable sessions (need a video and a valid span).")
+    if config.all_train:
+        splits = {s.participant_id: "train" for s in sampleable}
+    else:
+        splits = assign_splits(
+            [s.participant_id for s in sampleable],
+            n_test=config.n_test_participants,
+            n_val=config.n_val_participants,
+            seed=config.seed,
+        )
     config.output_dir.mkdir(parents=True, exist_ok=True)
     all_rows: List[Dict[str, object]] = []
     with ThreadPoolExecutor(max_workers=config.workers) as pool:
         futures = {
-            pool.submit(sample_one_session, session, config): session
+            pool.submit(
+                sample_one_session, session, config, splits[session.participant_id]
+            ): session
             for session in sampleable
         }
         for future in as_completed(futures):
@@ -566,7 +585,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--use-timing",
         action="store_true",
-        help="Window-aware, all-train sampling from the timing workbook.",
+        help="Window-aware sampling from the timing workbook (participant-disjoint splits by default).",
+    )
+    parser.add_argument(
+        "--all-train",
+        action="store_true",
+        help="Assign all participants to train (only for final retrain after hyperparameter lock).",
     )
     parser.add_argument(
         "--xlsx",
@@ -595,6 +619,7 @@ def main() -> None:
         workers=args.workers,
         seed=args.seed,
         max_videos=args.max_videos,
+        all_train=args.all_train,
     )
     if args.use_timing:
         from .timing import DEFAULT_XLSX, load_session_timings

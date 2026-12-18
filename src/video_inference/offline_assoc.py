@@ -171,6 +171,35 @@ class FrameDetections:
     conf: np.ndarray  # (n,)
     keypoints: np.ndarray  # (n, 17, 3)
     embeddings: np.ndarray  # (n, d), L2-normalized
+    window_name: str | None = None
+
+
+def _is_in_exclusion(
+    t: float, exclusion_windows: Sequence[tuple[float, float]]
+) -> bool:
+    """Return True if timestamp ``t`` lies strictly inside an exclusion window."""
+    return any(ex_s < t < ex_e for ex_s, ex_e in exclusion_windows)
+
+
+def _crosses_boundary(
+    frames: Sequence[FrameDetections],
+    p0: int,
+    p1: int,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> bool:
+    """Return True if ``p0 -> p1`` crosses a window boundary or exclusion gap."""
+    w0 = frames[p0].window_name
+    w1 = frames[p1].window_name
+    if w0 is not None and w1 is not None and w0 != w1:
+        return True
+    t0 = frames[p0].timestamp_s
+    t1 = frames[p1].timestamp_s
+    if t1 < t0:
+        return True
+    for ex_s, ex_e in exclusion_windows:
+        if t0 < ex_e and ex_s < t1:
+            return True
+    return False
 
 
 @dataclass
@@ -316,6 +345,7 @@ def build_tracklets(
     frames: Sequence[FrameDetections],
     cfg: AssocConfig,
     candidates: Sequence[np.ndarray] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
 ) -> list[Tracklet]:
     """Link per-frame detections into conservative tracklets.
 
@@ -324,13 +354,16 @@ def build_tracklets(
     gated by ``link_iou``. A link is refused when a rival detection or rival
     tracklet is nearly as good (``ambiguity_margin``): the tracklet then ends
     and the detection starts a new one, so tracklets do not hop between people.
-    A tracklet also ends after ``max_gap_s`` without a match.
+    A tracklet also ends after ``max_gap_s`` without a match or at any
+    analysis-window / exclusion boundary.
 
     Args:
         frames: Per-frame detections.
         cfg: Association parameters.
         candidates: Optional per-frame detection indices to use; defaults to
             :func:`dedup_frame` of each frame.
+        exclusion_windows: Optional ``(start_s, end_s)`` exclusion spans that
+            tracklets must never bridge across.
 
     Returns:
         All tracklets.
@@ -342,7 +375,11 @@ def build_tracklets(
         t = frame.timestamp_s
         still = []
         for tr in active:
-            (still if t - tr.last_t <= cfg.max_gap_s + 1e-6 else finished).append(tr)
+            can_continue = (
+                0.0 <= t - tr.last_t <= cfg.max_gap_s + 1e-6
+                and not _crosses_boundary(frames, tr.frames[-1], pos, exclusion_windows)
+            )
+            (still if can_continue else finished).append(tr)
         active = still
         cand = (
             dedup_frame(frame, cfg)
@@ -467,33 +504,68 @@ def _localize_anchor_labels(
     votes: dict[int, list[tuple[int, str]]],
     times: np.ndarray,
     window_s: float,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
 ) -> tuple[list[Tracklet], dict[int, str]]:
     """Keep anchor labels only near the anchors; split off the rest of the tracklet.
 
     An anchor proves who a tracklet is at the anchor frame, not minutes later:
     an undetected identity hop would otherwise carry the label to the wrong
-    person. The parts further than ``window_s`` from every anchor become
-    ordinary tracklets labeled by evidence.
+    person. The parts further than ``window_s`` from every anchor (or across
+    an analysis-window / exclusion boundary) become ordinary tracklets labeled
+    by evidence.
     """
     out: list[Tracklet] = []
     labels: dict[int, str] = {}
     for k, tr in enumerate(tracklets):
-        if k not in votes:
+        if k not in votes or not votes[k]:
             out.append(tr)
             continue
+        role = votes[k][0][1]
         positions = [p for p, _ in votes[k]]
-        t_lo = times[min(positions)] - window_s
-        t_hi = times[max(positions)] + window_s
-        lo = int(np.searchsorted(times, t_lo, side="left"))
-        hi = int(np.searchsorted(times, t_hi, side="right"))
-        before, rest = tr.split(lo)
-        middle, after = rest.split(hi)
-        for piece, forced in ((before, False), (middle, True), (after, False)):
-            if not piece.frames:
-                continue
-            if forced:
-                labels[len(out)] = votes[k][0][1]
+        forced_mask = np.zeros(len(tr.frames), dtype=bool)
+        for p in positions:
+            t_anchor = float(times[p])
+            t_lo = t_anchor - window_s
+            t_hi = t_anchor + window_s
+            for ex_s, ex_e in exclusion_windows:
+                if ex_e <= t_anchor:
+                    t_lo = max(t_lo, ex_e)
+                elif ex_s >= t_anchor:
+                    t_hi = min(t_hi, ex_s)
+            anchor_w = frames[p].window_name if frames is not None else None
+            for idx, q in enumerate(tr.frames):
+                if not (t_lo <= float(times[q]) <= t_hi):
+                    continue
+                if (
+                    frames is not None
+                    and anchor_w is not None
+                    and frames[q].window_name is not None
+                    and frames[q].window_name != anchor_w
+                ):
+                    continue
+                forced_mask[idx] = True
+
+        # Split into maximal contiguous runs of forced vs unforced detections.
+        start = 0
+        n_det = len(tr.frames)
+        while start < n_det:
+            is_forced = bool(forced_mask[start])
+            end = start + 1
+            while end < n_det and bool(forced_mask[end]) == is_forced:
+                end += 1
+            piece = Tracklet(
+                frames=tr.frames[start:end],
+                dets=tr.dets[start:end],
+                boxes=tr.boxes[start:end],
+                confs=tr.confs[start:end],
+                embs=tr.embs[start:end],
+                last_t=float(times[tr.frames[end - 1]]),
+            )
+            if is_forced:
+                labels[len(out)] = role
             out.append(piece)
+            start = end
     return out, labels
 
 
@@ -503,7 +575,12 @@ def _anchor_votes(
     anchors: Sequence[AnchorBoxes],
     cfg: AssocConfig,
 ) -> dict[int, list[tuple[int, str]]]:
-    """Map tracklet index -> list of (frame position, role) anchor votes."""
+    """Map tracklet index -> list of (frame position, role) anchor votes.
+
+    Matching within each anchor frame is strictly 1-to-1 between the parent
+    and child anchor boxes and the frame's detections so a single detection
+    can never receive conflicting votes from the same anchor.
+    """
     times = np.asarray([f.timestamp_s for f in frames])
     owner = {
         (pos, det): k
@@ -517,11 +594,20 @@ def _anchor_votes(
         pos = int(np.argmin(np.abs(times - anchor.timestamp_s)))
         if abs(times[pos] - anchor.timestamp_s) > 0.05:
             continue
-        for role, box in (("parent", anchor.parent_box), ("child", anchor.child_box)):
-            det = _find_det(frames[pos], box, cfg.anchor_iou)
-            if det is None or (pos, det) not in owner:
+        frame_boxes = frames[pos].boxes
+        if len(frame_boxes) == 0:
+            continue
+        anchor_boxes = np.asarray([anchor.parent_box, anchor.child_box], dtype=float)
+        iou = box_iou_matrix(anchor_boxes, frame_boxes)
+        cost = np.where(iou >= cfg.anchor_iou, -iou, 1e6)
+        rows, cols = linear_sum_assignment(cost)
+        for r_idx, det in zip(rows, cols):
+            det_i = int(det)
+            if iou[r_idx, det_i] < cfg.anchor_iou:
                 continue
-            votes.setdefault(owner[(pos, det)], []).append((pos, role))
+            if (pos, det_i) not in owner:
+                continue
+            votes.setdefault(owner[(pos, det_i)], []).append((pos, ROLES[int(r_idx)]))
     return votes
 
 
@@ -529,18 +615,36 @@ def _best_split(tr: Tracklet, lo_pos: int, hi_pos: int) -> int:
     """Frame position in (lo_pos, hi_pos] where appearance changes the most."""
     idx = [i for i, p in enumerate(tr.frames) if lo_pos < p <= hi_pos]
     if not idx:
-        return (lo_pos + hi_pos + 1) // 2
+        return max(lo_pos + 1, min(hi_pos, (lo_pos + hi_pos + 1) // 2))
     embs = np.asarray(tr.embs)
     best_i, best_sim = idx[0], np.inf
     for i in idx:
-        before = embs[max(0, i - 3) : i].mean(axis=0)
-        after = embs[i : i + 3].mean(axis=0)
+        before_slice = embs[max(0, i - 3) : i]
+        after_slice = embs[i : i + 3]
+        if len(before_slice) == 0 or len(after_slice) == 0:
+            continue
+        before = before_slice.mean(axis=0)
+        after = after_slice.mean(axis=0)
         sim = float(
             before @ after / (np.linalg.norm(before) * np.linalg.norm(after) + 1e-12)
         )
         if sim < best_sim:
             best_i, best_sim = i, sim
     return tr.frames[best_i]
+
+
+def _dedup_same_frame_votes(
+    raw_votes: Sequence[tuple[int, str]],
+) -> list[tuple[int, str]]:
+    """Collapse duplicate votes at the same frame; drop same-frame conflicts."""
+    by_pos: dict[int, set[str]] = {}
+    for pos, role in raw_votes:
+        by_pos.setdefault(pos, set()).add(role)
+    return [
+        (pos, next(iter(roles)))
+        for pos, roles in sorted(by_pos.items())
+        if len(roles) == 1
+    ]
 
 
 def _split_conflicting(
@@ -550,7 +654,7 @@ def _split_conflicting(
     out: list[Tracklet] = []
     labels: dict[int, str] = {}
     for k, tr in enumerate(tracklets):
-        pieces = [(tr, sorted(votes.get(k, [])))]
+        pieces = [(tr, _dedup_same_frame_votes(votes.get(k, [])))]
         done: list[tuple[Tracklet, list[tuple[int, str]]]] = []
         while pieces:
             piece, pv = pieces.pop()
@@ -560,10 +664,18 @@ def _split_conflicting(
             if change is None:
                 done.append((piece, pv))
                 continue
-            at = _best_split(piece, pv[change - 1][0], pv[change][0])
+            lo_pos = pv[change - 1][0]
+            hi_pos = pv[change][0]
+            at = _best_split(piece, lo_pos, hi_pos)
+            at = max(lo_pos + 1, min(hi_pos, at))
             left, right = piece.split(at)
-            pieces.append((left, [v for v in pv if v[0] < at]))
-            pieces.append((right, [v for v in pv if v[0] >= at]))
+            left_pv = [v for v in pv if v[0] < at]
+            right_pv = [v for v in pv if v[0] >= at]
+            if len(left_pv) == len(pv) or len(right_pv) == len(pv):
+                done.append((piece, []))
+                continue
+            pieces.append((left, left_pv))
+            pieces.append((right, right_pv))
         for piece, pv in done:
             if not piece.frames:
                 continue
@@ -634,13 +746,22 @@ def _fit_size_model(
     is_parent_arr = np.asarray(is_parent)
     if is_parent_arr.sum() < 20 or (~is_parent_arr).sum() < 20:
         return None
+    ys_arr = np.asarray(ys, dtype=float)
     design = np.column_stack([np.asarray(xs), is_parent_arr, ~is_parent_arr]).astype(
         float
     )
-    coef, *_ = np.linalg.lstsq(design, np.asarray(ys), rcond=None)
-    resid = np.asarray(ys) - design @ coef
+    coef, *_ = np.linalg.lstsq(design, ys_arr, rcond=None)
+    slope = float(coef[0])
+    if slope < 0.0:
+        slope = 0.0
+        a_p = float(np.mean(ys_arr[is_parent_arr]))
+        a_c = float(np.mean(ys_arr[~is_parent_arr]))
+        resid = ys_arr - np.where(is_parent_arr, a_p, a_c)
+    else:
+        a_p, a_c = float(coef[1]), float(coef[2])
+        resid = ys_arr - design @ coef
     sigma = max(float(np.std(resid)), 0.1)
-    return float(coef[0]), float(coef[1]), float(coef[2]), sigma
+    return slope, a_p, a_c, sigma
 
 
 def _size_llr(tr: Tracklet, model: SizeModel, cap: float = 3.0) -> np.ndarray:
@@ -701,6 +822,8 @@ def _best_chain(
     node_weight: np.ndarray,
     times: np.ndarray,
     cfg: AssocConfig,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
 ) -> list[int]:
     """Highest-scoring sequence of time-disjoint tracklets for one role.
 
@@ -748,18 +871,24 @@ def _best_chain(
                 gap = t_start - times[ends[i]]
                 last_box = np.asarray(tracklets[i].boxes[-1])
                 trans = 0.0
-                if gap <= cfg.continuity_gap_s and (
-                    box_iou_matrix(last_box[None], first_box[None])[0, 0] > 0.1
-                ):
-                    trans = cfg.continuity_bonus
-                elif gap <= cfg.jump_window_s:
-                    c_i = (last_box[:2] + last_box[2:]) / 2
-                    c_j = (first_box[:2] + first_box[2:]) / 2
-                    height = max(
-                        last_box[3] - last_box[1], first_box[3] - first_box[1], 1.0
-                    )
-                    if np.linalg.norm(c_i - c_j) > cfg.jump_max * height:
-                        trans = -cfg.jump_penalty
+                crossed = frames is not None and _crosses_boundary(
+                    frames, int(ends[i]), sj, exclusion_windows
+                )
+                if not crossed:
+                    if gap <= cfg.continuity_gap_s and (
+                        box_iou_matrix(last_box[None], first_box[None])[0, 0] > 0.1
+                    ):
+                        trans = cfg.continuity_bonus
+                    elif gap <= cfg.jump_window_s:
+                        c_i = (last_box[:2] + last_box[2:]) / 2
+                        c_j = (first_box[:2] + first_box[2:]) / 2
+                        height = max(
+                            last_box[3] - last_box[1],
+                            first_box[3] - first_box[1],
+                            1.0,
+                        )
+                        if np.linalg.norm(c_i - c_j) > cfg.jump_max * height:
+                            trans = -cfg.jump_penalty
                 if dp[i] + trans > best:
                     best, arg = dp[i] + trans, i
         dp[j] = node_weight[j] + best
@@ -785,6 +914,7 @@ def associate_two_people(
     frames: Sequence[FrameDetections],
     anchors: Sequence[AnchorBoxes],
     cfg: AssocConfig | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
 ) -> pd.DataFrame:
     """Assign parent/child identities to detections across a whole recording.
 
@@ -800,6 +930,8 @@ def associate_two_people(
         frames: Per-frame candidate detections, in time order.
         anchors: Human parent/child boxes on some frames (may be empty).
         cfg: Association parameters.
+        exclusion_windows: Optional ``(start_s, end_s)`` exclusion spans that
+            must not be bridged or filled.
 
     Returns:
         One row per assigned detection with columns ``frame_idx``,
@@ -808,16 +940,31 @@ def associate_two_people(
         ``filled`` (True when the row came from gap filling).
     """
     cfg = cfg or AssocConfig()
-    times = np.asarray([f.timestamp_s for f in frames])
-    kept = [dedup_frame(f, cfg) for f in frames]
+    if not frames:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    times = np.asarray([f.timestamp_s for f in frames], dtype=float)
+    kept = [
+        (
+            np.asarray([], dtype=int)
+            if exclusion_windows and _is_in_exclusion(f.timestamp_s, exclusion_windows)
+            else dedup_frame(f, cfg)
+        )
+        for f in frames
+    ]
     strong = [k[f.conf[k] >= cfg.track_conf] for f, k in zip(frames, kept)]
     faint = [k[f.conf[k] < cfg.track_conf] for f, k in zip(frames, kept)]
-    tracklets = build_tracklets(frames, cfg, strong)
+    tracklets = build_tracklets(
+        frames, cfg, strong, exclusion_windows=exclusion_windows
+    )
     tracklets += [
         tr
-        for tr in build_tracklets(frames, cfg, faint)
+        for tr in build_tracklets(
+            frames, cfg, faint, exclusion_windows=exclusion_windows
+        )
         if times[tr.frames[-1]] - times[tr.frames[0]] >= cfg.min_faint_s
     ]
+    if not tracklets:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
 
     tracklets = _split_at_identity_changes(tracklets, cfg)
     votes = _anchor_votes(frames, tracklets, anchors, cfg)
@@ -825,11 +972,21 @@ def associate_two_people(
     if cfg.anchor_force_s is not None and forced:
         votes = _anchor_votes(frames, tracklets, anchors, cfg)
         tracklets, forced = _localize_anchor_labels(
-            tracklets, votes, times, cfg.anchor_force_s
+            tracklets,
+            votes,
+            times,
+            cfg.anchor_force_s,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
         )
+    if not tracklets:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
     labels = dict(forced) if forced else _seed_without_anchors(tracklets)
 
-    static = np.asarray([_is_static_false_positive(tr, times, cfg) for tr in tracklets])
+    static = np.asarray(
+        [_is_static_false_positive(tr, times, cfg) for tr in tracklets],
+        dtype=bool,
+    )
     coverage = np.asarray([_coverage_reward(tr) for tr in tracklets])
     chains: dict[str, list[int]] = {
         r: [k for k, v in forced.items() if v == r] for r in ROLES
@@ -867,7 +1024,14 @@ def associate_two_people(
             weight[chains[other]] = -np.inf
             for k, r in forced.items():
                 weight[k] = 1e6 if r == role else -np.inf
-            chains[role] = _best_chain(tracklets, weight, times, cfg)
+            chains[role] = _best_chain(
+                tracklets,
+                weight,
+                times,
+                cfg,
+                frames=frames,
+                exclusion_windows=exclusion_windows,
+            )
         labels = {k: r for r in ROLES for k in chains[r]}
 
     occupied: dict[str, dict[int, tuple[int, int]]] = {r: {} for r in ROLES}
@@ -914,7 +1078,15 @@ def associate_two_people(
             used[pos].add(det)
             rows.append(_row(frames[pos], role, tr.boxes[i], tr.confs[i], det, False))
 
-    rows += _fill_gaps(frames, kept, occupied, tracklets, used, cfg)
+    rows += _fill_gaps(
+        frames,
+        kept,
+        occupied,
+        tracklets,
+        used,
+        cfg,
+        exclusion_windows=exclusion_windows,
+    )
     out = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
     return out.sort_values(["frame_idx", "role"]).reset_index(drop=True)
 
@@ -948,6 +1120,7 @@ def _fill_gaps(
     tracklets: list[Tracklet],
     used: dict[int, set[int]],
     cfg: AssocConfig,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
 ) -> list[dict]:
     """Fill short gaps in each role with faint detections on the interpolated path."""
     rows: list[dict] = []
@@ -955,6 +1128,8 @@ def _fill_gaps(
         positions = sorted(occupied[role])
         for p0, p1 in zip(positions, positions[1:]):
             if p1 - p0 < 2:
+                continue
+            if _crosses_boundary(frames, p0, p1, exclusion_windows):
                 continue
             t0, t1 = frames[p0].timestamp_s, frames[p1].timestamp_s
             if t1 - t0 > cfg.fill_max_gap_s:
@@ -1032,9 +1207,14 @@ def anchors_from_portal_labels(
     for entry in labels:
         if entry.get("skipped"):
             continue
-        frame = int(entry["frame_idx"])
-        parent = by_key.get((frame, int(entry.get("parent_track_id", -1))))
-        child = by_key.get((frame, int(entry.get("child_track_id", -1))))
+        raw_frame = entry.get("frame_idx")
+        raw_pid = entry.get("parent_track_id")
+        raw_cid = entry.get("child_track_id")
+        if raw_frame is None or raw_pid is None or raw_cid is None:
+            continue
+        frame = int(raw_frame)
+        parent = by_key.get((frame, int(raw_pid)))
+        child = by_key.get((frame, int(raw_cid)))
         if parent is None or child is None:
             continue
         anchors.append(
@@ -1177,6 +1357,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--tracks-output", default="tracks_2d_filtered.csv")
     parser.add_argument("--pose-output", default="pose_3d_filtered.csv")
     parser.add_argument("--summary-output", default="two_person_summary.json")
+    parser.add_argument(
+        "--session-config",
+        type=Path,
+        default=None,
+        help="Optional session_config.json for per-camera extra_person_windows.",
+    )
+    parser.add_argument(
+        "--camera-id",
+        default=None,
+        help="Camera identifier inside session_config.json (default: camera-dir name).",
+    )
     args = parser.parse_args(argv)
 
     camera_dir = args.camera_dir
@@ -1188,12 +1379,39 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     cache = DetCache.load(cache_path)
     frames = cache.to_frames()
+    frame_index_csv = camera_dir / "frames" / "frame_index.csv"
+    if all(f.window_name is None for f in frames) and frame_index_csv.exists():
+        fi_df = pd.read_csv(frame_index_csv)
+        if "window_name" in fi_df.columns and "frame_idx" in fi_df.columns:
+            win_by_idx = dict(
+                zip(
+                    fi_df["frame_idx"].astype(int),
+                    fi_df["window_name"].fillna("").astype(str),
+                )
+            )
+            for f in frames:
+                if f.frame_idx in win_by_idx:
+                    f.window_name = win_by_idx[f.frame_idx]
+
+    exclusion_windows: list[tuple[float, float]] = []
+    if args.session_config is not None and args.session_config.exists():
+        from gaze_analysis.config import load_session_config
+
+        session_cfg = load_session_config(args.session_config)
+        cam_id = args.camera_id or camera_dir.name
+        exclusion_windows = [
+            (w.start_s, w.end_s)
+            for w in session_cfg.extra_person_windows_for_camera(cam_id)
+        ]
+
     anchors: list[AnchorBoxes] = []
     if args.anchors_json is not None and args.anchors_json.exists():
         labels = json.loads(args.anchors_json.read_text(encoding="utf-8"))
         tracks = pd.read_csv(camera_dir / args.anchor_tracks)
         anchors = anchors_from_portal_labels(labels, tracks)
-    assign = associate_two_people(frames, anchors, AssocConfig())
+    assign = associate_two_people(
+        frames, anchors, AssocConfig(), exclusion_windows=exclusion_windows
+    )
     tracks_df, pose_df = assignment_to_tables(assign, frames)
     tracks_df.to_csv(camera_dir / args.tracks_output, index=False)
     pose_df.to_csv(camera_dir / args.pose_output, index=False)

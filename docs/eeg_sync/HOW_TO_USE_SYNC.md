@@ -71,8 +71,8 @@ print(f"Extracted {len(eeg_segment)} EEG samples (4 seconds @ 250 Hz)")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Get just the EEG channels (first 8 columns)
-eeg_channels = eeg_segment.iloc[:, :8]
+# Get just the 8 EEG channels (column 0 is 'Sample Index', columns 1-8 are EXG Channel 0-7)
+eeg_channels = eeg_segment[[f'EXG Channel {i}' for i in range(8)]]
 
 # Create time axis
 time_axis = np.arange(len(eeg_channels)) / sample_rate + (eeg_time - 2)

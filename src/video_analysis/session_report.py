@@ -25,8 +25,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
+from gaze_analysis.config import SessionConfig, load_session_config
 from video_analysis.pose_metrics import (  # noqa: F401 (re-exported names)
     METRICS_VERSION,
     MIN_SYNC_WINDOWS,
@@ -45,6 +47,7 @@ TASK_METRICS_CSV = "task_metrics.csv"
 UNSTAMPED_METRICS_VERSION = "2026-11-16 or earlier"
 LEGACY_METRICS_VERSION = "before-2026-11-16"
 ALL_SESSIONS_TASK_CSV = "all_sessions_task_metrics.csv"
+TASK_LEAD_COLUMNS = ["session_id", "camera_id", "task"]
 
 # Leading columns, in order; any other metric columns follow.
 LEAD_COLUMNS = [
@@ -150,7 +153,7 @@ def _task_chance(
         return None
     row = match.iloc[0]
     chance = pd.to_numeric(pd.Series([row["sync_chance_mean"]]), errors="coerce")[0]
-    if pd.isna(chance):
+    if _is_missing(chance):
         return None
     found: dict[str, Any] = {"sync_chance_mean": float(chance)}
     if "sync_chance_sd" in row and pd.notna(row["sync_chance_sd"]):
@@ -167,11 +170,102 @@ def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
     return float((values[keep] * weights[keep]).sum() / weights[keep].sum())
 
 
-def _read_csv(path: Path) -> pd.DataFrame:
-    return pd.read_csv(path, dtype={"block": str}) if path.exists() else pd.DataFrame()
+def _read_csv(path: Path, **kwargs: Any) -> pd.DataFrame:
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path, **kwargs)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
 
 
-def collect_task_rows(session_dir: Path) -> pd.DataFrame:
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Merge overlapping or touching ``(start, end)`` intervals."""
+    clean = sorted((s, e) for s, e in intervals if e > s)
+    if not clean:
+        return []
+    merged: list[tuple[float, float]] = [clean[0]]
+    for s, e in clean[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _interval_overlap(
+    a_list: list[tuple[float, float]], b_list: list[tuple[float, float]]
+) -> float:
+    """Total overlap duration between two lists of disjoint intervals."""
+    total = 0.0
+    for a_s, a_e in a_list:
+        for b_s, b_e in b_list:
+            lo = max(a_s, b_s)
+            hi = min(a_e, b_e)
+            if hi > lo:
+                total += hi - lo
+    return total
+
+
+def _load_optional_session_config(
+    session_dir: Path, session_config_path: Path | None = None
+) -> SessionConfig | None:
+    """Load session_config.json when present next to the session or passed in."""
+    path = (
+        Path(session_config_path)
+        if session_config_path is not None
+        else Path(session_dir) / "session_config.json"
+    )
+    if not path.is_file():
+        return None
+    try:
+        return load_session_config(path)
+    except Exception:
+        return None
+
+
+def _excluded_seconds_for_task(
+    session_config: SessionConfig | None,
+    camera_id: str,
+    task: str,
+    task_start_s: float,
+    task_end_s: float,
+    active_duration_s: float,
+) -> float | None:
+    """Compute seconds cut out of a task by extra-person exclusions, if stored."""
+    if session_config is None:
+        return None
+    input_blocks = session_config.input_blocks_for_camera(camera_id)
+    exclusions = session_config.extra_person_windows_for_camera(camera_id)
+    if not input_blocks and not exclusions:
+        return None
+    matching_inputs = [
+        (float(b.start_s), float(b.end_s))
+        for b in input_blocks
+        if task_name(b.name) == task
+    ]
+    if matching_inputs:
+        task_intervals = _merge_intervals(matching_inputs)
+    else:
+        task_intervals = _merge_intervals([(task_start_s, task_end_s)])
+    if exclusions:
+        excl_intervals = _merge_intervals(
+            [(float(w.start_s), float(w.end_s)) for w in exclusions]
+        )
+        excluded = _interval_overlap(task_intervals, excl_intervals)
+    elif matching_inputs:
+        original_s = sum(e - s for s, e in task_intervals)
+        excluded = max(0.0, original_s - active_duration_s)
+    else:
+        excluded = 0.0
+    return round(float(excluded), 2)
+
+
+def collect_task_rows(
+    session_dir: Path,
+    session_config_path: Path | None = None,
+) -> pd.DataFrame:
     """One row per camera and task, rejoining blocks split by extra-person windows.
 
     Parts ``<task>_part1``, ``<task>_part2``, ... are pooled, not averaged:
@@ -191,34 +285,54 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
 
     Args:
         session_dir: ``data/output/<session_id>``.
+        session_config_path: Optional path to ``session_config.json`` (defaults
+            to ``<session_dir>/session_config.json`` when present) used to
+            report ``excluded_seconds`` from ``input_blocks_by_camera`` and
+            ``extra_person_windows_by_camera``.
 
     Returns:
-        Task table (empty if the session has no metrics).
+        Task table (empty with schema headers if the session has no metrics).
     """
     session_dir = Path(session_dir)
     blocks = collect_session_rows(session_dir)
     if blocks.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=TASK_LEAD_COLUMNS)
+    session_config = _load_optional_session_config(session_dir, session_config_path)
     blocks = blocks.assign(task=blocks["block"].map(task_name))
     rows: list[dict[str, Any]] = []
     for (camera_id, task), parts in blocks.groupby(["camera_id", "task"], sort=False):
         camera_dir = session_dir / str(camera_id)
         names = list(parts["block"])
+        task_start_s = float(parts["block_start_s"].min())
+        task_end_s = float(parts["block_end_s"].max())
+        duration_s = float((parts["block_end_s"] - parts["block_start_s"]).sum())
         row: dict[str, Any] = {
             "session_id": session_dir.name,
             "camera_id": camera_id,
             "task": task,
             "n_parts": len(names),
             "parts": ";".join(names),
-            "task_start_s": float(parts["block_start_s"].min()),
-            "task_end_s": float(parts["block_end_s"].max()),
-            "duration_s": float((parts["block_end_s"] - parts["block_start_s"]).sum()),
+            "task_start_s": task_start_s,
+            "task_end_s": task_end_s,
+            "duration_s": duration_s,
         }
+        excluded_s = _excluded_seconds_for_task(
+            session_config,
+            str(camera_id),
+            str(task),
+            task_start_s,
+            task_end_s,
+            duration_s,
+        )
+        if excluded_s is not None:
+            row["excluded_seconds"] = excluded_s
         for col in ("block_frames", "frames_with_both", "n_segments"):
             if col in parts:
                 row[col] = int(parts[col].fillna(0).sum())
         if row.get("block_frames"):
-            row["coverage_both"] = row.get("frames_with_both", 0) / row["block_frames"]
+            row["coverage_both"] = min(
+                1.0, row.get("frames_with_both", 0) / row["block_frames"]
+            )
         if "valid_seconds_both" in parts:
             row["valid_seconds_both"] = float(
                 parts["valid_seconds_both"].fillna(0).sum()
@@ -226,7 +340,9 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
         if "longest_segment_s" in parts:
             row["longest_segment_s"] = float(parts["longest_segment_s"].max())
 
-        prox = _read_csv(camera_dir / "pose_metrics_proximity.csv")
+        prox = _read_csv(
+            camera_dir / "pose_metrics_proximity.csv", dtype={"block": str}
+        )
         if not prox.empty and "block" in prox:
             task_prox = prox.loc[prox["block"].isin(names)]
             dist = task_prox["torso_distance_px"]
@@ -238,7 +354,7 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
                 # One ruler per camera (all its frames), as in pose_metrics.
                 row.update(body_scaled_proximity(task_prox, ruler_frames=prox))
 
-        sync = _read_csv(camera_dir / "pose_metrics_sync.csv")
+        sync = _read_csv(camera_dir / "pose_metrics_sync.csv", dtype={"block": str})
         if not sync.empty and "block" in sync:
             windows = sync.loc[sync["block"].isin(names), "sync_r"]
             if len(windows):
@@ -248,7 +364,7 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
                 row["sync_chance_mean"] = float("nan")
                 row["sync_minus_chance"] = float("nan")
                 own = _task_chance(
-                    _read_csv(camera_dir / TASK_SYNC_CHANCE_CSV),
+                    _read_csv(camera_dir / TASK_SYNC_CHANCE_CSV, dtype={"block": str}),
                     str(task),
                     names,
                     row["sync_n_windows"],
@@ -286,6 +402,8 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
                     row[col] = _weighted_mean(parts[col], weight)
         row["quality_verdict"], row["quality_reasons"] = quality_verdict(row)
         rows.append(row)
+    if not rows:
+        return pd.DataFrame(columns=TASK_LEAD_COLUMNS)
     return pd.DataFrame(rows)
 
 
@@ -306,13 +424,15 @@ def build_all_sessions_task_table(output_root: Path) -> pd.DataFrame:
     Returns:
         Combined task table (empty if no session has one yet).
     """
-    tables = [
-        pd.read_csv(path, dtype={"session_id": str, "camera_id": str, "task": str})
-        for path in sorted(Path(output_root).glob(f"*/{TASK_METRICS_CSV}"))
-        if not path.parent.name.startswith("_")
-    ]
+    tables = []
+    for path in sorted(Path(output_root).glob(f"*/{TASK_METRICS_CSV}")):
+        if path.parent.name.startswith("_"):
+            continue
+        df = _read_csv(path, dtype={"session_id": str, "camera_id": str, "task": str})
+        if not df.empty:
+            tables.append(df)
     if not tables:
-        return pd.DataFrame(columns=["session_id", "camera_id", "task"])
+        return pd.DataFrame(columns=TASK_LEAD_COLUMNS)
     return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
 
 
@@ -328,30 +448,36 @@ def build_all_sessions_table(output_root: Path) -> pd.DataFrame:
     """
     # Folders starting with "_" (the portal's ``_archive`` of replaced runs)
     # are not sessions.
-    tables = [
-        pd.read_csv(path, dtype={"session_id": str, "camera_id": str, "block": str})
-        for path in sorted(Path(output_root).glob(f"*/{SESSION_METRICS_CSV}"))
-        if not path.parent.name.startswith("_")
-    ]
+    tables = []
+    for path in sorted(Path(output_root).glob(f"*/{SESSION_METRICS_CSV}")):
+        if path.parent.name.startswith("_"):
+            continue
+        df = _read_csv(path, dtype={"session_id": str, "camera_id": str, "block": str})
+        if not df.empty:
+            tables.append(df)
     if not tables:
         return pd.DataFrame(columns=LEAD_COLUMNS)
     return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
 
 
-def _fmt_time(seconds: float) -> str:
-    seconds = float(seconds)
-    return f"{int(seconds // 60)}:{int(round(seconds % 60)):02d}"
+def _fmt_time(seconds: Any) -> str:
+    if _is_missing(seconds):
+        return "–"
+    total = int(round(float(seconds)))
+    sign = "-" if total < 0 else ""
+    minutes, secs = divmod(abs(total), 60)
+    return f"{sign}{minutes}:{secs:02d}"
 
 
 def _fmt(value: Any, digits: int = 1, suffix: str = "") -> str:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if _is_missing(value):
         return "–"
     return f"{float(value):.{digits}f}{suffix}"
 
 
 def _chance(row: pd.Series, column: str) -> str:
     chance = row.get(column.replace("_pct", "_chance_pct"))
-    if chance is None or (isinstance(chance, float) and pd.isna(chance)):
+    if _is_missing(chance):
         return ""
     if column.endswith("unknown_pct"):
         return ""
@@ -360,7 +486,7 @@ def _chance(row: pd.Series, column: str) -> str:
 
 def _sync_cell(row: pd.Series) -> str:
     windows = row.get("sync_n_windows")
-    if windows is None or pd.isna(windows) or int(windows) < MIN_SYNC_WINDOWS:
+    if _is_missing(windows) or int(windows) < MIN_SYNC_WINDOWS:
         return (
             '<span class="muted">too few unbroken 20-second stretches '
             "to measure</span>"
@@ -370,7 +496,7 @@ def _sync_cell(row: pd.Series) -> str:
 
 def _sync_chance(row: pd.Series) -> str:
     chance = row.get("sync_chance_mean")
-    if chance is None or (isinstance(chance, float) and pd.isna(chance)):
+    if _is_missing(chance):
         return ""
     return f' <span class="muted">(chance {float(chance):.2f})</span>'
 
@@ -387,8 +513,12 @@ def _distance_cell(row: pd.Series) -> str:
 
 
 def _coverage_cell(row: pd.Series) -> str:
-    share = float(row.get("coverage_both", 0) or 0)
-    low = bool(row.get("low_coverage", share < 0.5))
+    raw_share = row.get("coverage_both")
+    if _is_missing(raw_share):
+        return "–"
+    share = max(0.0, min(1.0, float(raw_share)))
+    raw_low = row.get("low_coverage")
+    low = (share < 0.5) if _is_missing(raw_low) else bool(raw_low)
     color = "var(--bad)" if low else "var(--good)"
     flag = ' <span class="flag">Low coverage</span>' if low else ""
     return (
@@ -511,7 +641,16 @@ GAZE_COLUMNS = [
 
 
 def _is_missing(value: Any) -> bool:
-    return value is None or (isinstance(value, float) and pd.isna(value))
+    if value is None:
+        return True
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, (int, float, np.number)):
+        return not bool(np.isfinite(float(value)))
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def _fmt_duration(seconds: Any) -> str:
@@ -612,9 +751,15 @@ def _task_table_html(tasks: pd.DataFrame) -> str:
                 f'<div class="muted">{_fmt_time(row["task_start_s"])}–'
                 f"{_fmt_time(row['task_end_s'])}</div>"
             )
+        excluded = row.get("excluded_seconds")
+        excluded_html = (
+            f'<div class="muted">{_fmt_duration(excluded)} excluded</div>'
+            if not _is_missing(excluded) and float(excluded) > 0
+            else ""
+        )
         cells = [
             html.escape(str(row["camera_id"])),
-            f"<strong>{html.escape(str(row['task']))}</strong>{span}{pieces}",
+            f"<strong>{html.escape(str(row['task']))}</strong>{span}{pieces}{excluded_html}",
             _verdict_cell(row),
             _fmt_duration(row.get("valid_seconds_both")),
             _coverage_cell(row),
@@ -799,26 +944,38 @@ def _joined_version(versions: pd.Series, camera_id: str, parts: list[str]) -> st
     return found[0] if len(found) == 1 else "mixed: " + "; ".join(found)
 
 
-def write_session_outputs(session_dir: Path) -> pd.DataFrame:
+def write_session_outputs(
+    session_dir: Path,
+    session_config_path: Path | None = None,
+) -> pd.DataFrame:
     """Write ``session_metrics.csv``, ``task_metrics.csv`` and ``report.html``.
 
     Args:
         session_dir: Session output folder.
+        session_config_path: Optional path to ``session_config.json``.
 
     Returns:
         The session table.
     """
     session_dir = Path(session_dir)
     rows = _stamp_version(collect_session_rows(session_dir))
-    rows.to_csv(session_dir / SESSION_METRICS_CSV, index=False)
-    tasks = collect_task_rows(session_dir)
+    rows_out = (
+        rows
+        if not rows.empty
+        else pd.DataFrame(columns=[*LEAD_COLUMNS, "metrics_version"])
+    )
+    rows_out.to_csv(session_dir / SESSION_METRICS_CSV, index=False)
+    tasks = collect_task_rows(session_dir, session_config_path=session_config_path)
     if not tasks.empty:
         versions = rows.groupby(["camera_id", "block"])["metrics_version"].first()
         tasks["metrics_version"] = [
             _joined_version(versions, cam, parts.split(";"))
             for cam, parts in zip(tasks["camera_id"], tasks["parts"])
         ]
-    tasks.to_csv(session_dir / TASK_METRICS_CSV, index=False)
+        tasks_out = tasks
+    else:
+        tasks_out = pd.DataFrame(columns=[*TASK_LEAD_COLUMNS, "metrics_version"])
+    tasks_out.to_csv(session_dir / TASK_METRICS_CSV, index=False)
     (session_dir / REPORT_HTML).write_text(
         render_report_html(session_dir, rows, tasks), encoding="utf-8"
     )
@@ -871,13 +1028,21 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--session-dir", required=True, type=Path)
     parser.add_argument(
+        "--session-config",
+        type=Path,
+        default=None,
+        help="Optional session_config.json path (defaults to <session-dir>/session_config.json).",
+    )
+    parser.add_argument(
         "--all-sessions-root",
         type=Path,
         default=None,
         help=f"Also rebuild <root>/{ALL_SESSIONS_CSV} from every session.",
     )
     args = parser.parse_args(argv)
-    rows = write_session_outputs(args.session_dir)
+    rows = write_session_outputs(
+        args.session_dir, session_config_path=args.session_config
+    )
     print(f"[session-report] {len(rows)} camera/block rows -> {args.session_dir}")
     if args.all_sessions_root is not None:
         table, tasks = write_all_sessions_tables(args.all_sessions_root)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -58,6 +59,15 @@ BLOCK_COLORS = {
 
 # Gaze category colors
 CATEGORY_ORDER = CATEGORIES
+_PART_SUFFIX = re.compile(r"_part\d+$")
+
+
+def _block_color(block: SessionBlock) -> str:
+    """Resolve a block's plot color, honoring block.color and *_partN prefixes."""
+    if block.color and block.color not in ("gray", "#999", "#999999"):
+        return block.color
+    base = _PART_SUFFIX.sub("", str(block.name))
+    return BLOCK_COLORS.get(block.name, BLOCK_COLORS.get(base, block.color or "#999"))
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +331,9 @@ def plot_gaze_convergence_per_block(
         blocks: Session block definitions.
         output_path: Base path for output (without extension).
     """
-    block_names = [b.name for b in blocks if b.name in convergence_df["block"].unique()]
+    present = set(convergence_df["block"].unique())
+    shown = [b for b in blocks if b.name in present]
+    block_names = [b.name for b in shown]
     n_blocks = len(block_names)
     if n_blocks == 0:
         return
@@ -339,27 +351,27 @@ def plot_gaze_convergence_per_block(
         convergence_df[convergence_df["block"] == name]["gaze_convergence_score"].values
         for name in block_names
     ]
-    colors = [BLOCK_COLORS.get(name, "#999") for name in block_names]
+    colors = [_block_color(b) for b in shown]
     bp = ax_box.boxplot(
         box_data, tick_labels=block_names, patch_artist=True, widths=0.6
     )
     for patch, color in zip(bp["boxes"], colors):
         patch.set_facecolor(color)
         patch.set_alpha(0.6)
-    ax_box.set_ylabel("Gaze convergence\n(cosine similarity)")
+    ax_box.set_ylabel("Gaze convergence\n(Heatmap Overlap)")
     ax_box.set_title("Per-block comparison")
     ax_box.set_ylim(0, 1)
 
     # Right panels: per-block time series
-    for i, name in enumerate(block_names):
+    for i, block in enumerate(shown):
+        name = block.name
         ax = axes[i + 1]
         block_data = convergence_df[convergence_df["block"] == name].sort_values(
             "timestamp_s"
         )
-        color = BLOCK_COLORS.get(name, "#999")
+        color = _block_color(block)
 
-        block_start = blocks[[b.name for b in blocks].index(name)].start_s
-        t_rel = block_data["timestamp_s"] - block_start
+        t_rel = block_data["timestamp_s"] - block.start_s
 
         ax.plot(
             t_rel,
@@ -410,10 +422,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--camera-id", default="camera_a", type=str)
     parser.add_argument("--gaze-csv", default="gaze_heatmap.csv", type=str)
     parser.add_argument("--gaze-npz", default="gaze_heatmaps.npz", type=str)
-    parser.add_argument("--pose-input", default="pose_3d_filtered_5hz.csv", type=str)
-    parser.add_argument(
-        "--tracks-input", default="tracks_2d_filtered_5hz.csv", type=str
-    )
+    parser.add_argument("--pose-input", default="pose_3d_smooth.csv", type=str)
+    parser.add_argument("--tracks-input", default="tracks_2d_smooth.csv", type=str)
     return parser
 
 

@@ -15,9 +15,9 @@ You'd need **multiple sync points + affine transform** (linear time warping) if:
 
 ### 1. Very Long Recordings (> 4 hours)
 Even stable clocks drift over time:
-- OpenBCI drift: ~1-5 ppm (parts per million)
-- GoPro drift: ~10-50 ppm
-- **Result**: 4-hour recording → 1-2 seconds drift
+- OpenBCI drift: ~10 ppm (parts per million)
+- GoPro drift: ~20-50 ppm
+- **Result**: 4-hour recording (14,400 s) → up to ~0.72 seconds drift at 50 ppm (up to ~0.86 seconds combined if clocks drift in opposite directions)
 
 ### 2. Different Sample Rates
 If devices are sampling at different rates:
@@ -43,24 +43,21 @@ With single-point sync, your accuracy is:
 
 ## Checking for Clock Drift
 
-To check if you have significant drift:
+To check if you have significant drift, record **two shared physical sync events** (for example, an IR blaster pulse or clap near the start of the session and another near the end) and compare the elapsed interval between them on each device. (Comparing total file durations does *not* measure drift—it only reflects when you clicked Start and Stop on each device.)
 
 ```python
-import pandas as pd
+# Elapsed time between a start sync event (t1) and end sync event (t2) on each stream
+elapsed_a = t2_a - t1_a
+elapsed_b = t2_b - t1_b
 
-# Load both EEG files
-eeg_a = pd.read_csv('TEc_*fixed_irBlaster.csv')
-eeg_b = pd.read_csv('TEp_*fixed_irBlaster.csv')
+drift_s = elapsed_a - elapsed_b
+drift_ppm = (drift_s / elapsed_a) * 1e6
 
-# Check duration
-duration_a = eeg_a['Time (sec)'].max()
-duration_b = eeg_b['Time (sec)'].max()
+print(f"Stream A interval: {elapsed_a:.3f} s")
+print(f"Stream B interval: {elapsed_b:.3f} s")
+print(f"Drift: {drift_s * 1000:.1f} ms ({drift_ppm:.1f} ppm)")
 
-print(f"EEG A duration: {duration_a:.2f} seconds")
-print(f"EEG B duration: {duration_b:.2f} seconds")
-print(f"Difference: {abs(duration_a - duration_b):.2f} seconds")
-
-# If difference > 2 seconds, you might have clock drift
+# If |drift_s| exceeds ~1-2 video frames (e.g. > 0.05 s), consider an affine fit
 ```
 
 **For your 2-hour pilot data**: Single sync point is perfect!
@@ -106,7 +103,7 @@ If you need this, add:
 
 **Only add multiple sync points if:**
 - Recordings > 4 hours
-- You notice drift (test by comparing recording durations)
+- You notice drift (test by comparing the elapsed time between start and end sync events)
 - You need sub-frame precision
 
 Your current setup is **production-ready** for typical neuroscience experiments!

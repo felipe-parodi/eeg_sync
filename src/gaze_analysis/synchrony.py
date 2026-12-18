@@ -4,7 +4,7 @@ Four metrics:
 1. Torso proximity — Euclidean distance between torso centroids
 2. Movement cross-correlation — windowed xcorr of velocity signals
 3. Gaze categories — mutual gaze, joint attention, parent/child watching, independent
-4. Gaze convergence — cosine similarity of gaze heatmaps
+4. Gaze convergence — heatmap overlap of gaze heatmaps
 """
 
 from __future__ import annotations
@@ -549,12 +549,16 @@ def _body_energy(
     y = np.where(unreliable, np.nan, y)
     speed = np.hypot(np.gradient(x, t, axis=0), np.gradient(y, t, axis=0))
     speed[unreliable | ~np.isfinite(speed)] = np.nan
-    with np.errstate(all="ignore"):
-        energy = np.nanmean(speed, axis=1)
-    if not np.isfinite(energy).any():
-        return np.full(len(t), np.nan)
-    fill = float(np.nanmean(energy))
-    return np.where(np.isfinite(energy), energy, fill)
+    valid = np.isfinite(speed)
+    counts = valid.sum(axis=1)
+    sums = np.where(valid, speed, 0.0).sum(axis=1)
+    energy = np.full(len(t), np.nan, dtype=float)
+    has_valid = counts > 0
+    energy[has_valid] = sums[has_valid] / counts[has_valid]
+    if not has_valid.any():
+        return energy
+    fill = float(energy[has_valid].mean())
+    return np.where(has_valid, energy, fill)
 
 
 def _lag0_windows(
@@ -824,7 +828,7 @@ def compute_gaze_convergence(
 
     rows = []
     for frame_key in common_frames:
-        cos_sim = heatmap_overlap(
+        overlap = heatmap_overlap(
             heatmaps[parent_frames[frame_key]], heatmaps[child_frames[frame_key]]
         )
 
@@ -833,11 +837,11 @@ def compute_gaze_convergence(
         rows.append(
             {
                 "frame_idx": frame_idx,
-                "gaze_convergence_score": cos_sim,
+                "gaze_convergence_score": overlap,
             }
         )
 
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["frame_idx", "gaze_convergence_score"])
 
 
 # ====================================================================
@@ -924,7 +928,11 @@ def main() -> None:
 
     # Resolve time range
     t_start, t_end = resolve_time_range(
-        session_config, args.start_s, args.end_s, args.time_block
+        session_config,
+        args.start_s,
+        args.end_s,
+        args.time_block,
+        camera_id=args.camera_id,
     )
     time_limited = t_start > 0.0 or t_end < float("inf")
     if time_limited:

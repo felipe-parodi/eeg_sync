@@ -117,7 +117,7 @@ function addRow(list, values = {}) {
       field("End", "row-end", 'placeholder="M:SS"') +
       field("Reason", "row-reason", 'placeholder="Optional"') +
       '<button type="button" class="button--quiet row-remove" aria-label="Remove this window">Remove</button>' +
-      '<p class="field-error row-error" hidden></p>';
+      '<p class="field-error row-error" hidden></p><p class="field-note row-note" hidden></p>';
   for (const [key, value] of Object.entries(values)) {
     const input = row.querySelector(`.row-${key}`);
     if (input) input.value = value;
@@ -161,16 +161,21 @@ function planCamera(cameraId) {
   windowRows.forEach((row, index) => {
     const v = rowValues(row);
     const errors = [];
+    const notes = [];
     if (v.start.trim() || v.end.trim() || v.reason.trim()) {
       const start = parseTime(v.start);
       const end = parseTime(v.end);
       if (start.error) errors.push(`Start time: ${start.error}`);
       if (end.error) errors.push(`End time: ${end.error}`);
       if (!errors.length && end.value <= start.value) errors.push("The end must be after the start.");
+      if (!start.error && !end.error && video && video.duration && end.value > video.duration + VIDEO_END_TOLERANCE_S) {
+        errors.push(`Ends at ${formatClock(end.value)}, but ${label} is only ${formatClock(video.duration)} long.${videoHint(end.value)}`);
+      }
       if (!errors.length) plan.windows.push({ row, start: start.value, end: end.value, text: v });
     }
     row.errors = errors.map((e) => `${label} extra-person window ${index + 1}: ${e}`);
     row.rowErrors = errors;
+    row.rowNotes = notes;
   });
 
   const seen = new Map();
@@ -241,6 +246,14 @@ function planCamera(cameraId) {
       task.row.rowErrors.push(`This name clashes with a piece of task "${owner.name}" (${task.slug}). Rename it.`);
     }
   });
+  if (plan.tasks.length) {
+    plan.windows.forEach((win) => {
+      const overlapsTask = plan.tasks.some((task) => win.start < task.end && task.start < win.end);
+      if (!overlapsTask) {
+        win.row.rowNotes.push(`Does not overlap any ${label} task — check that it uses ${label}'s clock.`);
+      }
+    });
+  }
 
   document.querySelectorAll(`#tasks-${cameraId} .time-row`).forEach((row) => {
     const v = rowValues(row);
@@ -377,6 +390,15 @@ function renderReview(plans, sessionErrs) {
       (video.duration ? ` (${formatClock(video.duration)} long)` : " (length could not be read in the browser; the server checks it after upload)") +
       `. ${plan.tasks.length} task${plan.tasks.length === 1 ? "" : "s"}, ${kept.length} piece${kept.length === 1 ? "" : "s"} to analyse, ${formatLength(total)} in total` +
       (dropped ? `, ${dropped} short piece${dropped === 1 ? "" : "s"} skipped` : "") + ".</dd>";
+  }
+  if (state.videos.camera_a && state.videos.camera_b) {
+    const nA = plans.camera_a ? plans.camera_a.windows.length : 0;
+    const nB = plans.camera_b ? plans.camera_b.windows.length : 0;
+    if (nA > 0 && nB === 0) {
+      html += `<dt>Extra-person windows</dt><dd class="field-note">Video A has ${nA} extra-person window${nA === 1 ? "" : "s"}, but Video B has none. If the extra person also appears in Video B, add them using Video B's clock.</dd>`;
+    } else if (nB > 0 && nA === 0) {
+      html += `<dt>Extra-person windows</dt><dd class="field-note">Video B has ${nB} extra-person window${nB === 1 ? "" : "s"}, but Video A has none. If the extra person also appears in Video A, add them using Video A's clock.</dd>`;
+    }
   }
   html += `<dt>Gaze</dt><dd>${form.include_gaze.checked ? "Yes" : "No"}</dd>`;
   review.innerHTML = html;

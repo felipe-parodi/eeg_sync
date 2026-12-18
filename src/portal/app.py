@@ -1174,6 +1174,18 @@ def _config_from_chunked_upload(
         )
     blocks_by_camera = _blocks_by_camera_from_meta(meta)
     legacy_blocks = next(iter(blocks_by_camera.values()))
+    input_blocks_by_camera = {
+        camera_id: [SessionBlock(**item) for item in blocks]
+        for camera_id, blocks in (
+            meta.get("input_analysis_blocks_by_camera") or {}
+        ).items()
+    }
+    extra_person_windows_by_camera = {
+        camera_id: [ExclusionWindow(**item) for item in windows]
+        for camera_id, windows in (
+            meta.get("extra_person_windows_by_camera") or {}
+        ).items()
+    }
     return PortalJobConfig(
         job_id=safe_job_id,
         session_id=meta["session_id"],
@@ -1184,6 +1196,8 @@ def _config_from_chunked_upload(
         session_config_path=job_dir / "session_config.json",
         blocks=legacy_blocks,
         blocks_by_camera=blocks_by_camera,
+        input_blocks_by_camera=input_blocks_by_camera,
+        extra_person_windows_by_camera=extra_person_windows_by_camera,
         include_gaze=bool(meta.get("include_gaze", False)),
     )
 
@@ -1848,6 +1862,7 @@ def check_uploaded_video_lengths(upload_dir: Path, meta: dict) -> dict[str, floa
     """
     ffprobe_bin = os.environ.get("PORTAL_FFPROBE_BIN", "ffprobe")
     tasks_by_camera = meta.get("input_analysis_blocks_by_camera", {})
+    exclusions_by_camera = meta.get("extra_person_windows_by_camera", {})
     durations: dict[str, float] = {}
     for camera_id, video_meta in meta["videos"].items():
         path = validate_direct_chunked_upload(
@@ -1870,6 +1885,23 @@ def check_uploaded_video_lengths(upload_dir: Path, meta: dict) -> dict[str, floa
                 f'{video} task "{task["name"]}" ends at {format_clock(end_s)}, '
                 f"but {video} is only {format_clock(duration_s)} long. "
                 "Check the task times."
+            )
+            hours, rest = divmod(int(end_s), 3600)
+            minutes, seconds = divmod(rest, 60)
+            if hours and seconds == 0 and end_s == int(end_s):
+                message += (
+                    f" For {_plural(hours, 'minute')} {_plural(minutes, 'second')}, "
+                    f"type {hours}:{minutes:02d}."
+                )
+            raise ValueError(message)
+        for idx, exclusion in enumerate(exclusions_by_camera.get(camera_id, []), 1):
+            end_s = float(exclusion["end_s"])
+            if end_s <= duration_s + VIDEO_END_TOLERANCE_S:
+                continue
+            message = (
+                f"{video} extra-person window {idx} ends at {format_clock(end_s)}, "
+                f"but {video} is only {format_clock(duration_s)} long. "
+                "Check the extra-person window times."
             )
             hours, rest = divmod(int(end_s), 3600)
             minutes, seconds = divmod(rest, 60)
@@ -2160,8 +2192,19 @@ async def init_chunked_upload(
                 raise ValueError(f"Unsupported video extension: {filename}")
         if (video_a_name and video_a_size <= 0) or (video_b_name and video_b_size <= 0):
             raise ValueError("Uploaded videos must be non-empty")
-        resolved_blocks_text_a = blocks_text_a or blocks_text or ""
-        resolved_blocks_text_b = blocks_text_b or blocks_text or resolved_blocks_text_a
+        resolved_blocks_text_a = (
+            blocks_text_a
+            if blocks_text_a is not None
+            else (blocks_text if blocks_text is not None else "")
+        )
+        if blocks_text_b is not None:
+            resolved_blocks_text_b = blocks_text_b
+        elif blocks_text is not None:
+            resolved_blocks_text_b = blocks_text
+        elif video_b_name and video_b_size > 0:
+            resolved_blocks_text_b = ""
+        else:
+            resolved_blocks_text_b = resolved_blocks_text_a
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         job_id = f"{stamp}_{safe_session_id}_{uuid.uuid4().hex[:8]}"

@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 import pandas as pd
 
@@ -38,11 +38,13 @@ def apply_corrections(
     corrections: Dict[int, Dict[int, int]],
     id_column: str = "track_id",
 ) -> pd.DataFrame:
-    """Apply track ID remapping to a DataFrame.
+    """Apply track ID remapping to a DataFrame in one vectorized pass.
 
     For each frame in *corrections*, the ``id_column`` values are remapped
-    according to the old→new mapping.  ID swaps are handled atomically
-    per frame (all remaps applied simultaneously).
+    according to the old→new mapping. ID swaps are handled atomically
+    per frame (all remaps applied simultaneously). When a ``track_label``
+    column is present, reassigned rows have their ``track_label`` updated
+    to stay in sync with the new track ID.
 
     Args:
         df: DataFrame with ``frame_idx`` and *id_column* columns.
@@ -50,18 +52,58 @@ def apply_corrections(
         id_column: Name of the column containing track IDs.
 
     Returns:
-        New DataFrame with corrected IDs.
+        New DataFrame with corrected IDs (and synced ``track_label``).
     """
     df = df.copy()
-    for frame_idx, remap in corrections.items():
-        mask = df["frame_idx"] == frame_idx
-        if not mask.any():
-            continue
-        # Atomic swap: map through a temporary series.
-        original = df.loc[mask, id_column].copy()
-        df.loc[mask, id_column] = original.map(
-            lambda tid, r=remap: r.get(int(tid), int(tid))
+    if df.empty or not corrections:
+        return df
+
+    pair_map: Dict[Tuple[int, int], int] = {
+        (int(frame_idx), int(old_id)): int(new_id)
+        for frame_idx, remap in corrections.items()
+        for old_id, new_id in remap.items()
+    }
+    if not pair_map:
+        return df
+
+    old_ids = df[id_column].astype(int)
+    keys = pd.MultiIndex.from_arrays([df["frame_idx"].astype(int), old_ids])
+    mapped = keys.map(pair_map)
+    changed = pd.notna(mapped)
+    if not changed.any():
+        return df
+
+    # Build canonical track_id -> track_label mapping BEFORE mutating track_id.
+    id_to_label: Dict[int, str] = {}
+    uses_role_labels = False
+    if "track_label" in df.columns:
+        non_null_labels = df["track_label"].dropna().astype(str)
+        uses_role_labels = bool(set(non_null_labels) & {"parent", "child"})
+        for tid, grp in df.groupby(old_ids, sort=False):
+            mode = grp["track_label"].dropna().astype(str).mode()
+            if not mode.empty:
+                id_to_label[int(tid)] = str(mode.iloc[0])
+
+    new_ids = old_ids.to_numpy().copy()
+    new_ids[changed] = mapped[changed].astype(int).to_numpy()
+    df[id_column] = new_ids
+
+    if "track_label" in df.columns:
+
+        def _label_for(tid: int) -> str:
+            if tid in id_to_label:
+                return id_to_label[tid]
+            if uses_role_labels:
+                if tid == 0:
+                    return "parent"
+                if tid == 1:
+                    return "child"
+            return f"person_{tid:02d}"
+
+        df.loc[changed, "track_label"] = (
+            pd.Series(new_ids[changed]).map(_label_for).to_numpy()
         )
+
     return df
 
 

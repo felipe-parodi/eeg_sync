@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +119,21 @@ def _find_frame_paths(camera_dir: Path, frame_rate: float) -> Dict[int, Path]:
     }
 
 
+def _find_frame_paths_by_timestamp(camera_dir: Path) -> Dict[float, Path]:
+    """Map microsecond-rounded source timestamps to frame image paths."""
+    frames_dir = camera_dir / "frames"
+    index_path = frames_dir / "frame_index.csv"
+    if not index_path.exists():
+        return {}
+    index = pd.read_csv(index_path)
+    if index.empty or not {"timestamp_s", "image_name"} <= set(index.columns):
+        return {}
+    return {
+        round(float(ts), 6): frames_dir / str(name)
+        for ts, name in zip(index["timestamp_s"], index["image_name"])
+    }
+
+
 def subsample_frame_indices(
     frame_indices: List[int], frame_rate: float, target_fps: float
 ) -> List[int]:
@@ -153,11 +169,16 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
 
     camera_dir = Path(config.camera_dir)
     session_config = load_session_config(config.session_config_path)
-    session_config.get_camera_mapping(config.camera_id)
+    mapping = session_config.get_camera_mapping(config.camera_id)
+    target_track_ids = {mapping.parent_track_id, mapping.child_track_id}
 
     # Load existing pipeline outputs
     pose_df = pd.read_csv(camera_dir / config.pose_input)
     tracks_df = pd.read_csv(camera_dir / config.tracks_input)
+    if "track_id" in pose_df.columns:
+        pose_df = pose_df[pose_df["track_id"].isin(target_track_ids)].copy()
+    if "track_id" in tracks_df.columns:
+        tracks_df = tracks_df[tracks_df["track_id"].isin(target_track_ids)].copy()
 
     # Extract head bounding boxes (normalized by the real frame size)
     image_width, image_height = frame_image_size(
@@ -169,17 +190,37 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
         image_width=image_width,
         image_height=image_height,
     )
+    head_bboxes_df = head_bboxes_df[
+        head_bboxes_df["track_id"].isin(target_track_ids)
+    ].copy()
 
     # Find available frames on disk
     frame_paths = _find_frame_paths(camera_dir, session_config.frame_rate)
-    available_frames = set(frame_paths.keys())
+    ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
+    resolved_paths: Dict[int, Path] = dict(frame_paths)
+    if ts_frame_paths and not head_bboxes_df.empty:
+        for fidx, ts in (
+            head_bboxes_df[["frame_idx", "timestamp_s"]]
+            .drop_duplicates("frame_idx")
+            .itertuples(index=False)
+        ):
+            fidx_int = int(fidx)
+            if fidx_int not in resolved_paths:
+                matched = ts_frame_paths.get(round(float(ts), 6))
+                if matched is not None:
+                    resolved_paths[fidx_int] = matched
+    available_frames = set(resolved_paths.keys())
     head_bboxes_df = head_bboxes_df[
         head_bboxes_df["frame_idx"].isin(available_frames)
     ].copy()
 
     # Apply time-range filter
     t_start, t_end = resolve_time_range(
-        session_config, config.start_s, config.end_s, config.time_block
+        session_config,
+        config.start_s,
+        config.end_s,
+        config.time_block,
+        camera_id=config.camera_id,
     )
     head_bboxes_df = filter_by_time_range(head_bboxes_df, t_start, t_end)
 
@@ -212,13 +253,6 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
     # Decode the next batch's images on worker threads while the GPU runs.
     from concurrent.futures import ThreadPoolExecutor
 
-    pool = ThreadPoolExecutor(max_workers=8)
-
-    def _load_batch(idxs: List[int]) -> List[Any]:
-        return list(
-            pool.map(lambda f: _load_frame_image(frame_paths[f], transform), idxs)
-        )
-
     pending = None
 
     result_rows: List[dict] = []
@@ -229,94 +263,108 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
     total_frames = len(frame_indices)
     print(f"Running Gazelle on {total_frames} frames (batch_size={batch_size})...")
 
-    if total_frames:
-        pending = pool.submit(_load_batch, frame_indices[:batch_size])
-    for batch_start in range(0, total_frames, batch_size):
-        batch_frame_idxs = frame_indices[batch_start : batch_start + batch_size]
-        batch_images = pending.result()
-        next_idxs = frame_indices[
-            batch_start + batch_size : batch_start + 2 * batch_size
-        ]
-        if next_idxs:
-            pending = pool.submit(_load_batch, next_idxs)
+    with ThreadPoolExecutor(max_workers=8) as pool:
 
-        # Build batch tensors
-        batch_bboxes: List[List[Tuple[float, float, float, float]]] = []
-        batch_meta: List[List[dict]] = []
-
-        for fidx in batch_frame_idxs:
-            frame_bboxes = frame_groups.get_group(fidx)
-            bboxes_for_frame: List[Tuple[float, float, float, float]] = []
-            meta_for_frame: List[dict] = []
-            for _, row in frame_bboxes.iterrows():
-                bboxes_for_frame.append(
-                    (row["head_x1"], row["head_y1"], row["head_x2"], row["head_y2"])
+        def _load_batch(idxs: List[int]) -> List[Any]:
+            return list(
+                pool.map(
+                    lambda f: _load_frame_image(resolved_paths[f], transform), idxs
                 )
-                meta_for_frame.append(
-                    {
-                        "frame_idx": int(row["frame_idx"]),
-                        "timestamp_s": float(row["timestamp_s"]),
-                        "track_id": int(row["track_id"]),
-                        "head_source": row["head_source"],
-                    }
-                )
-            batch_bboxes.append(bboxes_for_frame)
-            batch_meta.append(meta_for_frame)
-
-        images_tensor = torch.stack(batch_images).to(device)
-
-        with (
-            torch.no_grad(),
-            torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_half),
-        ):
-            output = model({"images": images_tensor, "bboxes": batch_bboxes})
-
-        heatmaps = output["heatmap"]  # list of [N_people, 64, 64] tensors
-        inout_scores = output.get("inout")  # list of [N_people] tensors or None
-
-        for img_idx, meta_list in enumerate(batch_meta):
-            hm = heatmaps[img_idx].float().cpu().numpy()  # [N_people, 64, 64]
-            inout = (
-                inout_scores[img_idx].float().cpu().numpy()
-                if inout_scores is not None
-                else np.zeros(len(meta_list))
             )
 
-            for person_idx, meta in enumerate(meta_list):
-                heatmap_2d = hm[person_idx]  # [64, 64]
-                peak_idx = np.unravel_index(np.argmax(heatmap_2d), heatmap_2d.shape)
-                peak_y, peak_x = peak_idx
-                peak_value = float(heatmap_2d[peak_y, peak_x])
+        if total_frames:
+            pending = pool.submit(_load_batch, frame_indices[:batch_size])
+        for batch_start in range(0, total_frames, batch_size):
+            batch_frame_idxs = frame_indices[batch_start : batch_start + batch_size]
+            batch_images = pending.result()
+            next_idxs = frame_indices[
+                batch_start + batch_size : batch_start + 2 * batch_size
+            ]
+            if next_idxs:
+                pending = pool.submit(_load_batch, next_idxs)
 
-                # Normalize peak to [0, 1]
-                gaze_peak_x = float(peak_x) / 63.0
-                gaze_peak_y = float(peak_y) / 63.0
+            # Build batch tensors
+            batch_bboxes: List[List[Tuple[float, float, float, float]]] = []
+            batch_meta: List[List[dict]] = []
 
-                result_rows.append(
-                    {
-                        "frame_idx": meta["frame_idx"],
-                        "timestamp_s": meta["timestamp_s"],
-                        "track_id": meta["track_id"],
-                        "gaze_peak_x": gaze_peak_x,
-                        "gaze_peak_y": gaze_peak_y,
-                        "gaze_peak_value": peak_value,
-                        "inout_score": float(inout[person_idx]),
-                        "head_source": meta["head_source"],
-                    }
+            for fidx in batch_frame_idxs:
+                frame_bboxes = frame_groups.get_group(fidx)
+                bboxes_for_frame: List[Tuple[float, float, float, float]] = []
+                meta_for_frame: List[dict] = []
+                for _, row in frame_bboxes.iterrows():
+                    bboxes_for_frame.append(
+                        (
+                            row["head_x1"],
+                            row["head_y1"],
+                            row["head_x2"],
+                            row["head_y2"],
+                        )
+                    )
+                    meta_for_frame.append(
+                        {
+                            "frame_idx": int(row["frame_idx"]),
+                            "timestamp_s": float(row["timestamp_s"]),
+                            "track_id": int(row["track_id"]),
+                            "head_source": row["head_source"],
+                        }
+                    )
+                batch_bboxes.append(bboxes_for_frame)
+                batch_meta.append(meta_for_frame)
+
+            images_tensor = torch.stack(batch_images).to(device)
+
+            autocast_ctx = (
+                torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
+                if use_half
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), autocast_ctx:
+                output = model({"images": images_tensor, "bboxes": batch_bboxes})
+
+            heatmaps = output["heatmap"]  # list of [N_people, 64, 64] tensors
+            inout_scores = output.get("inout")  # list of [N_people] tensors or None
+
+            for img_idx, meta_list in enumerate(batch_meta):
+                hm = heatmaps[img_idx].float().cpu().numpy()  # [N_people, 64, 64]
+                inout = (
+                    inout_scores[img_idx].float().cpu().numpy()
+                    if inout_scores is not None
+                    else np.ones(len(meta_list), dtype=np.float32)
                 )
 
-                # Store raw heatmap for synchrony analysis (float16 saves 2x size / ~3.5x faster)
-                key = f"f{meta['frame_idx']:06d}_t{meta['track_id']}"
-                all_heatmaps.append(heatmap_2d.astype(np.float16))
-                heatmap_keys.append(key)
+                for person_idx, meta in enumerate(meta_list):
+                    heatmap_2d = hm[person_idx]  # [64, 64]
+                    peak_idx = np.unravel_index(np.argmax(heatmap_2d), heatmap_2d.shape)
+                    peak_y, peak_x = peak_idx
+                    peak_value = float(heatmap_2d[peak_y, peak_x])
 
-        if (
-            batch_start // batch_size + 1
-        ) % 10 == 0 or batch_start + batch_size >= total_frames:
-            processed = min(batch_start + batch_size, total_frames)
-            print(f"  Processed {processed}/{total_frames} frames")
+                    # Normalize peak to [0, 1]
+                    gaze_peak_x = float(peak_x) / 63.0
+                    gaze_peak_y = float(peak_y) / 63.0
 
-    pool.shutdown()
+                    result_rows.append(
+                        {
+                            "frame_idx": meta["frame_idx"],
+                            "timestamp_s": meta["timestamp_s"],
+                            "track_id": meta["track_id"],
+                            "gaze_peak_x": gaze_peak_x,
+                            "gaze_peak_y": gaze_peak_y,
+                            "gaze_peak_value": peak_value,
+                            "inout_score": float(inout[person_idx]),
+                            "head_source": meta["head_source"],
+                        }
+                    )
+
+                    # Store raw heatmap for synchrony analysis (float16 saves 2x size)
+                    key = f"f{meta['frame_idx']:06d}_t{meta['track_id']}"
+                    all_heatmaps.append(heatmap_2d.astype(np.float16))
+                    heatmap_keys.append(key)
+
+            if (
+                batch_start // batch_size + 1
+            ) % 10 == 0 or batch_start + batch_size >= total_frames:
+                processed = min(batch_start + batch_size, total_frames)
+                print(f"  Processed {processed}/{total_frames} frames")
 
     # Write outputs
     gaze_df = pd.DataFrame(result_rows, columns=GAZE_HEATMAP_COLUMNS)

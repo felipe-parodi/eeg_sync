@@ -268,6 +268,25 @@ def _frame_timestamps(images: List[Path], frame_rate: float) -> List[float]:
     return [i / frame_rate for i in range(len(images))]
 
 
+def _frame_window_names(images: List[Path]) -> Optional[List[str]]:
+    """Per-frame analysis window names from ``frame_index.csv`` when present."""
+    index_path = images[0].parent / "frame_index.csv" if images else None
+    if index_path is None or not index_path.exists():
+        return None
+    import csv
+
+    with index_path.open(encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames or "window_name" not in reader.fieldnames:
+            return None
+        by_name = {
+            row["image_name"]: str(row.get("window_name") or "") for row in reader
+        }
+    if all(path.name in by_name for path in images):
+        return [by_name[path.name] for path in images]
+    return None
+
+
 def _run_offline_two_person(
     config: UltraRunnerConfig, images: List[Path], ultra_device: str
 ) -> Dict[str, Any]:
@@ -298,6 +317,7 @@ def _run_offline_two_person(
         batch_size=max(config.batch_size, 16),
         device=device,
         progress=True,
+        window_names=_frame_window_names(images),
     )
     output_path = Path(config.output_json)
     cache.save(output_path.with_name("detections.npz"))
@@ -494,7 +514,13 @@ def run_ultralytics_pose_on_images(config: UltraRunnerConfig) -> Dict[str, Any]:
                     image=result.orig_img,
                 )
                 if tracked_ids_list:
-                    active_output_slots: Set[int] = set()
+                    active_output_slots: Set[int] = {
+                        output_id_by_source_tracker_id[int(tid)]
+                        for det_i, tid in enumerate(tracked_ids_list)
+                        if det_i < len(detections)
+                        and tid is not None
+                        and int(tid) in output_id_by_source_tracker_id
+                    }
                     for detection_index, source_track_id in enumerate(tracked_ids_list):
                         if detection_index >= len(detections):
                             break

@@ -39,10 +39,13 @@ class FilterConfig:
     instance_conf_thresh: float = 0.5
     kpt_conf_thresh: float = 0.3
     min_box_px: float = 20.0
-    # Clean-sweep: keep an instance only if the teacher confidently localized at
-    # least this many of the 17 keypoints. Partial/occluded people with few
-    # reliable joints are weak, noisy training samples, so drop them entirely.
-    min_visible_kpts: int = 10
+    # Keep occluded/seated people (e.g. children behind a table) who have at
+    # least 5 confident joints; occluded joints are masked as v=0.
+    min_visible_kpts: int = 5
+    # Prevent unlabeled-person background poisoning: if any detected person in a
+    # frame fails filtering while others survive, drop the entire frame rather
+    # than exporting an image containing an unlabeled visible person.
+    drop_partial_frames: bool = True
     # Denoise filters. A keypoint that lands well outside the person box is a
     # teacher mislocalization (often snapped to background clutter); demote it.
     # Boxes that are implausibly tiny, near-full-frame, or extremely elongated
@@ -98,7 +101,8 @@ def filter_frame(frame: Dict[str, Any], cfg: FilterConfig) -> Dict[str, Any]:
         keypoints: List[List[float]] = []
         visible = 0
         for x, y, conf in person["keypoints"]:
-            inside = in_x1 <= x <= in_x2 and in_y1 <= y <= in_y2
+            in_frame = 0.0 <= x <= width and 0.0 <= y <= height
+            inside = in_frame and in_x1 <= x <= in_x2 and in_y1 <= y <= in_y2
             if conf >= cfg.kpt_conf_thresh and inside:
                 keypoints.append([float(x), float(y), 2.0])
                 visible += 1
@@ -113,6 +117,8 @@ def filter_frame(frame: Dict[str, Any], cfg: FilterConfig) -> Dict[str, Any]:
                 "keypoints": keypoints,
             }
         )
+    if cfg.drop_partial_frames and 0 < len(kept) < len(frame["persons"]):
+        kept = []
     return {**frame, "persons": kept}
 
 
@@ -134,7 +140,7 @@ def to_yolo_label_lines(frame: Dict[str, Any]) -> List[str]:
         values = [0, _clamp01(cx), _clamp01(cy), _clamp01(bw), _clamp01(bh)]
         fields = [str(values[0])] + [f"{v:.6f}" for v in values[1:]]
         for x, y, v in person["keypoints"]:
-            if v > 0:
+            if v > 0 and 0.0 <= x <= width and 0.0 <= y <= height:
                 fields += [
                     f"{_clamp01(x / width):.6f}",
                     f"{_clamp01(y / height):.6f}",
@@ -172,8 +178,14 @@ def export_dataset(
         split: {"frames": 0, "instances": 0} for split in ("train", "val", "test")
     }
     for split in ("train", "val", "test"):
-        (dataset_root / "images" / split).mkdir(parents=True, exist_ok=True)
-        (dataset_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+        for sub in ("images", "labels"):
+            split_dir = dataset_root / sub / split
+            if split_dir.exists():
+                shutil.rmtree(split_dir)
+            split_dir.mkdir(parents=True, exist_ok=True)
+    for cache_file in dataset_root.rglob("*.cache"):
+        if cache_file.is_file():
+            cache_file.unlink()
 
     for frame in payload["frames"]:
         split = frame.get("split", "train")
@@ -317,7 +329,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--instance-conf-thresh", default=0.5, type=float)
     parser.add_argument("--kpt-conf-thresh", default=0.3, type=float)
     parser.add_argument("--min-box-px", default=20.0, type=float)
-    parser.add_argument("--min-visible-kpts", default=10, type=int)
+    parser.add_argument("--min-visible-kpts", default=5, type=int)
+    parser.add_argument(
+        "--drop-partial-frames",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop frames where some detected persons failed filtering to avoid "
+        "unlabeled-person background poisoning.",
+    )
     return parser
 
 
@@ -328,6 +347,7 @@ def main() -> None:
         kpt_conf_thresh=args.kpt_conf_thresh,
         min_box_px=args.min_box_px,
         min_visible_kpts=args.min_visible_kpts,
+        drop_partial_frames=args.drop_partial_frames,
     )
     payload = load_raw(Path(args.raw))
     png_path = plot_confidence_distributions(payload, cfg, Path(args.plot_dir))

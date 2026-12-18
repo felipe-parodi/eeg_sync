@@ -471,10 +471,39 @@ def save_task_sync_chance(camera_dir: Path, table: pd.DataFrame) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _block_color(block: SessionBlock) -> str:
+    """Resolve a block's plot color, honoring block.color and *_partN prefixes."""
+    if block.color and block.color not in ("gray", "#999", "#999999"):
+        return block.color
+    base = task_name(block.name)
+    return BLOCK_COLORS.get(block.name, BLOCK_COLORS.get(base, block.color or "#999"))
+
+
+def _rolling_window_frames(
+    timestamps: pd.Series,
+    window_s: float = 3.0,
+    frame_rate: Optional[float] = None,
+) -> int:
+    """Convert a time-based rolling window (seconds) to frames using observed FPS."""
+    n = len(timestamps)
+    if n <= 10:
+        return 1
+    if frame_rate is not None and np.isfinite(frame_rate) and frame_rate > 0:
+        fps = float(frame_rate)
+    else:
+        ts = np.unique(timestamps.to_numpy(dtype=float))
+        diffs = np.diff(ts)
+        diffs = diffs[diffs > 1e-9]
+        fps = (1.0 / float(np.median(diffs))) if diffs.size else 5.0
+    target = max(1, int(round(window_s * fps)))
+    return min(target, max(1, n // 4))
+
+
 def plot_proximity(
     proximity_df: pd.DataFrame,
     blocks: List[SessionBlock],
     output_path: Path,
+    frame_rate: Optional[float] = None,
 ) -> None:
     """Figure 1: Torso proximity — boxplot comparison + per-block time series.
 
@@ -482,8 +511,12 @@ def plot_proximity(
         proximity_df: Per-frame proximity with 'block' column.
         blocks: Session block definitions.
         output_path: Base path for output (without extension).
+        frame_rate: Optional analysis FPS for time-based rolling window
+            (inferred from timestamps when omitted).
     """
-    block_names = [b.name for b in blocks if b.name in proximity_df["block"].unique()]
+    present = set(proximity_df["block"].unique())
+    shown = [b for b in blocks if b.name in present]
+    block_names = [b.name for b in shown]
     n_blocks = len(block_names)
     if n_blocks == 0:
         return
@@ -501,8 +534,10 @@ def plot_proximity(
         proximity_df[proximity_df["block"] == name]["torso_distance_px"].values
         for name in block_names
     ]
-    colors = [BLOCK_COLORS.get(name, "#999") for name in block_names]
-    bp = ax_box.boxplot(box_data, labels=block_names, patch_artist=True, widths=0.6)
+    colors = [_block_color(b) for b in shown]
+    bp = ax_box.boxplot(
+        box_data, tick_labels=block_names, patch_artist=True, widths=0.6
+    )
     for patch, color in zip(bp["boxes"], colors):
         patch.set_facecolor(color)
         patch.set_alpha(0.6)
@@ -511,16 +546,16 @@ def plot_proximity(
 
     # Right panels: per-block time series
     y_max = proximity_df["torso_distance_px"].quantile(0.99)
-    for i, name in enumerate(block_names):
+    for i, block in enumerate(shown):
+        name = block.name
         ax = axes[i + 1]
         block_data = proximity_df[proximity_df["block"] == name].sort_values(
             "timestamp_s"
         )
-        color = BLOCK_COLORS.get(name, "#999")
+        color = _block_color(block)
 
         # Plot relative time (seconds into block)
-        block_start = blocks[[b.name for b in blocks].index(name)].start_s
-        t_rel = block_data["timestamp_s"] - block_start
+        t_rel = block_data["timestamp_s"] - block.start_s
 
         ax.plot(
             t_rel,
@@ -529,8 +564,10 @@ def plot_proximity(
             alpha=0.3,
             linewidth=0.5,
         )
-        # Rolling mean for readability
-        window = min(90, len(block_data) // 4) if len(block_data) > 10 else 1
+        # FPS-scaled rolling mean (~3 s window) for readability
+        window = _rolling_window_frames(
+            block_data["timestamp_s"], window_s=3.0, frame_rate=frame_rate
+        )
         if window > 1:
             rolling = (
                 block_data["torso_distance_px"].rolling(window, center=True).mean()
@@ -586,7 +623,7 @@ def plot_synchrony(
         1, 2, figsize=(11, 4.2), gridspec_kw={"width_ratios": [1, 1.6]}
     )
     for i, block in enumerate(shown):
-        color = BLOCK_COLORS.get(block.name, block.color or "#999")
+        color = _block_color(block)
         r = sync_df.loc[sync_df["block"] == block.name, "sync_r"].to_numpy()
         enough = len(r) >= MIN_SYNC_WINDOWS
         alpha = 0.75 if enough else 0.25
@@ -801,7 +838,12 @@ def main() -> None:
 
     # Generate plots
     if not results["proximity_df"].empty:
-        plot_proximity(results["proximity_df"], blocks, camera_dir / "pose_proximity")
+        plot_proximity(
+            results["proximity_df"],
+            blocks,
+            camera_dir / "pose_proximity",
+            frame_rate=config.frame_rate,
+        )
     else:
         for suffix in (".png", ".svg"):
             (camera_dir / f"pose_proximity{suffix}").unlink(missing_ok=True)

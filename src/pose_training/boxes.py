@@ -14,7 +14,7 @@ own-area exceeds ``ioa_thr``). Two genuinely distinct overlapping people
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -38,16 +38,22 @@ def clean_detection_boxes(
     boxes_xyxy: np.ndarray,
     confs: np.ndarray,
     iou_thr: float = 0.6,
-    ioa_thr: float = 0.7,
+    ioa_thr: Optional[float] = None,
 ) -> List[int]:
-    """Greedy class-agnostic NMS using IoU and containment.
+    """Greedy class-agnostic NMS using IoU (and optional containment).
+
+    Raw containment suppression (``ioa > 0.7``) is disabled by default because
+    children sitting on a parent's lap have high IoA inside the parent's box
+    and would otherwise be deleted before pose estimation. Callers that
+    explicitly pass ``ioa_thr`` still opt into containment suppression.
 
     Args:
         boxes_xyxy: (n, 4) person boxes.
         confs: (n,) confidences.
         iou_thr: Suppress a box whose IoU with a kept box exceeds this.
-        ioa_thr: Suppress a box that is at least this fraction contained within
-            a kept (higher-confidence) box.
+        ioa_thr: Optional containment threshold (disabled when None). When set,
+            suppresses a box that is more than this fraction contained within a
+            kept (higher-confidence) box.
 
     Returns:
         Indices of kept boxes, highest confidence first.
@@ -60,7 +66,7 @@ def clean_detection_boxes(
         suppressed = False
         for kept_index in kept:
             iou, ioa = box_iou_ioa(boxes_xyxy[index], boxes_xyxy[kept_index])
-            if iou > iou_thr or ioa > ioa_thr:
+            if iou > iou_thr or (ioa_thr is not None and ioa > ioa_thr):
                 suppressed = True
                 break
         if not suppressed:

@@ -20,7 +20,12 @@ from .frames import (
 from .paths import OUTPUT_DIR
 from .rtmlib_runner import RtmlibRunnerConfig, run_rtmlib_pose_on_images
 from .sam3d_runner import RunnerConfig, run_sam3d_on_images
-from .schema import ValidationResult, validate_session_output
+from .schema import (
+    REQUIRED_POSE_COLUMNS,
+    REQUIRED_TRACK_COLUMNS,
+    ValidationResult,
+    validate_session_output,
+)
 from .ultralytics_runner import UltraRunnerConfig, run_ultralytics_pose_on_images
 
 
@@ -171,8 +176,8 @@ def _payload_to_tracks_and_pose(
                     }
                 )
 
-    tracks_df = pd.DataFrame(track_rows)
-    pose_df = pd.DataFrame(pose_rows)
+    tracks_df = pd.DataFrame(track_rows, columns=REQUIRED_TRACK_COLUMNS)
+    pose_df = pd.DataFrame(pose_rows, columns=REQUIRED_POSE_COLUMNS)
     return tracks_df, pose_df
 
 
@@ -382,7 +387,7 @@ def run_camera_pipeline(
             enforce_exact_person_count=config.enforce_exact_person_count,
             keep_empty_frames=config.keep_empty_frames,
             person_class_id=config.person_class_id,
-            frame_rate=config.frame_rate,
+            frame_rate=extraction_result.frame_rate,
         )
         selected_infer_fn = infer_fn or run_ultralytics_pose_on_images
         if config.max_persons == 2 and config.tracker_backend == "internal":
@@ -404,7 +409,7 @@ def run_camera_pipeline(
             enforce_exact_person_count=config.enforce_exact_person_count,
             tracker_backend=config.tracker_backend,
             tracker_name=config.tracker_name,
-            frame_rate=config.frame_rate,
+            frame_rate=extraction_result.frame_rate,
         )
         selected_infer_fn = infer_fn or run_rtmlib_pose_on_images
         if config.max_persons == 2 and config.tracker_backend == "internal":

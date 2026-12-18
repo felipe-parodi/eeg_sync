@@ -70,20 +70,31 @@ class SupervisionByteTrackAdapter:
         image: np.ndarray,
     ) -> List[Optional[int]]:
         n = len(detections_xyxy)
-        if n == 0:
-            return []
         sv = self._sv_module
+        if n == 0:
+            if hasattr(sv.Detections, "empty"):
+                self._tracker.update_with_detections(sv.Detections.empty())
+            return []
         det = sv.Detections(
             xyxy=np.asarray(detections_xyxy, dtype=float),
             confidence=np.asarray(confidences, dtype=float),
             class_id=np.zeros(n, dtype=int),
+            data={"det_idx": np.arange(n, dtype=int)},
         )
         tracked = self._tracker.update_with_detections(det)
         ids = getattr(tracked, "tracker_id", None)
         out: List[Optional[int]] = [None] * n
         if ids is None:
             return out
-        for i, tid in enumerate(np.asarray(ids).tolist()):
+        ids_list = np.asarray(ids).tolist()
+        data = getattr(tracked, "data", None)
+        det_inds = data.get("det_idx") if isinstance(data, dict) else None
+        if det_inds is not None:
+            for det_i, tid in zip(np.asarray(det_inds, dtype=int).tolist(), ids_list):
+                if 0 <= det_i < n:
+                    out[det_i] = int(tid) if tid is not None else None
+            return out
+        for i, tid in enumerate(ids_list):
             if i >= n:
                 break
             out[i] = int(tid) if tid is not None else None
@@ -133,6 +144,10 @@ class BoxmotBotSortAdapter:
         n = len(detections_xyxy)
         out: List[Optional[int]] = [None] * n
         if n == 0:
+            if image is not None:
+                self._tracker.update(
+                    np.empty((0, 6), dtype=np.float32), np.asarray(image)
+                )
             return out
         dets = np.zeros((n, 6), dtype=np.float32)
         dets[:, :4] = np.asarray(detections_xyxy, dtype=np.float32)

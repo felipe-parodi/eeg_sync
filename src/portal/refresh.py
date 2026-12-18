@@ -187,6 +187,8 @@ def refresh_steps(
         "video_analysis.session_report",
         "--session-dir",
         str(session_dir),
+        "--session-config",
+        config_path,
     ]
     if include_all_sessions:
         report_argv.extend(["--all-sessions-root", str(output_root)])

@@ -65,24 +65,37 @@ def _resolve_rtmlib_device(device_preference: str) -> str:
     return "cpu"
 
 
-def _bbox_from_keypoints_2d(kpts_2d: np.ndarray, expansion: float = 1.1) -> List[float]:
+def _bbox_from_keypoints_2d(
+    kpts_2d: np.ndarray,
+    expansion: float = 1.1,
+    scores: Optional[np.ndarray] = None,
+    kpt_thr: float = 0.0,
+) -> List[float]:
     """Derive xyxy bounding box from 2D keypoint array.
 
     Args:
         kpts_2d: Keypoint array of shape (N, 2).
         expansion: Padding factor around the keypoint extent.
+        scores: Optional confidence scores of shape (N,). When provided, only
+            keypoints with ``scores > kpt_thr`` contribute (if any exist).
+        kpt_thr: Score threshold used when ``scores`` is provided.
 
     Returns:
-        Bounding box as [x1, y1, x2, y2].
+        Bounding box as [x1, y1, x2, y2] with positive width and height.
     """
-    xs = kpts_2d[:, 0]
-    ys = kpts_2d[:, 1]
+    pts = np.asarray(kpts_2d, dtype=float)
+    if scores is not None:
+        valid = np.asarray(scores, dtype=float) > kpt_thr
+        if np.any(valid):
+            pts = pts[valid]
+    xs = pts[:, 0]
+    ys = pts[:, 1]
     x_min, x_max = float(xs.min()), float(xs.max())
     y_min, y_max = float(ys.min()), float(ys.max())
     cx = (x_min + x_max) / 2.0
     cy = (y_min + y_max) / 2.0
-    half_w = (x_max - x_min) / 2.0 * expansion
-    half_h = (y_max - y_min) / 2.0 * expansion
+    half_w = max((x_max - x_min) / 2.0 * expansion, 1.0)
+    half_h = max((y_max - y_min) / 2.0 * expansion, 1.0)
     return [cx - half_w, cy - half_h, cx + half_w, cy + half_h]
 
 
@@ -284,14 +297,20 @@ def run_rtmlib_pose_on_images(config: RtmlibRunnerConfig) -> Dict[str, Any]:
             kpts_2d_person = keypoints_2d[p_idx]  # (N_kpts, 2)
             scores_person = scores[p_idx]  # (N_kpts,)
 
-            # Subset to COCO-17 if wholebody (133 keypoints).
+            # Subset to COCO-17 if wholebody (133 keypoints) and clip SimCC scores.
             kpts_2d_coco17 = kpts_2d_person[_COCO17_SLICE]
-            scores_coco17 = scores_person[_COCO17_SLICE]
+            scores_coco17 = np.clip(
+                np.asarray(scores_person[_COCO17_SLICE], dtype=float), 0.0, 1.0
+            )
 
-            bbox = _bbox_from_keypoints_2d(kpts_2d_coco17)
-            mean_conf = float(np.mean(scores_coco17[scores_coco17 > config.kpt_thr]))
-            if np.isnan(mean_conf):
-                mean_conf = float(np.mean(scores_coco17))
+            bbox = _bbox_from_keypoints_2d(
+                kpts_2d_coco17, scores=scores_coco17, kpt_thr=config.kpt_thr
+            )
+            above = scores_coco17[scores_coco17 > config.kpt_thr]
+            mean_conf = (
+                float(np.mean(above)) if above.size else float(np.mean(scores_coco17))
+            )
+            mean_conf = float(np.clip(mean_conf, 0.0, 1.0))
 
             if config.mode_3d and keypoints_3d is not None:
                 kpts_3d_person = keypoints_3d[p_idx][_COCO17_SLICE]  # (17, 3)
@@ -341,15 +360,33 @@ def run_rtmlib_pose_on_images(config: RtmlibRunnerConfig) -> Dict[str, Any]:
                     [float(d["confidence"]) for d in detections], dtype=float
                 ),
                 class_id=np.zeros(len(detections), dtype=int),
+                data={"det_idx": np.arange(len(detections), dtype=int)},
             )
             tracked = rf_tracker.update_with_detections(rf_detections)
             tracked_ids = getattr(tracked, "tracker_id", None)
             if tracked_ids is not None:
                 tracked_ids_list = np.asarray(tracked_ids).tolist()
-                active_output_slots: set = set()
-                for det_idx, source_track_id in enumerate(tracked_ids_list):
-                    if det_idx >= len(detections):
-                        break
+                data = getattr(tracked, "data", None)
+                raw_det_inds = data.get("det_idx") if isinstance(data, dict) else None
+                if raw_det_inds is not None:
+                    pairs = list(
+                        zip(
+                            np.asarray(raw_det_inds, dtype=int).tolist(),
+                            tracked_ids_list,
+                        )
+                    )
+                else:
+                    pairs = list(enumerate(tracked_ids_list))
+                active_output_slots: set = {
+                    output_id_by_source_tracker_id[int(tid)]
+                    for det_i, tid in pairs
+                    if 0 <= det_i < len(detections)
+                    and tid is not None
+                    and int(tid) in output_id_by_source_tracker_id
+                }
+                for det_idx, source_track_id in pairs:
+                    if not (0 <= det_idx < len(detections)):
+                        continue
                     if source_track_id is None:
                         continue
                     source_track_id = int(source_track_id)
