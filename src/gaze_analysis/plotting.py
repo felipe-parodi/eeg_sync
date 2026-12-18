@@ -257,7 +257,7 @@ def plot_gaze_convergence(
         color="purple",
         alpha=0.7,
     )
-    ax.set_ylabel("Cosine Similarity")
+    ax.set_ylabel("Heatmap Overlap")
     ax.set_title("Gaze Convergence")
     ax.set_xlabel("Time (s)")
     ax.set_ylim(0, 1)
@@ -373,7 +373,11 @@ def main() -> None:
 
     # Apply time-range filter
     t_start, t_end = resolve_time_range(
-        session_config, args.start_s, args.end_s, args.time_block
+        session_config,
+        args.start_s,
+        args.end_s,
+        args.time_block,
+        camera_id=args.camera_id,
     )
     metrics_df = filter_by_time_range(metrics_df, t_start, t_end)
 

@@ -13,22 +13,35 @@ except ImportError:
     cv2 = None
 
 # Video viewer constants
-# Linux/Windows arrow keys
-ARROW_KEY_LEFT = 81
-ARROW_KEY_RIGHT = 83
-ARROW_KEY_UP = 82
-ARROW_KEY_DOWN = 84
+# Linux / X11 arrow key codes returned by cv2.waitKeyEx()
+# (Note: 81..84 were truncated low bytes of 65361..65364 & 0xFF and collide
+# with ASCII 'Q', 'R', 'S', 'T', so full waitKeyEx() codes are used.)
+ARROW_KEY_LEFT = 65361
+ARROW_KEY_UP = 65362
+ARROW_KEY_RIGHT = 65363
+ARROW_KEY_DOWN = 65364
 
-# macOS arrow keys (when masked with 0xFF)
-# macOS returns 63234, 63235, 63232, 63233 which become 2, 3, 0, 1
-ARROW_KEY_LEFT_MAC = 2
-ARROW_KEY_RIGHT_MAC = 3
-ARROW_KEY_UP_MAC = 0
-ARROW_KEY_DOWN_MAC = 1
+# Windows extended arrow key codes returned by cv2.waitKeyEx()
+ARROW_KEY_LEFT_WIN = 2424832  # 0x250000
+ARROW_KEY_UP_WIN = 2490368  # 0x260000
+ARROW_KEY_RIGHT_WIN = 2555904  # 0x270000
+ARROW_KEY_DOWN_WIN = 2621440  # 0x280000
+
+# macOS arrow key codes returned by cv2.waitKeyEx()
+ARROW_KEY_UP_MAC = 63232
+ARROW_KEY_DOWN_MAC = 63233
+ARROW_KEY_LEFT_MAC = 63234
+ARROW_KEY_RIGHT_MAC = 63235
+
+ARROW_KEYS_LEFT = {ARROW_KEY_LEFT, ARROW_KEY_LEFT_WIN, ARROW_KEY_LEFT_MAC}
+ARROW_KEYS_RIGHT = {ARROW_KEY_RIGHT, ARROW_KEY_RIGHT_WIN, ARROW_KEY_RIGHT_MAC}
+ARROW_KEYS_UP = {ARROW_KEY_UP, ARROW_KEY_UP_WIN, ARROW_KEY_UP_MAC}
+ARROW_KEYS_DOWN = {ARROW_KEY_DOWN, ARROW_KEY_DOWN_WIN, ARROW_KEY_DOWN_MAC}
 
 KEY_ESC = 27
 KEY_ENTER = 13
-KEY_NO_PRESS = 255
+KEY_ENTER_LF = 10
+KEY_NO_PRESS = -1
 
 # Navigation step sizes (in seconds)
 STEP_SINGLE_FRAME = 1.0  # Will be divided by FPS
@@ -38,7 +51,7 @@ STEP_ONE_MINUTE = 60.0
 
 # Display settings
 MAX_DISPLAY_WIDTH = 1920
-KEYBOARD_POLL_MS = 1
+KEYBOARD_POLL_MS = 50
 DEBUG_KEY_EVENTS = False
 
 
@@ -95,6 +108,7 @@ class VideoFrameViewer:
 
         # Frame cache for instant navigation
         self.frame_cache: Dict[int, np.ndarray] = {}
+        self.window_name: Optional[str] = None
 
     def __del__(self):
         """Ensure video capture is released."""
@@ -102,7 +116,26 @@ class VideoFrameViewer:
             return
         if hasattr(self, "cap"):
             self.cap.release()
-            cv2.destroyAllWindows()
+
+    def _is_window_closed(self) -> bool:
+        """Return True if the active OpenCV window was closed by the user."""
+        if not self.window_name:
+            return False
+        try:
+            return cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1
+        except Exception:
+            return True
+
+    def _close_window(self, window_name: str) -> None:
+        """Safely close the active OpenCV window without failing if already closed."""
+        try:
+            cv2.destroyWindow(window_name)
+        except Exception:
+            pass
+        try:
+            cv2.waitKey(1)  # Process window events on macOS
+        except Exception:
+            pass
 
     def jump_to_timestamp(self, timestamp: Union[str, float]) -> None:
         """
@@ -282,11 +315,14 @@ class VideoFrameViewer:
         print("  SPACE:              Mark frame and EXIT")
         print("  Q/ESC:              Quit")
 
+        self.window_name = window_name
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
 
         # Initial display - get starting frame position
         current_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+        current_time = current_frame / self.fps
         needs_redraw = True
+        consecutive_read_failures = 0
 
         # Flag to set window to topmost after first frame is shown
         first_display = True
@@ -302,9 +338,16 @@ class VideoFrameViewer:
                     # Read frame
                     frame = self._read_frame(current_frame)
                     if frame is None:
+                        consecutive_read_failures += 1
+                        if current_frame == 0 or consecutive_read_failures >= 3:
+                            raise ValueError(
+                                f"Failed to decode frame {current_frame} from "
+                                f"{self.video_path.name}"
+                            )
                         # Hit end of video, go back one frame
                         current_frame = max(0, current_frame - 1)
                         continue
+                    consecutive_read_failures = 0
 
                     # Create display with PAUSED indicator
                     display_frame = self._create_display_frame(
@@ -327,8 +370,16 @@ class VideoFrameViewer:
 
                     needs_redraw = False
 
-                # Wait for key press (PAUSED - no continuous redraw!)
-                key = cv2.waitKey(0) & 0xFF
+                # Poll with waitKeyEx so extended arrow keys are preserved on Windows
+                # and window close (X) is detected without busy-looping.
+                key = cv2.waitKeyEx(KEYBOARD_POLL_MS)
+
+                if self._is_window_closed():
+                    print("\n✗ Window closed")
+                    return None
+
+                if key == KEY_NO_PRESS or key < 0:
+                    continue
 
                 # Process key
                 result = self._handle_key(key, current_frame, current_time)
@@ -342,9 +393,8 @@ class VideoFrameViewer:
                     needs_redraw = True
 
         finally:
-            cv2.destroyWindow(window_name)
-            cv2.waitKey(1)  # Process window events on macOS
-            cv2.destroyAllWindows()
+            self._close_window(window_name)
+            self.window_name = None
 
     def _handle_key(
         self, key: int, current_frame: int, current_time: float
@@ -365,8 +415,8 @@ class VideoFrameViewer:
             key_name = self._get_key_name(key)
             print(f"[DEBUG] Key: {key} ({key_name})                    ", end="\r")
 
-        # Quit
-        if key == ord("q") or key == KEY_ESC:
+        # Quit (case-insensitive for Caps Lock)
+        if key in (ord("q"), ord("Q"), KEY_ESC):
             print("\n✗ Cancelled")
             return {}  # Empty dict signals cancellation
 
@@ -389,23 +439,33 @@ class VideoFrameViewer:
 
     def _get_key_name(self, key: int) -> str:
         """Get human-readable name for key code."""
+        if key in ARROW_KEYS_LEFT:
+            return "LEFT"
+        if key in ARROW_KEYS_RIGHT:
+            return "RIGHT"
+        if key in ARROW_KEYS_UP:
+            return "UP"
+        if key in ARROW_KEYS_DOWN:
+            return "DOWN"
         key_map = {
-            ARROW_KEY_LEFT: "LEFT",
-            ARROW_KEY_RIGHT: "RIGHT",
-            ARROW_KEY_UP: "UP",
-            ARROW_KEY_DOWN: "DOWN",
-            ARROW_KEY_LEFT_MAC: "LEFT(mac)",
-            ARROW_KEY_RIGHT_MAC: "RIGHT(mac)",
-            ARROW_KEY_UP_MAC: "UP(mac)",
-            ARROW_KEY_DOWN_MAC: "DOWN(mac)",
             ord("a"): "A",
+            ord("A"): "A",
             ord("d"): "D",
+            ord("D"): "D",
             ord("w"): "W",
+            ord("W"): "W",
             ord("s"): "S",
+            ord("S"): "S",
+            ord("c"): "C",
+            ord("C"): "C",
+            ord("u"): "U",
+            ord("U"): "U",
             ord("q"): "Q",
+            ord("Q"): "Q",
             ord(" "): "SPACE",
             KEY_ESC: "ESC",
             KEY_ENTER: "ENTER",
+            KEY_ENTER_LF: "ENTER",
         }
         return key_map.get(key, "?")
 
@@ -416,38 +476,36 @@ class VideoFrameViewer:
         Calculate new frame based on key press.
 
         Args:
-            key: Key code
+            key: Key code from cv2.waitKeyEx()
             current_frame: Current frame number
             allow_wasd: If True, allow W/A/S/D keys for navigation (default True)
-                        If False, only arrow keys work (for multi-clap mode)
+                        If False, only arrow keys work
 
         Returns:
             New frame number
         """
         # Single frame navigation (arrow keys + A/D fallback)
-        # Support both Linux (81/83) and macOS (2/3) arrow codes
-        if key in [ARROW_KEY_RIGHT, ARROW_KEY_RIGHT_MAC]:
+        if key in ARROW_KEYS_RIGHT:
             return min(current_frame + 1, self.total_frames - 1)
-        elif key == ord("d") and allow_wasd:
+        elif allow_wasd and key in (ord("d"), ord("D")):
             return min(current_frame + 1, self.total_frames - 1)
-        elif key in [ARROW_KEY_LEFT, ARROW_KEY_LEFT_MAC]:
+        elif key in ARROW_KEYS_LEFT:
             return max(current_frame - 1, 0)
-        elif key == ord("a") and allow_wasd:
+        elif allow_wasd and key in (ord("a"), ord("A")):
             return max(current_frame - 1, 0)
 
         # 1 second navigation (arrow keys + W/S fallback)
-        # Support both Linux (82/84) and macOS (0/1) arrow codes
-        elif key in [ARROW_KEY_UP, ARROW_KEY_UP_MAC]:
+        elif key in ARROW_KEYS_UP:
             return min(
                 current_frame + int(self.fps * STEP_ONE_SECOND), self.total_frames - 1
             )
-        elif key == ord("w") and allow_wasd:
+        elif allow_wasd and key in (ord("w"), ord("W")):
             return min(
                 current_frame + int(self.fps * STEP_ONE_SECOND), self.total_frames - 1
             )
-        elif key in [ARROW_KEY_DOWN, ARROW_KEY_DOWN_MAC]:
+        elif key in ARROW_KEYS_DOWN:
             return max(current_frame - int(self.fps * STEP_ONE_SECOND), 0)
-        elif key == ord("s") and allow_wasd:
+        elif allow_wasd and key in (ord("s"), ord("S")):
             return max(current_frame - int(self.fps * STEP_ONE_SECOND), 0)
 
         # 10 second navigation
@@ -521,12 +579,13 @@ class VideoFrameViewer:
         print("  C:                  Mark clap at current frame")
         print("  U:                  Undo last marked clap")
         print("  ENTER/SPACE:        Save and EXIT")
-        print("  ← →:                ±1 frame")
-        print("  ↑ ↓:                ±1 second")
+        print("  A/D or ← →:         ±1 frame")
+        print("  W/S or ↑ ↓:         ±1 second")
         print("  , / . keys:         ±10 seconds")
         print("  [ / ] keys:         ±1 minute")
         print("  Q/ESC:              Quit without saving")
 
+        self.window_name = window_name
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
 
         # Track marked claps
@@ -534,7 +593,9 @@ class VideoFrameViewer:
 
         # Initial display - get starting frame position
         current_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+        current_time = current_frame / self.fps
         needs_redraw = True
+        consecutive_read_failures = 0
 
         # Flag to set window to topmost after first frame is shown
         first_display = True
@@ -549,8 +610,15 @@ class VideoFrameViewer:
                     # Read frame
                     frame = self._read_frame(current_frame)
                     if frame is None:
+                        consecutive_read_failures += 1
+                        if current_frame == 0 or consecutive_read_failures >= 3:
+                            raise ValueError(
+                                f"Failed to decode frame {current_frame} from "
+                                f"{self.video_path.name}"
+                            )
                         current_frame = max(0, current_frame - 1)
                         continue
+                    consecutive_read_failures = 0
 
                     # Create display with marked claps overlay
                     display_frame = self._create_multi_clap_display(
@@ -573,8 +641,16 @@ class VideoFrameViewer:
 
                     needs_redraw = False
 
-                # Wait for key press
-                key = cv2.waitKey(0) & 0xFF
+                # Poll with waitKeyEx so extended arrow keys are preserved on Windows
+                # and window close (X) is detected without busy-looping.
+                key = cv2.waitKeyEx(KEYBOARD_POLL_MS)
+
+                if self._is_window_closed():
+                    print("\n✗ Window closed (no claps saved)")
+                    return None
+
+                if key == KEY_NO_PRESS or key < 0:
+                    continue
 
                 if DEBUG_KEY_EVENTS:
                     # Debug key code
@@ -583,8 +659,8 @@ class VideoFrameViewer:
                         f"[DEBUG] Key: {key} ({key_name})                    ", end="\r"
                     )
 
-                # Handle clap marking keys
-                if key == ord("c"):
+                # Handle clap marking keys (case-insensitive for Caps Lock)
+                if key in (ord("c"), ord("C")):
                     # Mark clap and update display immediately
                     clap_info = {
                         "frame_number": current_frame,
@@ -599,7 +675,7 @@ class VideoFrameViewer:
                     # Redraw to update clap counter display (Bug fix #2)
                     needs_redraw = True
 
-                elif key == ord("u"):
+                elif key in (ord("u"), ord("U")):
                     # Undo last clap
                     if marked_claps:
                         removed = marked_claps.pop()
@@ -614,7 +690,7 @@ class VideoFrameViewer:
                         print("\n⚠ No claps to undo", end="\r")
 
                 # Save and exit
-                elif key == ord(" ") or key == KEY_ENTER:  # SPACE or ENTER
+                elif key in (ord(" "), KEY_ENTER, KEY_ENTER_LF):  # SPACE or ENTER
                     if not marked_claps:
                         print(
                             "\n⚠ No claps marked! Press C to mark claps, or Q to quit"
@@ -632,23 +708,22 @@ class VideoFrameViewer:
                     return marked_claps
 
                 # Quit
-                elif key == ord("q") or key == KEY_ESC:  # Q or ESC
+                elif key in (ord("q"), ord("Q"), KEY_ESC):  # Q or ESC
                     print("\n✗ Cancelled (no claps saved)")
                     return None
 
-                # Navigation (disable W/A/S/D to avoid conflicts with C key)
+                # Navigation (allow both arrow keys and W/A/S/D consistently)
                 else:
                     new_frame = self._calculate_new_frame(
-                        key, current_frame, allow_wasd=False
+                        key, current_frame, allow_wasd=True
                     )
                     if new_frame != current_frame:
                         current_frame = new_frame
                         needs_redraw = True
 
         finally:
-            cv2.destroyWindow(window_name)
-            cv2.waitKey(1)  # Process window events on macOS
-            cv2.destroyAllWindows()
+            self._close_window(window_name)
+            self.window_name = None
 
     def _create_multi_clap_display(
         self,

@@ -1,7 +1,8 @@
 """EEG file I/O: reading, parsing, and sync-pulse detection."""
 
+import glob
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -11,6 +12,9 @@ from .util import _validate_file_exists
 # EEG data constants
 DEFAULT_IR_COLUMN = "Analog Channel 0"
 IR_BASELINE_VALUE = 257
+IR_BASELINE_TOLERANCE = 10.0
+DEFAULT_MIN_CONSECUTIVE_SAMPLES = 2
+DEFAULT_CHUNK_SIZE = 50_000
 HEADER_COMMENT_CHAR = "%"
 DEFAULT_SAMPLE_RATE = 250  # Hz
 NUM_EEG_CHANNELS = 8
@@ -29,17 +33,23 @@ def _read_eeg_sample_rate(filepath: Path) -> int:
     Raises:
         ValueError: If sample rate not found in header
     """
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
-            if "Sample Rate" in line:
-                try:
-                    # Extract from format: "%Sample Rate = 250 Hz"
-                    rate_str = line.split("=")[1].strip().split(" ")[0]
-                    return int(rate_str)
-                except (IndexError, ValueError) as e:
-                    raise ValueError(
-                        f"Could not parse sample rate from line: {line}"
-                    ) from e
+            if line.startswith(HEADER_COMMENT_CHAR):
+                if "Sample Rate" in line:
+                    try:
+                        # Extract from format: "%Sample Rate = 250 Hz" or "250.0 Hz"
+                        rate_str = line.split("=")[1].strip().split(" ")[0]
+                        rate = int(round(float(rate_str)))
+                        if rate <= 0:
+                            raise ValueError(f"Sample rate must be positive: {rate}")
+                        return rate
+                    except (IndexError, ValueError) as e:
+                        raise ValueError(
+                            f"Could not parse sample rate from line: {line}"
+                        ) from e
+            elif line.strip():
+                break
     raise ValueError("Sample rate not found in file header")
 
 
@@ -60,18 +70,21 @@ def _read_eeg_header(filepath: Path) -> Tuple[int, int, List[str]]:
     header_lines = 0
     column_names = []
 
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
+            stripped = line.strip()
             if line.startswith(HEADER_COMMENT_CHAR):
                 header_lines += 1
                 if "Sample Rate" in line:
                     try:
                         rate_str = line.split("=")[1].strip().split(" ")[0]
-                        sample_rate = int(rate_str)
+                        sample_rate = int(round(float(rate_str)))
                     except (IndexError, ValueError) as e:
                         raise ValueError(f"Could not parse sample rate: {line}") from e
+            elif not stripped:
+                header_lines += 1
             else:
-                # First non-comment line should contain column names
+                # First non-comment, non-blank line should contain column names
                 if "Sample Index" in line:
                     raw_names = [col.strip() for col in line.split(",")]
                     # Handle duplicate column names
@@ -79,7 +92,7 @@ def _read_eeg_header(filepath: Path) -> Tuple[int, int, List[str]]:
                     header_lines += 1
                 break
 
-    if sample_rate is None:
+    if sample_rate is None or sample_rate <= 0:
         raise ValueError("Sample rate not found in file header")
     if not column_names:
         raise ValueError("Column headers not found in file")
@@ -111,39 +124,92 @@ def _make_unique_column_names(names: List[str]) -> List[str]:
     return unique_names
 
 
-def _find_non_baseline_mask(values: pd.Series, baseline_value: float) -> pd.Series:
+def _find_non_baseline_mask(
+    values: pd.Series,
+    baseline_value: float,
+    baseline_tolerance: float = IR_BASELINE_TOLERANCE,
+) -> pd.Series:
     """
-    Return a mask for valid (non-NaN) values that differ from baseline.
+    Return a mask for finite values that differ from baseline beyond tolerance.
 
-    Uses a small absolute tolerance to avoid floating-point edge cases.
+    Guards against NaN and +/-inf with ``np.isfinite`` and rejects small
+    ADC noise (e.g., 1-LSB fluctuations around baseline).
     """
+    if baseline_tolerance < 0 or not np.isfinite(baseline_tolerance):
+        raise ValueError(
+            f"baseline_tolerance must be finite and non-negative: {baseline_tolerance}"
+        )
+    tol = max(float(baseline_tolerance), 1e-6)
     numeric_values = pd.to_numeric(values, errors="coerce")
-    valid_values = numeric_values.notna()
-    is_baseline = pd.Series(
-        np.isclose(
-            numeric_values.to_numpy(),
-            baseline_value,
-            rtol=0.0,
-            atol=1e-6,
-            equal_nan=False,
-        ),
-        index=numeric_values.index,
+    arr = numeric_values.to_numpy(dtype=float, copy=False)
+    finite_mask = np.isfinite(arr)
+    is_baseline = np.isclose(
+        arr,
+        baseline_value,
+        rtol=0.0,
+        atol=tol,
+        equal_nan=False,
     )
-    return valid_values & ~is_baseline
+    return pd.Series(finite_mask & ~is_baseline, index=numeric_values.index)
+
+
+def _iter_raw_ir_chunks(
+    filepath: Path,
+    header_lines: int,
+    column_names: List[str],
+    ir_blaster_column: str,
+    chunksize: int,
+) -> Iterator[pd.Series]:
+    """Stream the IR column from a raw EEG text file in chunks."""
+    read_kwargs = {
+        "skiprows": header_lines,
+        "names": column_names,
+        "index_col": False,
+        "comment": HEADER_COMMENT_CHAR,
+        "chunksize": chunksize,
+        "low_memory": False,
+    }
+    try:
+        with pd.read_csv(
+            filepath, usecols=[ir_blaster_column], **read_kwargs
+        ) as reader:
+            for chunk in reader:
+                yield chunk[ir_blaster_column]
+        return
+    except (ValueError, pd.errors.ParserError):
+        # Fallback for unusual/ragged raw formats where usecols fails
+        with pd.read_csv(filepath, **read_kwargs) as reader:
+            for chunk in reader:
+                if ir_blaster_column not in chunk.columns:
+                    raise ValueError(
+                        f"IR blaster column '{ir_blaster_column}' not found. "
+                        f"Available columns: {list(chunk.columns)}"
+                    )
+                yield chunk[ir_blaster_column]
 
 
 def find_sync_from_raw_eeg(
     filepath: Union[str, Path],
     ir_blaster_column: str = DEFAULT_IR_COLUMN,
     baseline_value: float = IR_BASELINE_VALUE,
+    baseline_tolerance: float = IR_BASELINE_TOLERANCE,
+    min_consecutive_samples: int = DEFAULT_MIN_CONSECUTIVE_SAMPLES,
+    chunksize: int = DEFAULT_CHUNK_SIZE,
 ) -> float:
     """
     Find IR blaster synchronization pulse in raw OpenBCI EEG file.
+
+    Streams only the IR column in chunks and debounces the pulse by requiring
+    a sustained departure from baseline (beyond ``baseline_tolerance`` for at
+    least ``min_consecutive_samples`` consecutive finite samples).
 
     Args:
         filepath: Path to raw OpenBCI .txt data file
         ir_blaster_column: Name of column containing IR data
         baseline_value: Baseline value of IR signal (off state)
+        baseline_tolerance: Minimum absolute deviation from baseline to count as pulse
+        min_consecutive_samples: Minimum consecutive non-baseline samples required
+        chunksize: Number of rows to read per chunk
 
     Returns:
         Timestamp in seconds of first sync pulse
@@ -152,42 +218,93 @@ def find_sync_from_raw_eeg(
         FileNotFoundError: If file doesn't exist
         ValueError: If file format is invalid or no sync pulse found
     """
+    if min_consecutive_samples < 1:
+        raise ValueError("min_consecutive_samples must be at least 1")
+    if chunksize < 1:
+        raise ValueError("chunksize must be at least 1")
+    if not np.isfinite(baseline_value):
+        raise ValueError(f"baseline_value must be finite: {baseline_value}")
+
     filepath = _validate_file_exists(filepath)
 
     # Read header information
     sample_rate, header_lines, column_names = _read_eeg_header(filepath)
 
-    # Read data
-    try:
-        data = pd.read_csv(
-            filepath, skiprows=header_lines, names=column_names, low_memory=False
+    # Validate IR column exists before streaming data
+    if ir_blaster_column not in column_names:
+        raise ValueError(
+            f"IR blaster column '{ir_blaster_column}' not found. "
+            f"Available columns: {list(column_names)}"
         )
+
+    # Stream IR column in chunks and detect the first debounced pulse
+    row_offset = 0
+    run_length = 0
+    run_start_idx = 0
+    last_true_idx = -2
+
+    try:
+        for ir_chunk in _iter_raw_ir_chunks(
+            filepath, header_lines, column_names, ir_blaster_column, chunksize
+        ):
+            mask = _find_non_baseline_mask(
+                ir_chunk, baseline_value, baseline_tolerance=baseline_tolerance
+            ).to_numpy(dtype=bool, copy=False)
+
+            if mask.any():
+                true_indices = np.flatnonzero(mask)
+                for rel_idx in true_indices:
+                    global_idx = row_offset + int(rel_idx)
+                    if run_length > 0 and global_idx == last_true_idx + 1:
+                        run_length += 1
+                    else:
+                        run_length = 1
+                        run_start_idx = global_idx
+                    last_true_idx = global_idx
+                    if run_length >= min_consecutive_samples:
+                        sync_timestamp = float(run_start_idx / sample_rate)
+                        if not np.isfinite(sync_timestamp):
+                            raise ValueError(
+                                f"Calculated sync timestamp is not finite: {sync_timestamp}"
+                            )
+                        return sync_timestamp
+            else:
+                run_length = 0
+
+            row_offset += len(mask)
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"Failed to read EEG data: {e}") from e
 
-    # Validate IR column exists
-    if ir_blaster_column not in data.columns:
-        raise ValueError(
-            f"IR blaster column '{ir_blaster_column}' not found. "
-            f"Available columns: {list(data.columns)}"
-        )
+    raise ValueError("No sync pulse found in file")
 
-    # Find first non-baseline value
-    ir_values = pd.to_numeric(data[ir_blaster_column], errors="coerce")
-    sync_event_rows = data[_find_non_baseline_mask(ir_values, baseline_value)]
 
-    if sync_event_rows.empty:
-        raise ValueError("No sync pulse found in file")
-
-    # Calculate timestamp
-    first_pulse_index = sync_event_rows.index[0]
-    sync_timestamp = first_pulse_index / sample_rate
-
-    return sync_timestamp
+def _iter_csv_ir_chunks(filepath: Path, chunksize: int) -> Iterator[pd.DataFrame]:
+    """Stream 'Time (sec)' and 'Value' columns from a cleaned IR CSV in chunks."""
+    try:
+        with pd.read_csv(
+            filepath,
+            usecols=["Time (sec)", "Value"],
+            chunksize=chunksize,
+            low_memory=False,
+        ) as reader:
+            for chunk in reader:
+                yield chunk
+        return
+    except (ValueError, pd.errors.ParserError):
+        # Fallback for unusual CSV layouts where usecols fails
+        with pd.read_csv(filepath, chunksize=chunksize, low_memory=False) as reader:
+            for chunk in reader:
+                yield chunk
 
 
 def find_sync_from_csv(
-    filepath: Union[str, Path], baseline_value: float = IR_BASELINE_VALUE
+    filepath: Union[str, Path],
+    baseline_value: float = IR_BASELINE_VALUE,
+    baseline_tolerance: float = IR_BASELINE_TOLERANCE,
+    min_consecutive_samples: int = 1,
+    chunksize: int = DEFAULT_CHUNK_SIZE,
 ) -> float:
     """
     Find IR blaster synchronization pulse in cleaned CSV file.
@@ -206,6 +323,9 @@ def find_sync_from_csv(
     Args:
         filepath: Path to cleaned CSV file
         baseline_value: Baseline value of IR signal (257.0 = off)
+        baseline_tolerance: Minimum absolute deviation from baseline to count as pulse
+        min_consecutive_samples: Minimum consecutive non-baseline samples required
+        chunksize: Number of rows to read per chunk
 
     Returns:
         Timestamp in seconds of first sync pulse
@@ -214,36 +334,63 @@ def find_sync_from_csv(
         FileNotFoundError: If file doesn't exist
         ValueError: If file format is invalid or no sync pulse found
     """
+    if min_consecutive_samples < 1:
+        raise ValueError("min_consecutive_samples must be at least 1")
+    if chunksize < 1:
+        raise ValueError("chunksize must be at least 1")
+    if not np.isfinite(baseline_value):
+        raise ValueError(f"baseline_value must be finite: {baseline_value}")
+
     filepath = _validate_file_exists(filepath)
 
     try:
-        # Read CSV file
-        data = pd.read_csv(filepath)
-
-        # Validate columns
-        if "Time (sec)" not in data.columns or "Value" not in data.columns:
+        # Validate columns from header without loading the entire file
+        header = pd.read_csv(filepath, nrows=0)
+        if "Time (sec)" not in header.columns or "Value" not in header.columns:
             raise ValueError(
                 f"CSV must have 'Time (sec)' and 'Value' columns. "
-                f"Found: {list(data.columns)}"
+                f"Found: {list(header.columns)}"
             )
 
-        # Find first non-baseline value
-        # Convert to numeric to handle both int and float
-        values = pd.to_numeric(data["Value"], errors="coerce")
-        non_baseline = _find_non_baseline_mask(values, baseline_value)
+        row_offset = 0
+        run_length = 0
+        run_start_time: Optional[float] = None
+        last_true_idx = -2
 
-        if not non_baseline.any():
-            raise ValueError(
-                f"No IR pulse found (all valid values are {baseline_value})"
-            )
+        for chunk in _iter_csv_ir_chunks(filepath, chunksize):
+            mask = _find_non_baseline_mask(
+                chunk["Value"], baseline_value, baseline_tolerance=baseline_tolerance
+            ).to_numpy(dtype=bool, copy=False)
 
-        # Get first pulse timestamp
-        first_pulse_idx = non_baseline.idxmax()
-        sync_time = float(data.loc[first_pulse_idx, "Time (sec)"])
+            if mask.any():
+                times = pd.to_numeric(chunk["Time (sec)"], errors="coerce").to_numpy(
+                    dtype=float, copy=False
+                )
+                true_indices = np.flatnonzero(mask)
+                for rel_idx in true_indices:
+                    global_idx = row_offset + int(rel_idx)
+                    if run_length > 0 and global_idx == last_true_idx + 1:
+                        run_length += 1
+                    else:
+                        run_length = 1
+                        run_start_time = float(times[int(rel_idx)])
+                    last_true_idx = global_idx
+                    if run_length >= min_consecutive_samples:
+                        if run_start_time is None or not np.isfinite(run_start_time):
+                            raise ValueError(
+                                f"Sync pulse timestamp is not finite: {run_start_time}"
+                            )
+                        return run_start_time
+            else:
+                run_length = 0
 
-        return sync_time
+            row_offset += len(mask)
+
+        raise ValueError(f"No IR pulse found (all valid values are {baseline_value})")
 
     except FileNotFoundError:
+        raise
+    except ValueError:
         raise
     except Exception as e:
         raise ValueError(f"Failed to read CSV file: {e}") from e
@@ -295,7 +442,9 @@ def find_sync_pulse(
                 raw_stem = stem[:token_idx].rstrip(" _-")
                 if raw_stem:
                     candidates.append(csv_path.with_name(f"{raw_stem}.txt"))
-                    candidates.extend(sorted(csv_path.parent.glob(f"{raw_stem}*.txt")))
+                    candidates.extend(
+                        sorted(csv_path.parent.glob(f"{glob.escape(raw_stem)}*.txt"))
+                    )
         return _unique_paths(candidates)
 
     # Try CSV first when requested.
@@ -305,7 +454,9 @@ def find_sync_pulse(
             csv_candidates = [path]
         elif suffix in [".txt", ""]:
             base_name = path.stem
-            csv_candidates = sorted(path.parent.glob(f"{base_name}*irBlaster.csv"))
+            csv_candidates = sorted(
+                path.parent.glob(f"{glob.escape(base_name)}*irBlaster.csv")
+            )
 
         for csv_path in _unique_paths(csv_candidates):
             if not csv_path.exists():
@@ -337,6 +488,14 @@ def find_sync_pulse(
             return sync_time, f"TXT: {txt_path.name}"
         except (FileNotFoundError, ValueError) as e:
             txt_errors.append(f"{txt_path.name}: {e}")
+
+    # If an explicit .csv was passed with prefer_csv=False and no TXT matched, try it
+    if not prefer_csv and suffix == ".csv" and path.exists():
+        try:
+            sync_time = find_sync_from_csv(path)
+            return sync_time, f"CSV: {path.name}"
+        except (FileNotFoundError, ValueError) as e:
+            csv_errors.append(f"{path.name}: {e}")
 
     # Report why sync extraction failed.
     error_lines = csv_errors + txt_errors
@@ -373,6 +532,13 @@ def extract_eeg_segment(
     """
     filepath = _validate_file_exists(eeg_filepath)
 
+    if not (
+        np.isfinite(video_start)
+        and np.isfinite(video_end)
+        and np.isfinite(eeg_video_offset)
+    ):
+        raise ValueError("video_start, video_end, and eeg_video_offset must be finite.")
+
     if video_end <= video_start:
         raise ValueError(
             "Invalid video time range: video_end must be greater than video_start."
@@ -394,7 +560,12 @@ def extract_eeg_segment(
 
     # Read data
     data = pd.read_csv(
-        filepath, skiprows=header_lines, names=column_names, low_memory=False
+        filepath,
+        skiprows=header_lines,
+        names=column_names,
+        index_col=False,
+        comment=HEADER_COMMENT_CHAR,
+        low_memory=False,
     )
 
     # Calculate sample indices

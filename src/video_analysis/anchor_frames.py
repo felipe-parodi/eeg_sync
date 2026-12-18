@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -86,13 +86,44 @@ def _frame_is_clear(frame_rows: pd.DataFrame, max_iou: float) -> bool:
 MIN_ANCHORS_PER_BLOCK = 2
 
 
+def _normalize_exclusions(
+    exclusions: Sequence[Any] | None,
+) -> List[Tuple[float, float]]:
+    """Normalize exclusion windows (tuples, dicts, or ExclusionWindow objects)."""
+    if not exclusions:
+        return []
+    out: List[Tuple[float, float]] = []
+    for item in exclusions:
+        if hasattr(item, "start_s") and hasattr(item, "end_s"):
+            start, end = float(item.start_s), float(item.end_s)
+        elif isinstance(item, dict):
+            start, end = float(item["start_s"]), float(item["end_s"])
+        else:
+            start, end = float(item[0]), float(item[1])
+        if end >= start:
+            out.append((start, end))
+    return out
+
+
+def _in_exclusions(
+    timestamp_s: float, exclusions: Sequence[Tuple[float, float]]
+) -> bool:
+    """Return True when timestamp_s falls inside any exclusion window."""
+    return any(start <= timestamp_s <= end for start, end in exclusions)
+
+
+def _in_blocks(timestamp_s: float, blocks: Sequence[Tuple[str, float, float]]) -> bool:
+    """Return True when timestamp_s falls inside any active block."""
+    return any(start <= timestamp_s <= end for _name, start, end in blocks)
+
+
 def _two_person_frames(
     tracks_df: pd.DataFrame, t_min: float, t_max: float
 ) -> List[Tuple[int, float, float, List[dict]]]:
     """Frames with exactly two detections: (frame_idx, time, iou, tracks)."""
     out: List[Tuple[int, float, float, List[dict]]] = []
     for frame_idx, frame_rows in tracks_df.groupby("frame_idx", sort=True):
-        if len(frame_rows) != 2:
+        if len(frame_rows) != 2 or frame_rows["track_id"].nunique() != 2:
             continue
         ts = float(frame_rows["timestamp_s"].iloc[0])
         if ts < t_min or ts > t_max:
@@ -131,12 +162,13 @@ def select_anchor_frames(
     edge_margin_s: float = 1.0,
     blocks: Sequence[Tuple[str, float, float]] | None = None,
     min_per_block: int = MIN_ANCHORS_PER_BLOCK,
+    exclusions: Sequence[Any] | None = None,
 ) -> List[AnchorCandidate]:
     """Pick up to N evenly spread frames suitable for human annotation.
 
     Strategy:
         1. Drop the first/last ``edge_margin_s`` seconds (often startup or
-           fade-out frames).
+           fade-out frames) and drop any frames inside ``exclusions``.
         2. Prefer *clear* frames (exactly two detections, bbox IoU <=
            ``max_iou``).
         3. When ``blocks`` are given, first give every block
@@ -146,8 +178,8 @@ def select_anchor_frames(
            themselves, so a block without anchors can end up with swapped
            roles.
         4. Fill the remaining budget with clear frames spread by rank over
-           the whole recording (time targets in gaps between blocks would
-           all snap to the same frame).
+           the active candidate pool (restricted to ``blocks`` when provided,
+           and always excluding ``exclusions``).
         5. Sort the result by timestamp.
 
     Returns fewer than ``n_anchors`` candidates when there are not enough
@@ -160,12 +192,19 @@ def select_anchor_frames(
     t_max = float(tracks_df["timestamp_s"].max()) - edge_margin_s
     if t_max <= t_min:
         return []
+    norm_exclusions = _normalize_exclusions(exclusions)
     frames = _two_person_frames(tracks_df, t_min, t_max)
-    clear = [f for f in frames if f[2] <= max_iou]
+    if norm_exclusions:
+        frames = [f for f in frames if not _in_exclusions(f[1], norm_exclusions)]
+    if blocks:
+        active_frames = [f for f in frames if _in_blocks(f[1], blocks)]
+    else:
+        active_frames = frames
+    clear = [f for f in active_frames if f[2] <= max_iou]
     chosen: dict[int, Tuple[int, float, float, List[dict]]] = {}
 
     for _name, start, end in blocks or []:
-        in_block = [f for f in frames if start <= f[1] <= end]
+        in_block = [f for f in active_frames if start <= f[1] <= end]
         block_clear = [f for f in in_block if f[2] <= max_iou]
         picks = _spread(block_clear, min_per_block)
         if len(picks) < min_per_block:
@@ -189,6 +228,69 @@ def select_anchor_frames(
     ]
     candidates.sort(key=lambda c: c.timestamp_s)
     return candidates
+
+
+def _build_extracted_frame_lookup(
+    frames_dir: Optional[Path],
+) -> Tuple[Dict[int, Path], np.ndarray, List[Path]]:
+    """Index already-extracted frames under ``frames_dir`` if present.
+
+    Returns:
+        ``(by_frame_idx, sorted_timestamps, paths_by_timestamp_order)``.
+    """
+    empty_ts = np.asarray([], dtype=float)
+    if frames_dir is None or not frames_dir.is_dir():
+        return {}, empty_ts, []
+
+    by_frame_idx: Dict[int, Path] = {}
+    ts_list: List[float] = []
+    ts_paths: List[Path] = []
+
+    index_path = frames_dir / "frame_index.csv"
+    if index_path.exists():
+        try:
+            index_df = pd.read_csv(index_path)
+        except Exception:
+            index_df = pd.DataFrame()
+        if not index_df.empty and "image_name" in index_df.columns:
+            has_fidx = "frame_idx" in index_df.columns
+            has_ts = "timestamp_s" in index_df.columns
+            ts_pairs: List[Tuple[float, Path]] = []
+            for row in index_df.itertuples(index=False):
+                img_path = frames_dir / str(row.image_name)
+                if not img_path.is_file():
+                    continue
+                if has_fidx and pd.notna(row.frame_idx):
+                    by_frame_idx[int(row.frame_idx)] = img_path
+                if has_ts and pd.notna(row.timestamp_s):
+                    ts_pairs.append((float(row.timestamp_s), img_path))
+            if ts_pairs:
+                ts_pairs.sort(key=lambda item: item[0])
+                ts_list = [t for t, _ in ts_pairs]
+                ts_paths = [p for _, p in ts_pairs]
+    return by_frame_idx, np.asarray(ts_list, dtype=float), ts_paths
+
+
+def _find_extracted_frame(
+    candidate: AnchorCandidate,
+    frames_dir: Optional[Path],
+    by_frame_idx: Dict[int, Path],
+    ts_array: np.ndarray,
+    ts_paths: List[Path],
+    ts_tolerance_s: float = 0.02,
+) -> Optional[Path]:
+    """Find an already-extracted JPEG matching ``candidate``, if available."""
+    if ts_array.size > 0:
+        nearest = int(np.argmin(np.abs(ts_array - candidate.timestamp_s)))
+        if abs(float(ts_array[nearest]) - candidate.timestamp_s) <= ts_tolerance_s:
+            return ts_paths[nearest]
+    if candidate.frame_idx in by_frame_idx:
+        return by_frame_idx[candidate.frame_idx]
+    if frames_dir is not None and frames_dir.is_dir():
+        direct = frames_dir / f"frame_{candidate.frame_idx + 1:06d}.jpg"
+        if direct.is_file():
+            return direct
+    return None
 
 
 def _extract_frame_at_time(
@@ -233,7 +335,7 @@ def _draw_overlay(
         color = _BBOX_COLORS_BGR[i % len(_BBOX_COLORS_BGR)]
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
         label = f"track {track['track_id']}"
-        text_y = max(0, y1 - 10)
+        text_y = max(20, y1 - 10)
         cv2.putText(
             img,
             label,
@@ -256,8 +358,14 @@ def extract_anchor_frames(
     edge_margin_s: float = 1.0,
     ffmpeg_bin: str = "ffmpeg",
     blocks: Sequence[Tuple[str, float, float]] | None = None,
+    exclusions: Sequence[Any] | None = None,
+    frames_dir: Path | None = None,
 ) -> List[AnchorMetadata]:
     """End-to-end anchor frame extraction + overlay rendering.
+
+    Reads already-extracted frames under ``frames_dir`` (defaulting to
+    ``<tracks_csv.parent>/frames`` when present) before falling back to
+    ``ffmpeg -ss``.
 
     Layout written under ``output_dir``::
 
@@ -268,6 +376,7 @@ def extract_anchor_frames(
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    tracks_csv = Path(tracks_csv)
 
     tracks_df = pd.read_csv(tracks_csv)
     candidates = select_anchor_frames(
@@ -276,28 +385,46 @@ def extract_anchor_frames(
         max_iou=max_iou,
         edge_margin_s=edge_margin_s,
         blocks=blocks,
+        exclusions=exclusions,
+    )
+
+    resolved_frames_dir = (
+        Path(frames_dir) if frames_dir is not None else tracks_csv.parent / "frames"
+    )
+    by_frame_idx, ts_array, ts_paths = _build_extracted_frame_lookup(
+        resolved_frames_dir
     )
 
     metadata: List[AnchorMetadata] = []
     for anchor_idx, candidate in enumerate(candidates, start=1):
         filename = f"anchor_{anchor_idx:02d}.jpg"
         out_path = output_dir / filename
-        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp_handle:
-            tmp_path = Path(tmp_handle.name)
-        try:
-            _extract_frame_at_time(
-                source_video=Path(source_video),
-                timestamp_s=candidate.timestamp_s,
-                output_path=tmp_path,
-                ffmpeg_bin=ffmpeg_bin,
-            )
+        existing_frame = _find_extracted_frame(
+            candidate, resolved_frames_dir, by_frame_idx, ts_array, ts_paths
+        )
+        if existing_frame is not None:
             _draw_overlay(
-                raw_image_path=tmp_path,
+                raw_image_path=existing_frame,
                 tracks=candidate.tracks,
                 output_path=out_path,
             )
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp_handle:
+                tmp_path = Path(tmp_handle.name)
+            try:
+                _extract_frame_at_time(
+                    source_video=Path(source_video),
+                    timestamp_s=candidate.timestamp_s,
+                    output_path=tmp_path,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                _draw_overlay(
+                    raw_image_path=tmp_path,
+                    tracks=candidate.tracks,
+                    output_path=out_path,
+                )
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
         tracks_with_color = [
             {

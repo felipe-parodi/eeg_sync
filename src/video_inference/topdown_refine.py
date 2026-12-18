@@ -42,22 +42,30 @@ def fuse_person_keypoints(
     box_height: float,
     min_similarity: float = 0.5,
     min_refined_score: float = 0.3,
+    box_width: float | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Combine one person's YOLO and top-down keypoints.
 
     Args:
         student: (17, 3) YOLO keypoints (x, y, conf).
         refined: (17, 3) top-down keypoints (x, y, score).
-        box_height: Person box height in pixels (keypoint similarity scale).
+        box_height: Person box height in pixels.
         min_similarity: Below this the refiner is assumed to have locked onto
             someone else, and the YOLO keypoints are kept unchanged.
         min_refined_score: Refined positions are used only for keypoints the
             refiner scores at least this high.
+        box_width: Optional person box width in pixels. When supplied, OKS
+            scale uses ``sqrt(box_width * box_height)`` (standard COCO area
+            scale) instead of ``0.7 * box_height``.
 
     Returns:
         ``(keypoints, used_refined)``; confidences are always the YOLO ones.
     """
-    sim = keypoint_similarity(student, refined, scale=0.7 * box_height)
+    if box_width is not None and box_width > 0 and box_height > 0:
+        scale = float(np.sqrt(max(box_width * box_height, 1.0)))
+    else:
+        scale = 0.7 * box_height
+    sim = keypoint_similarity(student, refined, scale=scale)
     if np.isnan(sim) or sim < min_similarity:
         return student.copy(), False
     fused = student.copy()
@@ -91,11 +99,19 @@ def refine_pose_table(
     # copy=True: pandas 3 (copy-on-write) can return a read-only view, and the
     # refined keypoints are written into this array.
     xy = pose[["x_m", "y_m", "keypoint_confidence"]].to_numpy(dtype=float, copy=True)
-    starts = {
-        (int(f), int(t)): i
-        for i, (f, t, k) in enumerate(pose[["frame_idx", "track_id", "_k"]].to_numpy())
-        if k == 0
-    }
+    pose_keys = pose[["frame_idx", "track_id", "_k"]].to_numpy()
+    starts: dict[tuple[int, int], int] = {}
+    n_pose = len(pose_keys)
+    for i, (f, t, k) in enumerate(pose_keys):
+        if k != 0 or i + 17 > n_pose:
+            continue
+        block = pose_keys[i : i + 17]
+        if (
+            np.all(block[:, 0] == f)
+            and np.all(block[:, 1] == t)
+            and np.array_equal(block[:, 2], np.arange(17))
+        ):
+            starts[(int(f), int(t))] = i
     refined_count = person_count = 0
     per_frame = [
         (
@@ -115,7 +131,10 @@ def refine_pose_table(
                     continue
                 person_count += 1
                 fused, used = fuse_person_keypoints(
-                    xy[start : start + 17], ref, box_height=box[3] - box[1]
+                    xy[start : start + 17],
+                    ref,
+                    box_height=float(box[3] - box[1]),
+                    box_width=float(box[2] - box[0]),
                 )
                 if used:
                     xy[start : start + 17] = fused
@@ -144,9 +163,11 @@ _STD = (0.229, 0.224, 0.225)
 def _center_scale(boxes_xyxy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Box -> (center, scale/200) with the 192:256 aspect and 1.25 padding."""
     boxes = np.asarray(boxes_xyxy, dtype=np.float64).reshape(-1, 4)
-    w = boxes[:, 2] - boxes[:, 0]
-    h = boxes[:, 3] - boxes[:, 1]
-    center = np.stack([boxes[:, 0] + w * 0.5, boxes[:, 1] + h * 0.5], axis=1)
+    raw_w = boxes[:, 2] - boxes[:, 0]
+    raw_h = boxes[:, 3] - boxes[:, 1]
+    center = np.stack([boxes[:, 0] + raw_w * 0.5, boxes[:, 1] + raw_h * 0.5], axis=1)
+    w = np.maximum(raw_w, 1.0)
+    h = np.maximum(raw_h, 1.0)
     aspect = _IN_W / _IN_H
     h = np.where(w > aspect * h, w / aspect, h)
     w = np.where(w < aspect * h, h * aspect, w)
@@ -257,9 +278,17 @@ def decode_heatmaps(heatmaps: Any, boxes_xyxy: np.ndarray) -> np.ndarray:
     eps = float(np.finfo(np.float32).eps)
     hxx_e, hyy_e = hxx + eps, hyy + eps
     det = hxx_e * hyy_e - hxy * hxy
-    inv_xx, inv_yy, inv_xy = hyy_e / det, hxx_e / det, -hxy / det
-    x = x - (inv_xx * gx + inv_xy * gy)
-    y = y - (inv_xy * gx + inv_yy * gy)
+    valid = det.abs() > 1e-12
+    safe_det = torch.where(valid, det, torch.ones_like(det))
+    inv_xx, inv_yy, inv_xy = hyy_e / safe_det, hxx_e / safe_det, -hxy / safe_det
+    step_x = torch.where(valid, inv_xx * gx + inv_xy * gy, torch.zeros_like(gx)).clamp(
+        -1.0, 1.0
+    )
+    step_y = torch.where(valid, inv_xy * gx + inv_yy * gy, torch.zeros_like(gy)).clamp(
+        -1.0, 1.0
+    )
+    x = x - step_x
+    y = y - step_y
 
     centers, scales = _center_scale(boxes_xyxy)
     centers_t = torch.from_numpy(centers).to(heat.device)
@@ -292,9 +321,9 @@ def make_vitpose_refiner(
 
     index = pd.read_csv(frames_dir / "frame_index.csv")
     names = dict(zip(index["frame_idx"].astype(int), index["image_name"]))
-    on_gpu = not str(device).startswith("cpu")
+    on_cuda = str(device).startswith("cuda")
     model = VitPoseForPoseEstimation.from_pretrained(model_id).to(device).eval()
-    dtype = torch.float16 if on_gpu else torch.float32
+    dtype = torch.float16 if on_cuda else torch.float32
     model = model.to(dtype)
     needs_dataset_index = "dataset_index" in inspect.signature(model.forward).parameters
 
@@ -303,9 +332,11 @@ def make_vitpose_refiner(
     pool = ThreadPoolExecutor(max_workers=8)
 
     def _read(frame_idx: int) -> np.ndarray:
-        return cv2.cvtColor(
-            cv2.imread(str(frames_dir / names[frame_idx])), cv2.COLOR_BGR2RGB
-        )
+        path = frames_dir / names[frame_idx]
+        img = cv2.imread(str(path))
+        if img is None:
+            raise RuntimeError(f"Failed to read frame image: {path}")
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def refine(batch: list[tuple[int, np.ndarray]]) -> list[list[np.ndarray]]:
         batch = [(f, np.asarray(b, dtype=float).reshape(-1, 4)) for f, b in batch]
@@ -334,6 +365,10 @@ def make_vitpose_refiner(
             start += n
         return results
 
+    def close() -> None:
+        pool.shutdown(wait=True)
+
+    refine.close = close  # type: ignore[attr-defined]
     return refine
 
 
@@ -364,7 +399,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     refiner = make_vitpose_refiner(
         camera_dir / "frames", model_id=args.model, device=device
     )
-    refined, summary = refine_pose_table(tracks, pose, refiner)
+    try:
+        refined, summary = refine_pose_table(tracks, pose, refiner)
+    finally:
+        close_fn = getattr(refiner, "close", None)
+        if callable(close_fn):
+            close_fn()
     refined.to_csv(camera_dir / args.pose_output, index=False)
     summary["model"] = args.model
     (camera_dir / args.summary_output).write_text(

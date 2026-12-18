@@ -131,6 +131,10 @@ class PortalJobConfig:
     session_config_path: Path
     blocks: list[SessionBlock]
     blocks_by_camera: dict[str, list[SessionBlock]] = field(default_factory=dict)
+    input_blocks_by_camera: dict[str, list[SessionBlock]] = field(default_factory=dict)
+    extra_person_windows_by_camera: dict[str, list[ExclusionWindow]] = field(
+        default_factory=dict
+    )
     include_gaze: bool = False
     frame_rate: float = PORTAL_DEFAULT_FRAME_RATE
     image_width: int = PORTAL_DEFAULT_IMAGE_WIDTH
@@ -686,6 +690,14 @@ def write_session_config(config: PortalJobConfig) -> None:
             camera_id: [asdict(block) for block in blocks_for_camera(config, camera_id)]
             for camera_id in active_camera_ids(config)
         },
+        "input_blocks_by_camera": {
+            camera_id: [asdict(block) for block in blocks]
+            for camera_id, blocks in config.input_blocks_by_camera.items()
+        },
+        "extra_person_windows_by_camera": {
+            camera_id: [asdict(window) for window in windows]
+            for camera_id, windows in config.extra_person_windows_by_camera.items()
+        },
     }
     config.session_config_path.parent.mkdir(parents=True, exist_ok=True)
     config.session_config_path.write_text(
@@ -939,6 +951,10 @@ def build_phase2_steps(
                 "video_inference.offline_assoc",
                 "--camera-dir",
                 str(camera_dir),
+                "--session-config",
+                str(config.session_config_path),
+                "--camera-id",
+                camera_id,
             ]
         else:
             # Jobs from before the offline tracker: block filter on raw tracks.
@@ -2076,6 +2092,10 @@ def extract_job_anchor_frames(
             blocks=[
                 (block.name, block.start_s, block.end_s)
                 for block in blocks_for_camera(config, camera_id)
+            ],
+            exclusions=[
+                (w.start_s, w.end_s)
+                for w in config.extra_person_windows_by_camera.get(camera_id, [])
             ],
         )
         summary[camera_id] = {

@@ -131,7 +131,14 @@ def smooth_pose_3d(
         if len(group) > 1:
             ts = group["timestamp_s"].values.astype(float)
             if conf_gate > 0:
-                high_conf = group["keypoint_confidence"].values >= conf_gate
+                high_conf = (
+                    group["keypoint_confidence"].to_numpy(dtype=float) >= conf_gate
+                )
+                if "interpolated" in group.columns:
+                    is_interp = (
+                        group["interpolated"].fillna(False).astype(bool).to_numpy()
+                    )
+                    high_conf = high_conf & ~is_interp
             for col in POSE_POSITION_COLUMNS:
                 original = group[col].values.astype(float).copy()
                 smoothed = _apply_ema(original.copy(), tau, ts, max_gap)
@@ -284,9 +291,13 @@ def infill_low_confidence_keypoints(
                 series[infill_mask] = np.nan
                 series = series.interpolate(method="index", limit_direction="both")
                 group.loc[index, col] = series.to_numpy()
+            # Cap infilled confidence strictly below conf_threshold so
+            # downstream conf_gate smoothing (defaulting to the same threshold)
+            # still smooths infilled joints rather than passing them through raw.
+            capped_conf = max(0.0, conf_threshold - 1e-3)
             group.loc[index[infill_mask], "keypoint_confidence"] = min(
-                conf_threshold,
-                part.loc[high_mask, "keypoint_confidence"].min(),
+                capped_conf,
+                float(part.loc[high_mask, "keypoint_confidence"].min()),
             )
             group.loc[index[infill_mask], "interpolated"] = True
 
@@ -323,9 +334,12 @@ def smooth_camera_outputs(config: SmoothingConfig) -> Dict[str, object]:
     # timestamp spacing, so the same wall-clock gap applies at any frame rate.
     unique_ts = np.sort(pose_df["timestamp_s"].astype(float).unique())
     median_dt = float(np.median(np.diff(unique_ts))) if unique_ts.size > 1 else 0.0
-    max_infill_run = (
-        max(1, int(round(config.max_infill_gap_s / median_dt))) if median_dt > 0 else 3
-    )
+    if config.max_infill_gap_s <= 0:
+        max_infill_run = 0
+    elif median_dt > 0:
+        max_infill_run = max(1, int(round(config.max_infill_gap_s / median_dt)))
+    else:
+        max_infill_run = 3
 
     # Infill low-confidence keypoints first, then smooth.
     pose_df = infill_low_confidence_keypoints(
