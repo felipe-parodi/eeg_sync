@@ -774,7 +774,12 @@ def load_awiros_rtdetrv4s(
         if candidate.exists():
             ckpt = candidate
         else:
-            matches = sorted(ckpt.rglob("*.safetensors"))
+            matches = (
+                sorted(ckpt.rglob("*rt-detrv4s*/best_stg2.safetensors"))
+                or sorted(ckpt.rglob("*rt-detrv4s*/*.safetensors"))
+                or sorted(ckpt.rglob("best_stg2.safetensors"))
+                or sorted(ckpt.rglob("*.safetensors"))
+            )
             if not matches:
                 raise FileNotFoundError(f"No .safetensors weights found under {ckpt}")
             ckpt = matches[0]

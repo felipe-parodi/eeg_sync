@@ -290,7 +290,7 @@ def load_sam2_video(
     )
     model = (
         Sam2VideoModel.from_pretrained(
-            str(model_path), local_files_only=local_only, torch_dtype=use_dtype
+            str(model_path), local_files_only=local_only, dtype=use_dtype
         )
         .to(device)
         .eval()
@@ -308,6 +308,7 @@ def run_bidirectional_sam2(
     prompt_end: tuple[Any, Any, Any],
     *,
     obj_ids: Sequence[int] = (0, 1),
+    obj_ids_end: Sequence[int] | None = None,
     device: str = "cuda:0",
     dtype: Any | None = None,
     mask_threshold: float = 0.0,
@@ -315,8 +316,10 @@ def run_bidirectional_sam2(
     """Run SAM 2.1 forward from ``seed_start_local`` and backward from ``seed_end_local``.
 
     Supports both dyadic ``obj_ids=(0, 1)`` and experimenter distractors
-    ``obj_ids=(0, 1, 2, ...)`` inside ``extra_person_windows``. Keeps frames in
-    CPU RAM (``video_storage_device="cpu"``) to stay VRAM-lean.
+    ``obj_ids=(0, 1, 2, ...)`` inside ``extra_person_windows``, including
+    asymmetric 3P->2P windows via ``obj_ids_end`` when a distractor exits
+    before ``seed_end_local``. Keeps frames in CPU RAM
+    (``video_storage_device="cpu"``) to stay VRAM-lean.
     """
     import torch
 
@@ -324,19 +327,27 @@ def run_bidirectional_sam2(
     if n_frames == 0:
         raise ValueError("imgs_rgb must be non-empty.")
     img_h, img_w = int(imgs_rgb[0].shape[0]), int(imgs_rgb[0].shape[1])
-    obj_id_list = [int(oid) for oid in obj_ids]
-    n_obj = len(obj_id_list)
+    start_ids = [int(oid) for oid in obj_ids]
+    end_ids = [
+        int(oid) for oid in (obj_ids_end if obj_ids_end is not None else obj_ids)
+    ]
+    union_ids = sorted(set(start_ids) | set(end_ids))
+    id_to_slot = {oid: idx for idx, oid in enumerate(union_ids)}
+    n_obj = len(union_ids)
 
     on_cpu = str(device).startswith("cpu")
     use_dtype = (
         dtype if dtype is not None else (torch.float32 if on_cpu else torch.bfloat16)
     )
-    fwd_logits = np.zeros((n_frames, n_obj, img_h, img_w), dtype=np.float32)
-    bwd_logits = np.zeros((n_frames, n_obj, img_h, img_w), dtype=np.float32)
+    # Initialize absent-object channels (e.g. exited distractor on backward pass)
+    # to a negative logit so they stay background in mask fusion.
+    fwd_logits = np.full((n_frames, n_obj, img_h, img_w), -10.0, dtype=np.float32)
+    bwd_logits = np.full((n_frames, n_obj, img_h, img_w), -10.0, dtype=np.float32)
 
     def _run_one_pass(
         seed_idx: int,
         prompt: tuple[Any, Any, Any],
+        pass_obj_ids: Sequence[int],
         primary_reverse: bool,
         target: np.ndarray,
     ) -> float:
@@ -349,14 +360,17 @@ def run_bidirectional_sam2(
             dtype=use_dtype,
         )
         boxes, pts, lbls = prompt
+        # Pass a fresh list copy: transformers' Sam2VideoModel mutates/clears
+        # the caller's obj_ids list in-place during propagation.
         sam_proc.add_inputs_to_inference_session(
             inference_session=sess,
             frame_idx=seed_idx,
-            obj_ids=obj_id_list,
+            obj_ids=list(pass_obj_ids),
             input_boxes=boxes,
             input_points=pts,
             input_labels=lbls,
         )
+        slot_indices = [id_to_slot[int(oid)] for oid in pass_obj_ids]
         with torch.no_grad():
             _ = sam_model(inference_session=sess, frame_idx=seed_idx)
             for out in sam_model.propagate_in_video_iterator(
@@ -367,7 +381,9 @@ def run_bidirectional_sam2(
                 lg = sam_proc.post_process_masks(
                     [out.pred_masks], original_sizes=[[img_h, img_w]], binarize=False
                 )[0]
-                target[out.frame_idx] = lg[:, 0].float().cpu().numpy()
+                arr_lg = lg[:, 0].float().cpu().numpy()
+                for src_i, dst_slot in enumerate(slot_indices):
+                    target[out.frame_idx, dst_slot] = arr_lg[src_i]
 
             need_secondary = (
                 (seed_idx < n_frames - 1) if primary_reverse else (seed_idx > 0)
@@ -383,14 +399,16 @@ def run_bidirectional_sam2(
                         original_sizes=[[img_h, img_w]],
                         binarize=False,
                     )[0]
-                    target[out.frame_idx] = lg[:, 0].float().cpu().numpy()
+                    arr_lg = lg[:, 0].float().cpu().numpy()
+                    for src_i, dst_slot in enumerate(slot_indices):
+                        target[out.frame_idx, dst_slot] = arr_lg[src_i]
         del sess
         if not on_cpu and torch.cuda.is_available():
             torch.cuda.empty_cache()
         return time.perf_counter() - t0
 
-    t_fwd = _run_one_pass(seed_start_local, prompt_start, False, fwd_logits)
-    t_bwd = _run_one_pass(seed_end_local, prompt_end, True, bwd_logits)
+    t_fwd = _run_one_pass(seed_start_local, prompt_start, start_ids, False, fwd_logits)
+    t_bwd = _run_one_pass(seed_end_local, prompt_end, end_ids, True, bwd_logits)
 
     masks_excl, fused = fuse_bidirectional_masks(
         fwd_logits, bwd_logits, threshold=mask_threshold
@@ -410,7 +428,7 @@ def run_bidirectional_sam2(
         bwd_logits=bwd_logits,
         boxes=boxes,
         present=present,
-        obj_ids=tuple(obj_id_list),
+        obj_ids=tuple(union_ids),
         timing=timing,
     )
 
@@ -887,7 +905,13 @@ def rts_smooth_keypoints(
                     if span > 1.0:
                         heights.append(span * 1.2)
         med_h = float(np.median(heights)) if heights else 120.0
-        vel_thresh = float(vel_body_h_thresh) * med_h
+        frame_h = np.full(n_frames, med_h, dtype=np.float64)
+        if boxes_arr is not None:
+            for t in range(n_frames):
+                if present_arr[t, p] and np.isfinite(boxes_arr[t, p]).all():
+                    bh = float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1])
+                    if bh > 1.0:
+                        frame_h[t] = max(med_h, bh)
 
         valid = np.zeros((n_frames, n_joints), dtype=bool)
         for t in range(n_frames):
@@ -898,7 +922,7 @@ def rts_smooth_keypoints(
                     valid[t, k] = True
                     stats["total_joint_frames"] += 1
 
-        # 1) Velocity / 1-frame teleport gate.
+        # 1) Velocity / 1-frame teleport gate (scaled per frame for close-foreground views).
         for k in range(n_joints):
             pts = arr[:, p, k, :2]
             for t in range(n_frames):
@@ -919,7 +943,7 @@ def rts_smooth_keypoints(
                     )
                 else:
                     dist = 0.0
-                if dist > vel_thresh:
+                if dist > float(vel_body_h_thresh) * float(frame_h[t]):
                     valid[t, k] = False
                     stats["vel_outliers"] += 1
 
@@ -995,9 +1019,23 @@ def rts_smooth_keypoints(
                 sigma=sigma,
                 q_acc=q_acc,
             )
+            valid_idx = np.flatnonzero(valid[:, k])
+            first_v = int(valid_idx[0]) if len(valid_idx) else n_frames
+            last_v = int(valid_idx[-1]) if len(valid_idx) else -1
             for t in range(n_frames):
                 if present_arr[t, p]:
-                    kps_out[t, p, k, :2] = sm_xy[t]
+                    xy = sm_xy[t].copy()
+                    # Clamp boundary-extrapolated points inside the person's box
+                    # so leading/trailing missing frames cannot shoot rays outward.
+                    if (
+                        (t < first_v or t > last_v)
+                        and boxes_arr is not None
+                        and np.isfinite(boxes_arr[t, p]).all()
+                    ):
+                        x1, y1, x2, y2 = boxes_arr[t, p]
+                        xy[0] = float(np.clip(xy[0], min(x1, x2), max(x1, x2)))
+                        xy[1] = float(np.clip(xy[1], min(y1, y2), max(y1, y2)))
+                    kps_out[t, p, k, :2] = xy
                     if not valid[t, k]:
                         kps_out[t, p, k, 2] = max(float(arr[t, p, k, 2]), 0.35)
 

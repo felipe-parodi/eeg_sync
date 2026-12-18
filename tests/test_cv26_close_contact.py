@@ -589,3 +589,119 @@ def test_compute_reference_bone_lengths_and_table_cli(tmp_path: Path) -> None:
     kps_arr[..., 2] = 0.9
     ref = compute_reference_bone_lengths(kps_arr)
     assert len(ref) == len(ANAT_BONES)
+
+
+def test_run_bidirectional_sam2_copies_obj_ids_and_supports_asymmetric_end() -> None:
+    """Regression test: HF Sam2VideoModel mutates obj_ids in-place during pass 1."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from video_inference.close_contact import run_bidirectional_sam2
+
+    seen_calls: list[list[int]] = []
+
+    class FakeProc:
+        def init_video_session(self, **kwargs):
+            return {"obj_ids": None}
+
+        def add_inputs_to_inference_session(
+            self, *, inference_session, frame_idx, obj_ids, **kwargs
+        ):
+            seen_calls.append(list(obj_ids))
+            inference_session["obj_ids"] = obj_ids
+
+        def post_process_masks(self, masks_list, original_sizes, binarize=False):
+            return [masks_list[0]]
+
+    class FakeModel:
+        def __call__(self, *, inference_session, frame_idx):
+            return None
+
+        def propagate_in_video_iterator(
+            self, *, inference_session, start_frame_idx, reverse
+        ):
+            n_obj = len(inference_session["obj_ids"])
+            # Simulate HF transformers clearing caller's obj_ids list in-place!
+            inference_session["obj_ids"].clear()
+            for fi in range(3):
+                pred = torch.full((n_obj, 1, 8, 8), 2.0, dtype=torch.float32)
+                yield SimpleNamespace(frame_idx=fi, pred_masks=pred)
+
+    imgs = [np.zeros((8, 8, 3), dtype=np.uint8) for _ in range(3)]
+    shared_ids = [0, 1, 2]
+    res = run_bidirectional_sam2(
+        FakeModel(),
+        FakeProc(),
+        imgs,
+        seed_start_local=0,
+        seed_end_local=2,
+        prompt_start=(None, None, None),
+        prompt_end=(None, None, None),
+        obj_ids=shared_ids,
+        obj_ids_end=(0, 1),
+        device="cpu",
+    )
+    # Caller's list was never mutated and backward pass received [0, 1].
+    assert shared_ids == [0, 1, 2]
+    assert seen_calls == [[0, 1, 2], [0, 1]]
+    assert res.masks_excl.shape == (3, 3, 8, 8)
+    # Absent distractor channel (id=2) stays negative (-10.0) in backward pass.
+    assert float(res.bwd_logits[:, 2].max()) < 0.0
+
+
+def test_rts_smooth_scales_velocity_by_frame_height_and_clamps_boundary() -> None:
+    """Foreground tall frames keep valid joints & missing t=0 stays inside bbox."""
+    n_frames = 12
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    boxes = np.zeros((n_frames, 1, 4), dtype=np.float32)
+    for t in range(n_frames):
+        # First 2 frames close to camera (height 400 px), rest seated (height 120 px).
+        h = 400.0 if t < 2 else 120.0
+        boxes[t, 0] = [100.0, 50.0, 260.0, 50.0 + h]
+        for k in range(17):
+            kps[t, 0, k] = [180.0 - 5.0 * t, 150.0 + 2.0 * k, 0.9]
+    # Rapid 120 px move on t=0 (valid at 400px box_h: 120 < 0.55*400=220, would fail 0.55*120=66).
+    kps[0, 0, 9] = [250.0, 168.0, 0.95]
+    kps[1, 0, 9] = [140.0, 168.0, 0.95]
+    # Leading missing joint at t=0 with strong linear trend on t=1..11 (would extrapolate outside box).
+    kps[0, 0, 10] = [0.0, 0.0, 0.0]
+    for t in range(1, n_frames):
+        kps[t, 0, 10] = [110.0 + 30.0 * t, 170.0, 0.9]
+
+    sm, stats = rts_smooth_keypoints(kps, boxes=boxes)
+    # Leading missing joint must stay clamped inside boxes[0, 0] = [100..260, 50..450].
+    assert 100.0 <= float(sm[0, 0, 10, 0]) <= 260.0
+    assert 50.0 <= float(sm[0, 0, 10, 1]) <= 450.0
+    # Foreground joint 9 at t=0 was NOT rejected as a velocity outlier.
+    assert stats["vel_outliers"] == 0
+
+
+def test_load_awiros_rtdetrv4s_prefers_rtdetrv4s_over_rfdetr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Repo dir with ckpts/rf-detr* and ckpts/rt-detrv4s* must select rt-detrv4s."""
+    from video_inference import awiros_head
+
+    rf_dir = tmp_path / "ckpts" / "rf-detr-nano"
+    rt_dir = tmp_path / "ckpts" / "rt-detrv4s-cradiov4-so400m"
+    rf_dir.mkdir(parents=True)
+    rt_dir.mkdir(parents=True)
+    (rf_dir / "checkpoint.safetensors").write_bytes(b"rf")
+    target = rt_dir / "best_stg2.safetensors"
+    target.write_bytes(b"rt")
+
+    loaded: list[str] = []
+
+    def fake_load_file(path: str):
+        loaded.append(path)
+        raise RuntimeError("sentinel-stop-after-path-resolution")
+
+    import safetensors.torch
+
+    monkeypatch.setattr(safetensors.torch, "load_file", fake_load_file)
+    try:
+        awiros_head.load_awiros_rtdetrv4s(tmp_path, device="cpu")
+    except RuntimeError as exc:
+        assert "sentinel-stop-after-path-resolution" in str(exc)
+    assert loaded == [str(target)]

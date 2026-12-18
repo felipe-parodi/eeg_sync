@@ -231,7 +231,7 @@ class SigLIP2Backend:
             AutoModel.from_pretrained(
                 self.model_path,
                 local_files_only=local_only,
-                torch_dtype=dtype,
+                dtype=dtype,
             )
             .to(self.device)
             .eval()
