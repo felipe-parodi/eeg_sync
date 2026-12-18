@@ -20,6 +20,7 @@ the frames (portal configs say 854x480 while portal frames are 960x540).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,7 +38,11 @@ from gaze_analysis.config import (
     resolve_time_range,
 )
 from gaze_analysis.gaze_schema import GAZE_HEATMAP_COLUMNS
-from gaze_analysis.gazelle_runner import _find_frame_paths, _resolve_device
+from gaze_analysis.gazelle_runner import (
+    _find_frame_paths,
+    _find_frame_paths_by_timestamp,
+    _resolve_device,
+)
 from gaze_analysis.head_bbox import extract_head_bboxes
 
 PAGE_MODELS = {
@@ -234,21 +239,45 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     out_dir = Path(config.output_dir) if config.output_dir else camera_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     session_config = load_session_config(config.session_config_path)
-    session_config.get_camera_mapping(config.camera_id)
+    mapping = session_config.get_camera_mapping(config.camera_id)
+    target_track_ids = {mapping.parent_track_id, mapping.child_track_id}
 
     pose_df = pd.read_csv(camera_dir / config.pose_input)
     tracks_df = pd.read_csv(camera_dir / config.tracks_input)
+    if "track_id" in pose_df.columns:
+        pose_df = pose_df[pose_df["track_id"].isin(target_track_ids)].copy()
+    if "track_id" in tracks_df.columns:
+        tracks_df = tracks_df[tracks_df["track_id"].isin(target_track_ids)].copy()
+
     frame_paths = _find_frame_paths(camera_dir, session_config.frame_rate)
-    if not frame_paths:
+    ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
+    if not frame_paths and not ts_frame_paths:
         raise FileNotFoundError(f"No frames/frame_index.csv under {camera_dir}")
-    width, height = _frame_size(frame_paths)
+    width, height = _frame_size(frame_paths or ts_frame_paths)
 
     head_df = extract_head_bboxes(
         pose_df, tracks_df, image_width=width, image_height=height
     )
-    head_df = head_df[head_df["frame_idx"].isin(set(frame_paths))].copy()
+    head_df = head_df[head_df["track_id"].isin(target_track_ids)].copy()
+    resolved_paths: Dict[int, Path] = dict(frame_paths)
+    if ts_frame_paths and not head_df.empty:
+        for fidx, ts in (
+            head_df[["frame_idx", "timestamp_s"]]
+            .drop_duplicates("frame_idx")
+            .itertuples(index=False)
+        ):
+            fidx_int = int(fidx)
+            if fidx_int not in resolved_paths:
+                matched = ts_frame_paths.get(round(float(ts), 6))
+                if matched is not None:
+                    resolved_paths[fidx_int] = matched
+    head_df = head_df[head_df["frame_idx"].isin(set(resolved_paths))].copy()
     t_start, t_end = resolve_time_range(
-        session_config, config.start_s, config.end_s, config.time_block
+        session_config,
+        config.start_s,
+        config.end_s,
+        config.time_block,
+        camera_id=config.camera_id,
     )
     head_df = filter_by_time_range(head_df, t_start, t_end)
     if config.max_frames > 0:
@@ -256,23 +285,14 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
         head_df = head_df[head_df["frame_idx"].isin(keep)].copy()
 
     device = _resolve_device(config.device)
-    use_half = config.half and not str(device).startswith("cpu")
+    use_half = config.half and str(device).startswith("cuda")
     print(f"Loading PaGE model '{config.model_name}' on {device}...")
     model = load_page_model(config.model_name, device)
 
     groups = {int(k): g for k, g in head_df.groupby("frame_idx", sort=True)}
     frame_indices = sorted(groups)
     batch_size = max(1, config.batch_size)
-    pool = ThreadPoolExecutor(max_workers=8)
     box_cols = ["head_x1", "head_y1", "head_x2", "head_y2"]
-
-    def _prep(batch: List[int]) -> list:
-        return list(
-            pool.map(
-                lambda f: prepare_frame(frame_paths[f], groups[f][box_cols].to_numpy()),
-                batch,
-            )
-        )
 
     batches = [
         frame_indices[s : s + batch_size]
@@ -283,72 +303,85 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     keys: List[str] = []
     print(f"Running PaGE on {len(frame_indices)} frames (batch_size={batch_size})...")
     started = time.perf_counter()
-    pending = pool.submit(_prep, batches[0]) if batches else None
-    for n, batch in enumerate(batches):
-        prepared = pending.result()
-        if n + 1 < len(batches):
-            pending = pool.submit(_prep, batches[n + 1])
-        # Rows whose head box is empty after clipping are skipped entirely.
-        kept = [
-            [i for i, b in enumerate(boxes) if b is not None]
-            for _, _, boxes in prepared
-        ]
-        scenes = torch.from_numpy(np.stack([p[0] for p in prepared]))
-        heads = (
-            torch.from_numpy(
-                np.stack([p[1][i] for p, idx in zip(prepared, kept) for i in idx])
-            )
-            if any(kept)
-            else None
-        )
-        if heads is None:
-            continue
-        inputs = {
-            "images": scenes.to(device),
-            "head_images": [heads.to(device)],
-            "bboxes": [[p[2][i] for i in idx] for p, idx in zip(prepared, kept)],
-        }
-        # Frames with no usable head still need a placeholder list entry.
-        if any(len(idx) == 0 for idx in kept):
-            keep_frames = [j for j, idx in enumerate(kept) if idx]
-            inputs["images"] = inputs["images"][keep_frames]
-            inputs["bboxes"] = [inputs["bboxes"][j] for j in keep_frames]
-        else:
-            keep_frames = list(range(len(batch)))
-        with (
-            torch.inference_mode(),
-            torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_half),
-        ):
-            out = model(inputs)
-        for out_i, j in enumerate(keep_frames):
-            fidx = batch[j]
-            meta = groups[fidx].iloc[kept[j]]
-            hms = out["heatmap"][out_i].float().cpu().numpy()
-            inouts = (
-                out["inout"][out_i].float().cpu().numpy()
-                if out.get("inout") is not None
-                else np.zeros(len(meta))
-            )
-            for k, row in enumerate(meta.itertuples(index=False)):
-                gx, gy, peak = heatmap_peak(hms[k])
-                rows.append(
-                    {
-                        "frame_idx": int(row.frame_idx),
-                        "timestamp_s": float(row.timestamp_s),
-                        "track_id": int(row.track_id),
-                        "gaze_peak_x": gx,
-                        "gaze_peak_y": gy,
-                        "gaze_peak_value": peak,
-                        "inout_score": float(inouts[k]),
-                        "head_source": row.head_source,
-                    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+
+        def _prep(batch: List[int]) -> list:
+            return list(
+                pool.map(
+                    lambda f: prepare_frame(
+                        resolved_paths[f], groups[f][box_cols].to_numpy()
+                    ),
+                    batch,
                 )
-                heatmaps.append(hms[k].astype(np.float32))
-                keys.append(f"f{int(row.frame_idx):06d}_t{int(row.track_id)}")
-        if (n + 1) % 20 == 0 or n + 1 == len(batches):
-            done = min((n + 1) * batch_size, len(frame_indices))
-            print(f"  Processed {done}/{len(frame_indices)} frames", flush=True)
-    pool.shutdown()
+            )
+
+        pending = pool.submit(_prep, batches[0]) if batches else None
+        for n, batch in enumerate(batches):
+            prepared = pending.result()
+            if n + 1 < len(batches):
+                pending = pool.submit(_prep, batches[n + 1])
+            # Rows whose head box is empty after clipping are skipped entirely.
+            kept = [
+                [i for i, b in enumerate(boxes) if b is not None]
+                for _, _, boxes in prepared
+            ]
+            scenes = torch.from_numpy(np.stack([p[0] for p in prepared]))
+            heads = (
+                torch.from_numpy(
+                    np.stack([p[1][i] for p, idx in zip(prepared, kept) for i in idx])
+                )
+                if any(kept)
+                else None
+            )
+            if heads is None:
+                continue
+            inputs = {
+                "images": scenes.to(device),
+                "head_images": [heads.to(device)],
+                "bboxes": [[p[2][i] for i in idx] for p, idx in zip(prepared, kept)],
+            }
+            # Frames with no usable head still need a placeholder list entry.
+            if any(len(idx) == 0 for idx in kept):
+                keep_frames = [j for j, idx in enumerate(kept) if idx]
+                inputs["images"] = inputs["images"][keep_frames]
+                inputs["bboxes"] = [inputs["bboxes"][j] for j in keep_frames]
+            else:
+                keep_frames = list(range(len(batch)))
+            autocast_ctx = (
+                torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
+                if use_half
+                else contextlib.nullcontext()
+            )
+            with torch.inference_mode(), autocast_ctx:
+                out = model(inputs)
+            for out_i, j in enumerate(keep_frames):
+                fidx = batch[j]
+                meta = groups[fidx].iloc[kept[j]]
+                hms = out["heatmap"][out_i].float().cpu().numpy()
+                inouts = (
+                    out["inout"][out_i].float().cpu().numpy()
+                    if out.get("inout") is not None
+                    else np.ones(len(meta), dtype=np.float32)
+                )
+                for k, row in enumerate(meta.itertuples(index=False)):
+                    gx, gy, peak = heatmap_peak(hms[k])
+                    rows.append(
+                        {
+                            "frame_idx": int(row.frame_idx),
+                            "timestamp_s": float(row.timestamp_s),
+                            "track_id": int(row.track_id),
+                            "gaze_peak_x": gx,
+                            "gaze_peak_y": gy,
+                            "gaze_peak_value": peak,
+                            "inout_score": float(inouts[k]),
+                            "head_source": row.head_source,
+                        }
+                    )
+                    heatmaps.append(hms[k].astype(np.float32))
+                    keys.append(f"f{int(row.frame_idx):06d}_t{int(row.track_id)}")
+            if (n + 1) % 20 == 0 or n + 1 == len(batches):
+                done = min((n + 1) * batch_size, len(frame_indices))
+                print(f"  Processed {done}/{len(frame_indices)} frames", flush=True)
     elapsed = time.perf_counter() - started
 
     gaze_df = pd.DataFrame(rows, columns=GAZE_HEATMAP_COLUMNS)

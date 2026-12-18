@@ -1,5 +1,6 @@
 """Utility helpers shared across the sync_eeg_vid package."""
 
+import math
 from pathlib import Path
 from typing import Union
 
@@ -35,6 +36,8 @@ def parse_timestamp(timestamp: Union[str, float, int]) -> float:
     Accepts formats:
     - "1:23" -> 83.0 seconds (1 min 23 sec)
     - "1:23.5" -> 83.5 seconds
+    - "1:15:30" -> 4530.0 seconds (1 hr 15 min 30 sec)
+    - "1:15:30.25" -> 4530.25 seconds
     - "83" or 83 -> 83.0 seconds
 
     Args:
@@ -44,28 +47,58 @@ def parse_timestamp(timestamp: Union[str, float, int]) -> float:
         Timestamp in seconds
 
     Raises:
-        ValueError: If timestamp format is invalid
+        ValueError: If timestamp format is invalid or non-finite/negative
     """
+    if isinstance(timestamp, bool):
+        raise ValueError(f"Invalid timestamp format: {timestamp}")
+
     if isinstance(timestamp, (int, float)):
-        return float(timestamp)
+        value = float(timestamp)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid timestamp: {timestamp}")
+        return value
 
-    timestamp = str(timestamp).strip()
+    text = str(timestamp).strip()
+    if not text:
+        raise ValueError(f"Invalid timestamp format: {timestamp}")
 
-    if ":" in timestamp:
+    if ":" in text:
         try:
-            parts = timestamp.split(":")
-            if len(parts) != 2:
-                raise ValueError("Timestamp must be in format 'M:SS' or 'M:SS.ms'")
-            minutes = int(parts[0])
-            seconds = float(parts[1])
-            return minutes * 60 + seconds
+            parts = [part.strip() for part in text.split(":")]
+            if len(parts) not in (2, 3) or any(
+                not p or p.startswith("-") for p in parts
+            ):
+                raise ValueError(
+                    "Timestamp must be in format 'M:SS', 'M:SS.ms', 'H:MM:SS', or 'H:MM:SS.ms'"
+                )
+            if len(parts) == 2:
+                minutes = int(parts[0])
+                seconds = float(parts[1])
+                if minutes < 0 or not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError(f"Invalid timestamp format: {timestamp}")
+                return minutes * 60 + seconds
+
+            hours = int(parts[0])
+            minutes = int(parts[1])
+            seconds = float(parts[2])
+            if (
+                hours < 0
+                or not (0 <= minutes < 60)
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError(f"Invalid timestamp format: {timestamp}")
+            return hours * 3600 + minutes * 60 + seconds
         except (ValueError, IndexError) as e:
             raise ValueError(f"Invalid timestamp format: {timestamp}") from e
     else:
         try:
-            return float(timestamp)
+            value = float(text)
         except ValueError as e:
             raise ValueError(f"Invalid timestamp format: {timestamp}") from e
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid timestamp format: {timestamp}")
+        return value
 
 
 def format_time(seconds: float) -> str:
@@ -78,9 +111,13 @@ def format_time(seconds: float) -> str:
     Returns:
         Formatted string like "1:23.456"
     """
-    mins = int(seconds // 60)
-    secs = seconds % 60
-    return f"{mins}:{secs:06.3f}"
+    if not math.isfinite(seconds):
+        raise ValueError(f"Cannot format non-finite time: {seconds}")
+    total_ms = int(round(abs(seconds) * 1000))
+    sign = "-" if seconds < 0 and total_ms > 0 else ""
+    mins, rem_ms = divmod(total_ms, 60_000)
+    secs = rem_ms / 1000.0
+    return f"{sign}{mins}:{secs:06.3f}"
 
 
 def ask_yes_no(prompt: str) -> bool:
@@ -105,39 +142,34 @@ def ask_yes_no(prompt: str) -> bool:
 
 def _strip_quotes(filepath: str) -> str:
     """
-    Strip surrounding quotes from file path and validate.
+    Clean a user-entered file path by stripping surrounding quotes and
+    unescaping POSIX drag-and-drop backslash-escaped spaces.
 
-    REQUIRES quotes around paths with spaces. This prevents common errors
-    from unquoted paths being interpreted incorrectly.
+    Accepts both quoted and unquoted paths containing spaces.
 
     Args:
         filepath: Raw file path string
 
     Returns:
-        File path with quotes removed
-
-    Raises:
-        ValueError: If path contains spaces but is not quoted
+        Normalized file path string
     """
-    original = filepath
     filepath = filepath.strip()
 
-    # Check if path has quotes
-    has_quotes = False
-    if len(filepath) >= 2:
-        if (filepath[0] == '"' and filepath[-1] == '"') or (
-            filepath[0] == "'" and filepath[-1] == "'"
-        ):
-            has_quotes = True
-            filepath = filepath[1:-1]
+    # Strip matching surrounding single or double quotes
+    if len(filepath) >= 2 and (
+        (filepath[0] == '"' and filepath[-1] == '"')
+        or (filepath[0] == "'" and filepath[-1] == "'")
+    ):
+        filepath = filepath[1:-1].strip()
 
-    # Validate: if path has spaces, it MUST have been quoted
-    if " " in filepath and not has_quotes:
-        raise ValueError(
-            f"Path contains spaces and must be enclosed in quotes.\n"
-            f"  You entered: {original}\n"
-            f'  Please use:  "{filepath}"'
-        )
+    # Unescape macOS/POSIX drag-and-drop backslash-escaped spaces (e.g. My\ Folder)
+    if r"\ " in filepath:
+        is_windows_drive = len(filepath) >= 2 and filepath[1] == ":"
+        unescaped = filepath.replace(r"\ ", " ")
+        if not is_windows_drive or (
+            not Path(filepath).exists() and Path(unescaped).exists()
+        ):
+            filepath = unescaped
 
     return filepath
 
@@ -172,12 +204,8 @@ def ask_file_path(prompt: str, must_exist: bool = True) -> str:
             if response.startswith(":"):
                 response = response[1:].strip()
 
-        # Strip quotes and validate (requires quotes for paths with spaces)
-        try:
-            response = _strip_quotes(response)
-        except ValueError as e:
-            print(f"  ⚠ {e}")
-            continue
+        # Strip surrounding quotes / drag-and-drop escapes (unquoted spaces are allowed)
+        response = _strip_quotes(response)
 
         path = Path(response)
 
@@ -185,7 +213,6 @@ def ask_file_path(prompt: str, must_exist: bool = True) -> str:
             if not path.exists():
                 print(f"  ⚠ File not found: {response}")
                 print("    Please check the path and try again.")
-                print("    TIP: If path has spaces, wrap it in quotes")
                 continue
             if not path.is_file():
                 print(f"  ⚠ Path is not a file: {response}")

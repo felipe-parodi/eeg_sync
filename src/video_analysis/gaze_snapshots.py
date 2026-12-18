@@ -9,15 +9,20 @@ For each block, samples frames at regular intervals and draws:
 from __future__ import annotations
 
 import argparse
+import math
+import re
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
 import pandas as pd
 
 from gaze_analysis.config import SessionBlock, frame_image_size, load_session_config
-from gaze_analysis.gazelle_runner import _find_frame_paths
+from gaze_analysis.gazelle_runner import (
+    _find_frame_paths,
+    _find_frame_paths_by_timestamp,
+)
 
 # Track colors: parent = orange, child = blue
 TRACK_COLORS = {
@@ -25,6 +30,22 @@ TRACK_COLORS = {
     1: (255, 140, 0),  # blue (BGR)
 }
 TRACK_LABELS = {0: "Parent", 1: "Child"}
+
+# Colorblind-safe block colors (match pose_metrics / gaze_metrics)
+BLOCK_COLORS = {
+    "grocery": "#2196F3",
+    "synchrony": "#4CAF50",
+    "storybook": "#FF9800",
+}
+_PART_SUFFIX = re.compile(r"_part\d+$")
+
+
+def _block_color(block: SessionBlock) -> str:
+    """Resolve a block's color, honoring block.color and *_partN prefixes."""
+    if block.color and block.color not in ("gray", "#999", "#999999"):
+        return block.color
+    base = _PART_SUFFIX.sub("", str(block.name))
+    return BLOCK_COLORS.get(block.name, BLOCK_COLORS.get(base, block.color or "#999"))
 
 
 def draw_gaze_overlay(
@@ -52,21 +73,43 @@ def draw_gaze_overlay(
     """
     img = image.copy()
     h, w = img.shape[:2]
+    role_colors = {
+        parent_id: TRACK_COLORS[0],
+        child_id: TRACK_COLORS[1],
+    }
+    role_labels = {
+        parent_id: "Parent",
+        child_id: "Child",
+    }
 
     for _, hrow in head_rows.iterrows():
         tid = int(hrow["track_id"])
-        color = TRACK_COLORS.get(tid, (200, 200, 200))
-        label = TRACK_LABELS.get(tid, f"T{tid}")
+        color = role_colors.get(tid, (200, 200, 200))
+        label = role_labels.get(tid, f"T{tid}")
+
+        hx1 = float(hrow["head_x1"])
+        hy1 = float(hrow["head_y1"])
+        hx2 = float(hrow["head_x2"])
+        hy2 = float(hrow["head_y2"])
+        if not (
+            math.isfinite(hx1)
+            and math.isfinite(hy1)
+            and math.isfinite(hx2)
+            and math.isfinite(hy2)
+        ):
+            continue
 
         # Head bbox (normalized -> pixel)
-        x1 = int(hrow["head_x1"] * w)
-        y1 = int(hrow["head_y1"] * h)
-        x2 = int(hrow["head_x2"] * w)
-        y2 = int(hrow["head_y2"] * h)
+        x1 = int(hx1 * w)
+        y1 = int(hy1 * h)
+        x2 = int(hx2 * w)
+        y2 = int(hy2 * h)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
 
         # Label
-        cv2.putText(img, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+        cv2.putText(
+            img, label, (x1, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1
+        )
 
         # Head center
         hcx = (x1 + x2) // 2
@@ -78,11 +121,16 @@ def draw_gaze_overlay(
             continue
         grow = gaze_match.iloc[0]
 
-        # Gaze target (normalized -> pixel)
-        gx = int(grow["gaze_peak_x"] * w)
-        gy = int(grow["gaze_peak_y"] * h)
+        gpx = float(grow["gaze_peak_x"])
+        gpy = float(grow["gaze_peak_y"])
+        if not (math.isfinite(gpx) and math.isfinite(gpy)):
+            continue
 
-        inout = grow.get("inout_score", 1.0)
+        # Gaze target (normalized -> pixel)
+        gx = int(gpx * w)
+        gy = int(gpy * h)
+
+        inout = float(grow.get("inout_score", 1.0))
 
         # Draw gaze vector line
         cv2.arrowedLine(img, (hcx, hcy), (gx, gy), color, 2, tipLength=0.05)
@@ -92,15 +140,16 @@ def draw_gaze_overlay(
         cv2.circle(img, (gx, gy), 3, color, -1)
 
         # Inout score label
-        cv2.putText(
-            img,
-            f"io={inout:.2f}",
-            (x2 + 3, y1 + 12),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.35,
-            color,
-            1,
-        )
+        if math.isfinite(inout):
+            cv2.putText(
+                img,
+                f"io={inout:.2f}",
+                (x2 + 3, y1 + 12),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                color,
+                1,
+            )
 
     return img
 
@@ -116,7 +165,7 @@ def generate_block_snapshots(
     image_height: int = 480,
     parent_id: int = 0,
     child_id: int = 1,
-    frame_rate: float = 6.0,
+    frame_rate: float = 5.0,
 ) -> List[Path]:
     """Generate gaze overlay snapshot grids for each block.
 
@@ -136,7 +185,20 @@ def generate_block_snapshots(
     Returns:
         List of saved file paths.
     """
-    frame_paths = _find_frame_paths(camera_dir, frame_rate)
+    frame_paths: Dict[int, Path] = dict(_find_frame_paths(camera_dir, frame_rate))
+    ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
+    if ts_frame_paths and not gaze_df.empty:
+        for fidx, ts in (
+            gaze_df[["frame_idx", "timestamp_s"]]
+            .drop_duplicates("frame_idx")
+            .itertuples(index=False)
+        ):
+            fidx_int = int(fidx)
+            if fidx_int not in frame_paths:
+                matched = ts_frame_paths.get(round(float(ts), 6))
+                if matched is not None:
+                    frame_paths[fidx_int] = matched
+
     output_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
 
@@ -162,8 +224,9 @@ def generate_block_snapshots(
         indices = np.linspace(0, len(available_frames) - 1, n, dtype=int)
         sampled_frames = [available_frames[i] for i in indices]
 
-        # Generate annotated frames
-        annotated_images = []
+        # Generate annotated frames (keep (fidx, img) paired so unreadable frames
+        # never shift filenames onto subsequent frames).
+        rendered_frames: List[Tuple[int, np.ndarray]] = []
         for fidx in sampled_frames:
             img = cv2.imread(str(frame_paths[fidx]))
             if img is None:
@@ -206,19 +269,21 @@ def generate_block_snapshots(
                 1,
             )
 
-            annotated_images.append(annotated)
+            rendered_frames.append((int(fidx), annotated))
 
-        if not annotated_images:
+        if not rendered_frames:
             continue
 
         # Create contact sheet grid
-        grid = _make_contact_sheet(annotated_images, n_cols=4)
+        grid = _make_contact_sheet([img for _, img in rendered_frames], n_cols=4)
 
         # Save individual frames
-        for i, (fidx, img) in enumerate(zip(sampled_frames, annotated_images)):
-            ts = block_gaze[block_gaze["frame_idx"] == fidx]["timestamp_s"].iloc[0]
-            minutes = int(ts // 60)
-            secs = int(ts % 60)
+        for i, (fidx, img) in enumerate(rendered_frames):
+            ts = float(
+                block_gaze[block_gaze["frame_idx"] == fidx]["timestamp_s"].iloc[0]
+            )
+            total_secs = int(round(ts))
+            minutes, secs = divmod(total_secs, 60)
             fname = f"gaze_{block.name}_{i:02d}_{minutes}m{secs:02d}s_f{fidx}.jpg"
             path = output_dir / fname
             cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 90])
@@ -228,8 +293,8 @@ def generate_block_snapshots(
         cv2.imwrite(str(grid_path), grid, [cv2.IMWRITE_JPEG_QUALITY, 95])
         saved_paths.append(grid_path)
         print(
-            f"[gaze-snapshots] saved {n} frames + grid for block '{block.name}' "
-            f"to {output_dir}"
+            f"[gaze-snapshots] saved {len(rendered_frames)} frames + grid for block "
+            f"'{block.name}' to {output_dir}"
         )
 
     return saved_paths
@@ -288,10 +353,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-config", required=True, type=str)
     parser.add_argument("--camera-id", default="camera_a", type=str)
     parser.add_argument("--gaze-csv", default="gaze_heatmap.csv", type=str)
-    parser.add_argument("--pose-input", default="pose_3d_filtered_5hz.csv", type=str)
-    parser.add_argument(
-        "--tracks-input", default="tracks_2d_filtered_5hz.csv", type=str
-    )
+    parser.add_argument("--pose-input", default="pose_3d_smooth.csv", type=str)
+    parser.add_argument("--tracks-input", default="tracks_2d_smooth.csv", type=str)
     parser.add_argument("--n-samples", default=8, type=int)
     parser.add_argument("--output-dir", default="block_checks", type=str)
     return parser

@@ -20,6 +20,9 @@ from math import hypot
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
 from video_inference.paths import TRAINING_DATA_DIR
 
 from .pose_sanity import CleanConfig, clean_frame
@@ -59,34 +62,70 @@ def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
     return inter / union if union > 0.0 else 0.0
 
 
+def _clip_conf(value: float) -> float:
+    """Clip raw teacher confidence/heatmap score to [0.0, 1.0]."""
+    return max(0.0, min(1.0, float(value)))
+
+
+def _cluster_rep_box(members: Dict[int, Dict[str, Any]]) -> List[float]:
+    """Mean bounding box across all teachers currently in a cluster."""
+    present = list(members.values())
+    return [
+        sum(person["bbox_xyxy"][i] for person in present) / len(present)
+        for i in range(4)
+    ]
+
+
 def cluster_persons(
     persons_by_teacher: List[List[Dict[str, Any]]], match_iou: float
 ) -> List[List[Optional[Dict[str, Any]]]]:
     """Group persons that refer to the same physical body across teachers.
 
+    Uses optimal 1-to-1 Hungarian assignment (``linear_sum_assignment``) per
+    teacher against existing clusters, maximizing total IoU among pairs with
+    ``IoU >= match_iou``. Unmatched detections start new clusters, guaranteeing
+    at most one person per teacher per cluster.
+
     Returns a list of clusters; each cluster is a list with one slot per
     teacher holding that teacher's person (or None if it did not detect them).
-    Greedy by box confidence; at most one person per teacher per cluster.
     """
     n = len(persons_by_teacher)
-    items = [
-        (t, person) for t, plist in enumerate(persons_by_teacher) for person in plist
-    ]
-    items.sort(key=lambda it: it[1]["box_conf"], reverse=True)
     clusters: List[Dict[str, Any]] = []
-    for teacher, person in items:
-        placed = False
-        for cluster in clusters:
-            if teacher in cluster["members"]:
-                continue
-            if box_iou(person["bbox_xyxy"], cluster["rep_box"]) >= match_iou:
-                cluster["members"][teacher] = person
-                placed = True
-                break
-        if not placed:
-            clusters.append(
-                {"rep_box": person["bbox_xyxy"], "members": {teacher: person}}
-            )
+    for teacher, plist in enumerate(persons_by_teacher):
+        if not plist:
+            continue
+        if not clusters:
+            for person in plist:
+                clusters.append(
+                    {"rep_box": list(person["bbox_xyxy"]), "members": {teacher: person}}
+                )
+            continue
+
+        n_clusters = len(clusters)
+        n_dets = len(plist)
+        iou_mat = np.zeros((n_clusters, n_dets), dtype=float)
+        cost_mat = np.zeros((n_clusters, n_dets), dtype=float)
+        for ci, cluster in enumerate(clusters):
+            rep_box = cluster["rep_box"]
+            for di, person in enumerate(plist):
+                iou = box_iou(person["bbox_xyxy"], rep_box)
+                iou_mat[ci, di] = iou
+                if iou >= match_iou:
+                    cost_mat[ci, di] = -(iou + 1e-9)
+
+        row_ind, col_ind = linear_sum_assignment(cost_mat)
+        matched_dets: set[int] = set()
+        for ci, di in zip(row_ind, col_ind):
+            if iou_mat[ci, di] >= match_iou:
+                clusters[ci]["members"][teacher] = plist[di]
+                clusters[ci]["rep_box"] = _cluster_rep_box(clusters[ci]["members"])
+                matched_dets.add(int(di))
+
+        for di, person in enumerate(plist):
+            if di not in matched_dets:
+                clusters.append(
+                    {"rep_box": list(person["bbox_xyxy"]), "members": {teacher: person}}
+                )
     return [[cluster["members"].get(t) for t in range(n)] for cluster in clusters]
 
 
@@ -95,6 +134,12 @@ def vote_keypoint(
 ) -> List[float]:
     """Decide one keypoint by majority vote across teacher candidates.
 
+    Candidate confidences are clipped to ``[0, 1]`` so uncalibrated heatmap
+    peaks (>1.0) do not distort weights. Equal-size clusters break ties by
+    total confidence; genuine split ties (two disjoint clusters of equal max
+    size, e.g. 2-vs-2) are penalized with ``cfg.disagree_conf`` instead of
+    receiving a consensus boost.
+
     Args:
         candidates: List of [x, y, conf] from teachers that are confident here.
         agree_dist: Distance (px) within which two candidates "agree".
@@ -102,29 +147,44 @@ def vote_keypoint(
 
     Returns:
         Fused [x, y, conf]. Consensus of an agreeing majority is boosted; a lone
-        or fully-disagreeing keypoint is kept at reduced confidence.
+        or disagreeing/split keypoint is kept at reduced confidence.
     """
     if not candidates:
         return [0.0, 0.0, 0.0]
-    if len(candidates) == 1:
-        x, y, conf = candidates[0]
+    norm = [[float(c[0]), float(c[1]), _clip_conf(c[2])] for c in candidates]
+    if len(norm) == 1:
+        x, y, conf = norm[0]
         return [x, y, conf * cfg.single_vote_conf]
-    best: List[List[float]] = []
-    for anchor in candidates:
-        agreeing = [
-            c
-            for c in candidates
+
+    groups: List[tuple[frozenset[int], List[List[float]], float]] = []
+    for anchor in norm:
+        member_indices = frozenset(
+            idx
+            for idx, c in enumerate(norm)
             if hypot(c[0] - anchor[0], c[1] - anchor[1]) <= agree_dist
-        ]
-        if len(agreeing) > len(best):
-            best = agreeing
+        )
+        agreeing = [norm[idx] for idx in sorted(member_indices)]
+        conf_sum = sum(c[2] for c in agreeing)
+        groups.append((member_indices, agreeing, conf_sum))
+
+    best_indices, best, best_weight = max(groups, key=lambda g: (len(g[1]), g[2]))
     if len(best) >= 2:
-        weight = sum(c[2] for c in best)
-        x = sum(c[0] * c[2] for c in best) / weight
-        y = sum(c[1] * c[2] for c in best) / weight
-        conf = min(1.0, (weight / len(best)) * cfg.agree_boost)
+        has_disjoint_tie = any(
+            len(other) == len(best) and other_idx.isdisjoint(best_indices)
+            for other_idx, other, _ in groups
+        )
+        if best_weight > 0.0:
+            x = sum(c[0] * c[2] for c in best) / best_weight
+            y = sum(c[1] * c[2] for c in best) / best_weight
+        else:
+            x = sum(c[0] for c in best) / len(best)
+            y = sum(c[1] for c in best) / len(best)
+        mean_conf = best_weight / len(best)
+        scale = cfg.disagree_conf if has_disjoint_tie else cfg.agree_boost
+        conf = min(1.0, mean_conf * scale)
         return [x, y, conf]
-    strongest = max(candidates, key=lambda c: c[2])
+
+    strongest = max(norm, key=lambda c: c[2])
     return [strongest[0], strongest[1], strongest[2] * cfg.disagree_conf]
 
 
@@ -142,14 +202,22 @@ def fuse_cluster(
     keypoints: List[List[float]] = []
     for k in range(17):
         candidates = [
-            person["keypoints"][k]
+            [
+                float(person["keypoints"][k][0]),
+                float(person["keypoints"][k][1]),
+                _clip_conf(person["keypoints"][k][2]),
+            ]
             for person in present
-            if person["keypoints"][k][2] >= cfg.conf_floor
+            if _clip_conf(person["keypoints"][k][2]) >= cfg.conf_floor
         ]
         keypoints.append(vote_keypoint(candidates, agree_dist, cfg))
+    # Use the highest calibrated detector box_conf across agreeing teachers so
+    # mean-keypoint proxy scores (e.g. RTMPose on occluded children) do not
+    # dilute a high-confidence multi-teacher detection below export threshold.
+    box_conf = max(_clip_conf(person["box_conf"]) for person in present)
     return {
         "bbox_xyxy": box,
-        "box_conf": sum(person["box_conf"] for person in present) / len(present),
+        "box_conf": box_conf,
         "keypoints": keypoints,
         "n_teachers": len(present),
     }
@@ -172,17 +240,27 @@ def fuse_frame(
     return fused
 
 
+def _normalize_frame_key(frame_path: str) -> str:
+    """Normalize slash conventions so cross-OS frame path keys match."""
+    return frame_path.replace("\\", "/")
+
+
 def fuse_label_files(
     payloads: List[Dict[str, Any]], cfg: FuseMultiConfig
 ) -> Dict[str, Any]:
     """Fuse the per-teacher payloads (keyed by frame path) into one set."""
-    by_path = [{f["frame_path"]: f for f in payload["frames"]} for payload in payloads]
+    if not payloads:
+        raise ValueError("At least one teacher payload is required for fusion.")
+    by_path = [
+        {_normalize_frame_key(f["frame_path"]): f for f in payload["frames"]}
+        for payload in payloads
+    ]
     base = payloads[0]["frames"]
     frames: List[Dict[str, Any]] = []
     for frame in base:
-        path = frame["frame_path"]
+        key = _normalize_frame_key(frame["frame_path"])
         persons_by_teacher = [
-            indexed.get(path, {"persons": []})["persons"] for indexed in by_path
+            indexed.get(key, {"persons": []})["persons"] for indexed in by_path
         ]
         fused = fuse_frame(
             persons_by_teacher, int(frame["width"]), int(frame["height"]), cfg
@@ -232,9 +310,13 @@ def main() -> None:
         for p in (args.xpose, args.vitpose, args.rtmpose, args.sapiens)
         if Path(p).exists()
     ]
+    if not teacher_paths:
+        raise FileNotFoundError("No teacher pseudo-label JSON files found to fuse.")
     payloads = [json.loads(Path(p).read_text(encoding="utf-8")) for p in teacher_paths]
     fused = fuse_label_files(payloads, cfg)
-    Path(args.output).write_text(json.dumps(fused, indent=2), encoding="utf-8")
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(fused, indent=2), encoding="utf-8")
     print(f"Wrote fused labels ({len(payloads)} teachers): {args.output}")
     print(summarize(fused))
 

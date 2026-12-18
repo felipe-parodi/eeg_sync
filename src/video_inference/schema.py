@@ -415,25 +415,33 @@ def validate_session_output(session_dir: Path | str) -> ValidationResult:
     tracks_df = None
     pose_df = None
     if tracks_path.exists():
-        tracks_df = pd.read_csv(tracks_path)
-        errors.extend(
-            validate_tracks_2d(
-                tracks_df,
-                max_persons=max_persons,
-                enforce_exact_person_count=enforce_exact,
-                expected_track_labels=expected_labels,
+        try:
+            tracks_df = pd.read_csv(tracks_path)
+        except pd.errors.EmptyDataError:
+            errors.append(f"tracks_2d: file '{tracks_path.name}' is empty")
+        else:
+            errors.extend(
+                validate_tracks_2d(
+                    tracks_df,
+                    max_persons=max_persons,
+                    enforce_exact_person_count=enforce_exact,
+                    expected_track_labels=expected_labels,
+                )
             )
-        )
     if pose_path.exists():
-        pose_df = pd.read_csv(pose_path)
-        errors.extend(
-            validate_pose_3d(
-                pose_df,
-                max_persons=max_persons,
-                enforce_exact_person_count=enforce_exact,
-                expected_track_labels=expected_labels,
+        try:
+            pose_df = pd.read_csv(pose_path)
+        except pd.errors.EmptyDataError:
+            errors.append(f"pose_3d: file '{pose_path.name}' is empty")
+        else:
+            errors.extend(
+                validate_pose_3d(
+                    pose_df,
+                    max_persons=max_persons,
+                    enforce_exact_person_count=enforce_exact,
+                    expected_track_labels=expected_labels,
+                )
             )
-        )
 
     if tracks_df is not None and pose_df is not None:
         track_ids_tracks = set(

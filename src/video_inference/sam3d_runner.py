@@ -94,7 +94,7 @@ def _patch_cpu_device_paths(model: Any) -> None:
         device = batch["img"].device
         meshgrid_xy = (
             torch.stack(
-                torch.meshgrid(torch.arange(h), torch.arange(w), indexing="xy"), dim=2
+                torch.meshgrid(torch.arange(w), torch.arange(h), indexing="xy"), dim=2
             )[None, None, :, :, :]
             .repeat(b, n, 1, 1, 1)
             .to(device)
@@ -134,7 +134,7 @@ def _patch_estimator_device_transfers(
     original_recursive_to = estimator_module.recursive_to
 
     def _recursive_to_runtime_device(batch, target_device):  # noqa: ANN001
-        if isinstance(target_device, str) and target_device == "cuda":
+        if str(target_device).startswith("cuda"):
             target_device = resolved_device
         return original_recursive_to(batch, target_device)
 
@@ -156,7 +156,7 @@ def _build_estimator(config: RunnerConfig) -> tuple[Any, str, str]:
     model, model_cfg = load_sam_3d_body(
         config.checkpoint_path, device=torch_device, mhr_path=config.mhr_path
     )
-    if device == "cpu":
+    if not str(device).startswith("cuda"):
         _patch_cpu_device_paths(model)
 
     detector = HumanDetector(name=config.detector_name, device=torch_device)

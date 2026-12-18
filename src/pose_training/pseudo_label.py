@@ -44,7 +44,7 @@ class PseudoLabelConfig:
     iou: float = 0.7
     tta: bool = True
     tta_match_iou: float = 0.5
-    max_persons: int = 2
+    max_persons: int = 8
     batch_size: int = 16
 
 
@@ -260,14 +260,20 @@ def run_pseudo_labeling(
         paths = [row["frame_path"] for row in chunk]
         results = model(paths, **predict_kwargs)
 
-        flip_results = None
+        flip_results_by_offset: Dict[int, Any] = {}
         if config.tta:
-            flipped_images = []
-            for path in paths:
+            valid_offsets: List[int] = []
+            flipped_images: List[np.ndarray] = []
+            for offset, path in enumerate(paths):
                 image = cv2.imread(path)
-                flipped_images.append(cv2.flip(image, 1) if image is not None else None)
-            if all(image is not None for image in flipped_images):
-                flip_results = model(flipped_images, **predict_kwargs)
+                if image is not None:
+                    valid_offsets.append(offset)
+                    flipped_images.append(cv2.flip(image, 1))
+            if flipped_images:
+                for offset, flip_res in zip(
+                    valid_offsets, model(flipped_images, **predict_kwargs)
+                ):
+                    flip_results_by_offset[offset] = flip_res
 
         for offset, (row, result) in enumerate(zip(chunk, results)):
             height, width = getattr(result, "orig_shape", (None, None))
@@ -275,9 +281,9 @@ def run_pseudo_labeling(
             persons = extract_persons(
                 boxes_xyxy, boxes_conf, kpts_xy, kpts_conf, config.max_persons
             )
-            if flip_results is not None and width is not None:
+            if offset in flip_results_by_offset and width is not None:
                 f_boxes, f_conf, f_kxy, f_kconf = _result_to_arrays(
-                    flip_results[offset]
+                    flip_results_by_offset[offset]
                 )
                 flipped = flip_persons_back(
                     extract_persons(
@@ -347,7 +353,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Horizontal-flip test-time augmentation (manual; the model does "
         "not support augment=True for pose).",
     )
-    parser.add_argument("--max-persons", default=2, type=int)
+    parser.add_argument("--max-persons", default=8, type=int)
     parser.add_argument("--batch-size", default=16, type=int)
     return parser
 
