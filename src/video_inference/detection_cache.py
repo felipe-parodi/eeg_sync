@@ -83,9 +83,7 @@ class DetCache:
         """Load a cache written by :meth:`save`."""
         with np.load(path, allow_pickle=False) as data:
             width, height = (int(v) for v in data["image_size"])
-            clutter = (
-                data["clutter_scores"] if "clutter_scores" in data.files else None
-            )
+            clutter = data["clutter_scores"] if "clutter_scores" in data.files else None
             window_names = (
                 data["window_names"].astype(str)
                 if "window_names" in data.files
@@ -286,7 +284,7 @@ def build_detection_cache(
     paths = list(image_paths)
 
     offsets = [0]
-    boxes, confs, kpts, embs = [], [], [], []
+    boxes, confs, kpts = [], [], []
     image_size = (0, 0)
     chunks = [paths[s : s + batch_size] for s in range(0, len(paths), batch_size)]
     pool = ThreadPoolExecutor(max_workers=8)
