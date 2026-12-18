@@ -1025,6 +1025,15 @@ def rts_smooth_keypoints(
                     bh = float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1])
                     if bh > 1.0:
                         frame_h[t] = max(med_h, bh)
+        else:
+            for t in range(n_frames):
+                if not present_arr[t, p]:
+                    continue
+                vis = np.isfinite(arr[t, p, :, 1]) & (arr[t, p, :, 2] >= 0.30)
+                if int(vis.sum()) >= 2:
+                    span = float(arr[t, p, vis, 1].max() - arr[t, p, vis, 1].min())
+                    if span > 1.0:
+                        frame_h[t] = max(med_h, span * 1.2)
 
         valid = np.zeros((n_frames, n_joints), dtype=bool)
         for t in range(n_frames):
@@ -1066,10 +1075,11 @@ def rts_smooth_keypoints(
             other_idx = [q for q in range(masks_arr.shape[1]) if q != p]
             other_masks = np.any(masks_arr[:, other_idx], axis=1)  # (T, H, W)
 
-        # 2) Bone-length outlier gate (> bone_ratio_thresh * per-person median).
+        # 2) Perspective-scaled bone-length outlier gate (> bone_ratio_thresh * ref_len * scale_t).
         for t in range(n_frames):
             if not present_arr[t, p]:
                 continue
+            scale_t = max(1.0, float(frame_h[t]) / max(med_h, 1.0))
             for u, v in ANAT_BONES:
                 if u >= n_joints or v >= n_joints:
                     continue
@@ -1081,7 +1091,7 @@ def rts_smooth_keypoints(
                         arr[t, p, u, 1] - arr[t, p, v, 1],
                     )
                 )
-                ref_len = bones_map.get((p, u, v), 0.22 * med_h)
+                ref_len = bones_map.get((p, u, v), 0.22 * med_h) * scale_t
                 if dist > float(bone_ratio_thresh) * ref_len:
                     u_in_other = False
                     v_in_other = False

@@ -886,3 +886,63 @@ def test_ensure_body_seed_box_expands_partial_and_preserves_full() -> None:
     )
     assert np.allclose(in_boxes[0][0], parent_box)
     assert (in_boxes[0][1][3] - in_boxes[0][1][1]) >= 174.0 - 1e-3
+
+
+def test_rts_smooth_scales_bone_gate_across_perspective_shift() -> None:
+    """Standing close to camera (3x taller) then sitting back must not reject real bones."""
+    # Canonical normalized COCO-17 body proportions (x in [-0.25, 0.25], y in [0, 1]).
+    rel = np.array(
+        [
+            [0.00, 0.08],  # nose
+            [-0.03, 0.06],  # leye
+            [0.03, 0.06],  # reye
+            [-0.06, 0.07],  # lear
+            [0.06, 0.07],  # rear
+            [-0.14, 0.20],  # lsho
+            [0.14, 0.20],  # rsho
+            [-0.22, 0.36],  # lelb
+            [0.22, 0.36],  # relb
+            [-0.16, 0.50],  # lwri
+            [0.16, 0.50],  # rwri
+            [-0.10, 0.54],  # lhip
+            [0.10, 0.54],  # rhip
+            [-0.11, 0.77],  # lkne
+            [0.11, 0.77],  # rkne
+            [-0.11, 0.98],  # lank
+            [0.11, 0.98],  # rank
+        ],
+        dtype=np.float32,
+    )
+    n_frames = 40
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    boxes = np.zeros((n_frames, 1, 4), dtype=np.float32)
+    for t in range(n_frames):
+        # Frames 0..7: standing close to lens (510 px); frames 8..39: seated back (170 px -> 3.0x shift).
+        h = 510.0 if t < 8 else 170.0
+        cx = 650.0 - 4.0 * t
+        y0 = 20.0 if t < 8 else 260.0
+        boxes[t, 0] = [cx - 0.30 * h, y0, cx + 0.30 * h, y0 + h]
+        kps[t, 0, :, 0] = cx + rel[:, 0] * h
+        kps[t, 0, :, 1] = y0 + rel[:, 1] * h
+        kps[t, 0, :, 2] = 0.95
+
+    # Clean perspective shift: ZERO foreground bones should be rejected and t=0 stays locked!
+    sm_clean, stats_clean = rts_smooth_keypoints(kps, boxes=boxes)
+    assert stats_clean["bone_outliers"] == 0
+    max_drift_f0 = float(
+        np.hypot(
+            sm_clean[0, 0, :, 0] - kps[0, 0, :, 0],
+            sm_clean[0, 0, :, 1] - kps[0, 0, :, 1],
+        ).max()
+    )
+    assert max_drift_f0 < 5.0
+
+    # Inject a genuine 3x bone stretch across 3 seated frames (< velocity gate, > 2x bone gate) -> caught!
+    kps_bad = kps.copy()
+    kps_bad[
+        19:22, 0, 9, 0
+    ] -= 75.0  # lelb-lwri ~26px -> ~85px (> 2.0x), step 75px < 0.55*170=93.5px
+    kps_bad[19:22, 0, 9, 2] = 0.50
+    sm_bad, stats_bad = rts_smooth_keypoints(kps_bad, boxes=boxes)
+    assert stats_bad["bone_outliers"] >= 3
+    assert abs(float(sm_bad[20, 0, 9, 0]) - float(kps[20, 0, 9, 0])) < 20.0
