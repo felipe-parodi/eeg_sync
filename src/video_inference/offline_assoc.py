@@ -1299,26 +1299,64 @@ def assignment_to_tables(
         ``(tracks, pose)`` with the pipeline's CSV schemas; ``track_id`` is 0
         for the parent and 1 for the child.
     """
-    by_frame = {f.frame_idx: f for f in frames}
-    track_rows, pose_rows = [], []
-    for r in assign.itertuples(index=False):
-        tid = ROLE_TRACK_ID[r.role]
-        track_rows.append(
-            [r.frame_idx, r.timestamp_s, tid, r.role, r.x1, r.y1, r.x2, r.y2, r.conf]
+    n = len(assign)
+    if n == 0:
+        return (
+            pd.DataFrame(columns=TRACK_COLUMNS),
+            pd.DataFrame(columns=POSE_COLUMNS),
         )
-        kps = by_frame[r.frame_idx].keypoints[int(r.det_index)]
-        for k, (x, y, c) in enumerate(kps):
-            pose_rows.append(
-                [r.frame_idx, r.timestamp_s, tid, r.role, f"kp_{k:03d}", x, y, 0.0, c]
-            )
-    tracks = pd.DataFrame(track_rows, columns=TRACK_COLUMNS)
-    pose = pd.DataFrame(pose_rows, columns=POSE_COLUMNS)
-    return (
-        tracks.sort_values(["frame_idx", "track_id"]).reset_index(drop=True),
-        pose.sort_values(["frame_idx", "track_id", "keypoint_name"]).reset_index(
-            drop=True
-        ),
+
+    frame_idx = assign["frame_idx"].to_numpy()
+    timestamp_s = assign["timestamp_s"].to_numpy()
+    role = assign["role"].to_numpy()
+    track_id = np.fromiter((ROLE_TRACK_ID[r] for r in role), dtype=np.int64, count=n)
+    order = np.lexsort((track_id, frame_idx))
+
+    frame_idx = frame_idx[order]
+    timestamp_s = timestamp_s[order]
+    role = role[order]
+    track_id = track_id[order]
+    det_index = assign["det_index"].to_numpy(dtype=np.int64)[order]
+
+    tracks = pd.DataFrame(
+        {
+            "frame_idx": frame_idx,
+            "timestamp_s": timestamp_s,
+            "track_id": track_id,
+            "track_label": role,
+            "bbox_x1": assign["x1"].to_numpy()[order],
+            "bbox_y1": assign["y1"].to_numpy()[order],
+            "bbox_x2": assign["x2"].to_numpy()[order],
+            "bbox_y2": assign["y2"].to_numpy()[order],
+            "track_confidence": assign["conf"].to_numpy()[order],
+        },
+        columns=TRACK_COLUMNS,
     )
+
+    by_frame = {f.frame_idx: f.keypoints for f in frames}
+    kps_list = [
+        by_frame[int(fidx)][int(didx)] for fidx, didx in zip(frame_idx, det_index)
+    ]
+    kps_stacked = np.stack(kps_list, axis=0)  # (n, K, 3)
+    n_kps = kps_stacked.shape[1]
+    kp_names = np.tile(np.array([f"kp_{k:03d}" for k in range(n_kps)], dtype=object), n)
+    flat_kps = kps_stacked.reshape(-1, 3)
+
+    pose = pd.DataFrame(
+        {
+            "frame_idx": np.repeat(frame_idx, n_kps),
+            "timestamp_s": np.repeat(timestamp_s, n_kps),
+            "track_id": np.repeat(track_id, n_kps),
+            "track_label": np.repeat(role, n_kps),
+            "keypoint_name": kp_names,
+            "x_m": flat_kps[:, 0],
+            "y_m": flat_kps[:, 1],
+            "z_m": np.zeros(n * n_kps, dtype=np.float64),
+            "keypoint_confidence": flat_kps[:, 2],
+        },
+        columns=POSE_COLUMNS,
+    )
+    return tracks, pose
 
 
 def summarize_assignment(assign: pd.DataFrame, n_frames: int, n_anchors: int) -> dict:

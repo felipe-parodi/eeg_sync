@@ -28,7 +28,14 @@
 
   async function poll() {
     try {
-      const res = await fetch(url, { credentials: "same-origin" });
+      const res = await fetch(url, {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+      if (res.status === 401 || res.redirected) {
+        window.location = "/login";
+        return;
+      }
       if (res.ok) {
         const job = await res.json();
         if (!job.polling || job.state !== root.dataset.state) {

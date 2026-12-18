@@ -30,7 +30,8 @@
   }
 
   function clock(t) {
-    return Math.floor(t / 60) + ":" + String(Math.round(t % 60)).padStart(2, "0");
+    const whole = Math.round(t);
+    return Math.floor(whole / 60) + ":" + String(whole % 60).padStart(2, "0");
   }
 
   for (const [cam, items] of Object.entries(D.items)) {
@@ -78,7 +79,9 @@
         const r = canvas.getBoundingClientRect();
         const key = cam + "|" + it.frame_idx + "|" + armed.person;
         state[key] = state[key] || {};
-        state[key].point = [(ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height];
+        const px = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+        const py = Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height));
+        state[key].point = [px, py];
         armed.button.classList.remove("armed");
         armed = null;
         draw();
@@ -136,7 +139,9 @@
     for (const [key, v] of Object.entries(state)) {
       if (!v.target) continue;
       const [cam, frame, person] = key.split("|");
-      const it = D.items[cam].find((x) => String(x.frame_idx) === frame);
+      const itemsForCam = D.items[cam] || [];
+      const it = itemsForCam.find((x) => String(x.frame_idx) === frame);
+      if (!it) continue;
       (labels[cam] = labels[cam] || []).push({
         frame_idx: Number(frame),
         timestamp_s: it.timestamp_s,
@@ -147,11 +152,42 @@
     }
     const status = document.getElementById("save-status");
     status.textContent = "Saving...";
-    const res = await fetch(D.save_url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-csrf-token": D.csrf },
-      body: JSON.stringify({ labeler: document.getElementById("labeler").value, labels }),
-    });
+    async function saveOnce() {
+      return await fetch(D.save_url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "x-csrf-token": D.csrf,
+        },
+        body: JSON.stringify({ labeler: document.getElementById("labeler").value, labels }),
+      });
+    }
+    let res;
+    try {
+      res = await saveOnce();
+      if (res.status === 403) {
+        const csrfRes = await fetch("/auth/csrf", {
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" },
+        });
+        if (csrfRes.ok) {
+          const data = await csrfRes.json();
+          if (data && data.csrf_token) {
+            D.csrf = data.csrf_token;
+            res = await saveOnce();
+          }
+        }
+      }
+    } catch (err) {
+      status.textContent = "Could not reach the portal. Your answers are still on this page; please try saving again.";
+      return;
+    }
+    if (res.status === 401 || res.redirected) {
+      status.textContent = "Your login session expired. Open /login in a new tab to sign in again, then click Save again — your answers are still on this page.";
+      return;
+    }
     status.textContent = res.ok ? "Saved. Thank you!" : "Save failed: " + (await res.text());
   };
 })();

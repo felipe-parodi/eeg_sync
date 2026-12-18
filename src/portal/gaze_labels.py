@@ -171,4 +171,6 @@ def load_gaze_labels(camera_dir: Path) -> list[dict[str, Any]]:
     path = Path(camera_dir) / GAZE_LABELS_FILENAME
     if not path.exists():
         return []
-    return json.loads(path.read_text(encoding="utf-8")).get("labels", [])
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    labels = payload.get("labels", []) if isinstance(payload, dict) else []
+    return list(labels) if isinstance(labels, list) else []

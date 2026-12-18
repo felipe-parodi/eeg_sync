@@ -573,6 +573,7 @@ document.getElementById("copy-tasks-a-to-b").addEventListener("click", () => {
 
 const sessionInput = document.getElementById("session_id");
 sessionInput.addEventListener("input", () => {
+  state.session = null;
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(lookUpSession, 400);
   checkForm();
@@ -605,13 +606,47 @@ function errorText(text, status) {
   return text || `Request failed (${status}).`;
 }
 
+const MAX_CHUNK_ATTEMPTS = 3;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let activeCsrfToken = CSRF_TOKEN;
+
+async function refreshCsrfToken() {
+  try {
+    const res = await fetch("/auth/csrf", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data && data.csrf_token) {
+      activeCsrfToken = data.csrf_token;
+      return true;
+    }
+  } catch (err) {
+    return false;
+  }
+  return false;
+}
+
 async function postFormData(url, formData) {
-  const response = await fetch(url, {
-    method: "POST",
-    body: formData,
-    headers: { "X-CSRF-Token": CSRF_TOKEN },
-    credentials: "same-origin",
-  });
+  const send = () =>
+    fetch(url, {
+      method: "POST",
+      body: formData,
+      headers: { "X-CSRF-Token": activeCsrfToken, Accept: "application/json" },
+      credentials: "same-origin",
+    });
+  let response = await send();
+  if (response.status === 403 && (await refreshCsrfToken())) {
+    response = await send();
+  }
+  if (response.status === 401 || response.redirected) {
+    throw new Error("Your login session expired. Open /login in a new tab to sign in again, then retry.");
+  }
   if (!response.ok) throw new Error(errorText(await response.text(), response.status));
   return await response.json();
 }
@@ -621,20 +656,48 @@ function postChunkFormData(url, formData, onProgress) {
     const request = new XMLHttpRequest();
     request.open("POST", url);
     request.withCredentials = true;
-    request.setRequestHeader("X-CSRF-Token", CSRF_TOKEN);
+    request.setRequestHeader("X-CSRF-Token", activeCsrfToken);
+    request.setRequestHeader("Accept", "application/json");
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     };
     request.onload = () => {
-      if (request.status >= 200 && request.status < 300) {
-        resolve(JSON.parse(request.responseText));
+      if (request.status === 401) {
+        const err = new Error("Your login session expired. Open /login in a new tab to sign in again, then retry.");
+        err.status = 401;
+        reject(err);
         return;
       }
-      reject(new Error(errorText(request.responseText, request.status)));
+      if (request.status >= 200 && request.status < 300) {
+        try {
+          resolve(JSON.parse(request.responseText));
+        } catch (parseErr) {
+          const err = new Error("Unexpected response from the portal.");
+          err.status = request.status;
+          reject(err);
+        }
+        return;
+      }
+      const err = new Error(errorText(request.responseText, request.status));
+      err.status = request.status;
+      reject(err);
     };
-    request.onerror = () => reject(new Error("The connection dropped during the upload."));
+    request.onerror = () => {
+      const err = new Error("The connection dropped during the upload.");
+      err.retryable = true;
+      reject(err);
+    };
     request.send(formData);
   });
+}
+
+function isRetryableChunkError(err) {
+  if (!err) return false;
+  if (err.retryable) return true;
+  if (typeof err.status === "number") {
+    return err.status >= 500 || err.status === 429 || err.status === 408 || err.status === 0;
+  }
+  return false;
 }
 
 function updateUploadProgress(cameraId, cameraLabel, chunkNumber, totalChunks, visibleCameraBytes, uploadState) {
@@ -647,21 +710,37 @@ function updateUploadProgress(cameraId, cameraLabel, chunkNumber, totalChunks, v
   );
 }
 
-async function uploadCamera(jobId, cameraId, file, uploadState) {
+async function uploadCamera(jobId, cameraId, file, uploadState, cancelSignal) {
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const cameraLabel = CAMERAS[cameraId].label;
   let uploadedCameraBytes = 0;
   for (let index = 0; index < totalChunks; index += 1) {
+    if (cancelSignal && cancelSignal.aborted) return;
     const start = index * CHUNK_SIZE;
     const chunk = file.slice(start, Math.min(file.size, start + CHUNK_SIZE));
-    const formData = new FormData();
-    formData.append("camera_id", cameraId);
-    formData.append("chunk_index", String(index));
-    formData.append("total_chunks", String(totalChunks));
-    formData.append("chunk", chunk, file.name);
-    await postChunkFormData(`/uploads/${jobId}/chunk`, formData, (loaded) => {
-      updateUploadProgress(cameraId, cameraLabel, index + 1, totalChunks, uploadedCameraBytes + loaded, uploadState);
-    });
+    for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt += 1) {
+      if (cancelSignal && cancelSignal.aborted) return;
+      const formData = new FormData();
+      formData.append("camera_id", cameraId);
+      formData.append("chunk_index", String(index));
+      formData.append("total_chunks", String(totalChunks));
+      formData.append("chunk", chunk, file.name);
+      try {
+        await postChunkFormData(`/uploads/${jobId}/chunk`, formData, (loaded) => {
+          if (cancelSignal && cancelSignal.aborted) return;
+          updateUploadProgress(cameraId, cameraLabel, index + 1, totalChunks, uploadedCameraBytes + loaded, uploadState);
+        });
+        break;
+      } catch (err) {
+        if (attempt >= MAX_CHUNK_ATTEMPTS || !isRetryableChunkError(err) || (cancelSignal && cancelSignal.aborted)) {
+          throw err;
+        }
+        setStatus(
+          `${cameraLabel}: connection hiccup on part ${index + 1} of ${totalChunks}, retrying (${attempt}/${MAX_CHUNK_ATTEMPTS})...`
+        );
+        await sleep(1000 * attempt);
+      }
+    }
     uploadedCameraBytes += chunk.size;
     updateUploadProgress(cameraId, cameraLabel, index + 1, totalChunks, uploadedCameraBytes, uploadState);
   }
@@ -688,6 +767,8 @@ form.addEventListener("submit", async (event) => {
   document.title = "Uploading videos";
   progressEl.style.display = "block";
   progressEl.value = 0;
+  let activeJobId = null;
+  const cancelSignal = { aborted: false };
   try {
     const videoA = document.getElementById("video_a").files[0];
     const videoB = document.getElementById("video_b").files[0];
@@ -701,18 +782,28 @@ form.addEventListener("submit", async (event) => {
 
     setStatus("Checking the form on the server.");
     const init = await postFormData("/uploads/init", initData);
+    activeJobId = init.job_id;
     const uploadState = { camera_a: 0, camera_b: 0, totalBytes: (videoA ? videoA.size : 0) + (videoB ? videoB.size : 0) };
     const uploads = [];
-    if (videoA) uploads.push(uploadCamera(init.job_id, "camera_a", videoA, uploadState));
-    if (videoB) uploads.push(uploadCamera(init.job_id, "camera_b", videoB, uploadState));
+    if (videoA) uploads.push(uploadCamera(init.job_id, "camera_a", videoA, uploadState, cancelSignal));
+    if (videoB) uploads.push(uploadCamera(init.job_id, "camera_b", videoB, uploadState, cancelSignal));
     await Promise.all(uploads);
 
     setStatus("Upload complete. Checking the videos and starting the job.");
     document.title = "Processing queued";
     const finish = await postFormData(`/uploads/${init.job_id}/finish`, new FormData());
+    activeJobId = null;
     uploadInProgress = false;
     window.location.href = finish.status_url;
   } catch (error) {
+    cancelSignal.aborted = true;
+    if (activeJobId) {
+      fetch(`/uploads/${activeJobId}/abort`, {
+        method: "POST",
+        headers: { "X-CSRF-Token": activeCsrfToken, Accept: "application/json" },
+        credentials: "same-origin",
+      }).catch(() => {});
+    }
     setStatus(`Could not start: ${error.message}`);
     submitButton.disabled = false;
     submitButton.textContent = "Start processing";

@@ -17,6 +17,10 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
+import threading
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -978,6 +982,47 @@ def write_session_outputs(
     return rows
 
 
+def atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Write a DataFrame to CSV atomically via a temp file + ``os.replace``.
+
+    Retries briefly on Windows ``PermissionError`` when a concurrent reader
+    (for example a browser downloading the study table) holds the target open.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        df.to_csv(tmp, index=False)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def write_all_sessions_tables(
+    output_root: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rebuild ``all_sessions_metrics.csv`` and ``all_sessions_task_metrics.csv`` atomically."""
+    output_root = Path(output_root)
+    table = build_all_sessions_table(output_root)
+    atomic_write_csv(table, output_root / ALL_SESSIONS_CSV)
+    tasks = build_all_sessions_task_table(output_root)
+    atomic_write_csv(tasks, output_root / ALL_SESSIONS_TASK_CSV)
+    return table, tasks
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -1000,13 +1045,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     print(f"[session-report] {len(rows)} camera/block rows -> {args.session_dir}")
     if args.all_sessions_root is not None:
-        table = build_all_sessions_table(args.all_sessions_root)
+        table, tasks = write_all_sessions_tables(args.all_sessions_root)
         out = args.all_sessions_root / ALL_SESSIONS_CSV
-        table.to_csv(out, index=False)
-        print(f"[session-report] {len(table)} rows across sessions -> {out}")
-        tasks = build_all_sessions_task_table(args.all_sessions_root)
         tasks_out = args.all_sessions_root / ALL_SESSIONS_TASK_CSV
-        tasks.to_csv(tasks_out, index=False)
+        print(f"[session-report] {len(table)} rows across sessions -> {out}")
         print(f"[session-report] {len(tasks)} task rows across sessions -> {tasks_out}")
 
 

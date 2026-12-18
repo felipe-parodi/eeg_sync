@@ -377,7 +377,7 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
                             "head_source": row.head_source,
                         }
                     )
-                    heatmaps.append(hms[k].astype(np.float32))
+                    heatmaps.append(hms[k].astype(np.float16))
                     keys.append(f"f{int(row.frame_idx):06d}_t{int(row.track_id)}")
             if (n + 1) % 20 == 0 or n + 1 == len(batches):
                 done = min((n + 1) * batch_size, len(frame_indices))
@@ -390,7 +390,11 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     npz_size_mb = 0.0
     if heatmaps:
         npz_path = out_dir / config.output_npz
-        np.savez_compressed(npz_path, heatmaps=np.stack(heatmaps), keys=np.array(keys))
+        np.savez_compressed(
+            npz_path,
+            heatmaps=np.stack(heatmaps).astype(np.float16, copy=False),
+            keys=np.array(keys),
+        )
         npz_size_mb = npz_path.stat().st_size / (1024 * 1024)
 
     summary = {

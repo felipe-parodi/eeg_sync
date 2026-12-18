@@ -31,12 +31,14 @@ dev = [
 video = [
     "ultralytics>=8.3.0",
     "supervision>=0.21.0",
+    "transformers>=4.46.0",
 ]
 gaze = [
     "torch>=2.0.0",
     "torchvision>=0.15.0",
     "timm>=0.9.0",
     "Pillow>=9.0.0",
+    "transformers>=4.46.0",
 ]
 pose3d = [
     "rtmlib",
@@ -109,6 +111,8 @@ Repository = "https://github.com/felipe-parodi/eeg_sync"
 line-length = 88
 target-version = "py310"
 exclude = ["third_party"]
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]
 ignore = ["E501"]  # Line too long (handled by formatter)
 per-file-ignores = {"tests/*" = ["E402"], "src/video_inference/pipeline.py" = ["N806"]}
@@ -127,7 +131,14 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["sync_eeg_vid", "video_inference", "video_analysis", "gaze_analysis"]
+source = [
+    "sync_eeg_vid",
+    "video_inference",
+    "video_analysis",
+    "gaze_analysis",
+    "portal",
+    "pose_training",
+]
 omit = ["tests/*"]
 
 [tool.coverage.report]

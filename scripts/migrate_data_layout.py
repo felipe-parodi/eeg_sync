@@ -38,16 +38,28 @@ LEFTOVER_DIRS = ["video_inference", "pose_training"]
 CACHE_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 
 
-def _merge(src: Path, dst: Path, report: dict, dry_run: bool) -> None:
+def _merge(
+    src: Path,
+    dst: Path,
+    report: dict,
+    dry_run: bool,
+    skip_children: set[str] | None = None,
+) -> None:
     """Move ``src`` into ``dst``; merge folders; never overwrite."""
-    if not dst.exists():
+    if not dst.exists() and not (
+        skip_children
+        and src.is_dir()
+        and any((src / c).exists() for c in skip_children)
+    ):
         report["moved"].append(f"{src} -> {dst}")
         if not dry_run:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            src.rename(dst)
+            shutil.move(str(src), str(dst))
         return
-    if src.is_dir() and dst.is_dir():
+    if src.is_dir() and (dst.is_dir() or not dst.exists()):
         for child in sorted(src.iterdir()):
+            if skip_children and child.name in skip_children:
+                continue
             _merge(child, dst / child.name, report, dry_run)
         if not dry_run and not any(src.iterdir()):
             src.rmdir()
@@ -77,7 +89,8 @@ def migrate(root: Path, dry_run: bool = False) -> dict[str, list[str]]:
     for old, new in FOLDER_MOVES:
         src = root / old
         if src.exists():
-            _merge(src, root / new, report, dry_run)
+            skip = {"portal_uploads"} if old == "video_inference/data" else None
+            _merge(src, root / new, report, dry_run, skip_children=skip)
     for weights in sorted(root.glob("*.pt")):
         dst = root / "models" / weights.name
         if dst.exists():

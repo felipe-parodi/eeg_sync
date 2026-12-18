@@ -355,9 +355,9 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
                         }
                     )
 
-                    # Store raw heatmap for synchrony analysis
+                    # Store raw heatmap for synchrony analysis (float16 saves 2x size)
                     key = f"f{meta['frame_idx']:06d}_t{meta['track_id']}"
-                    all_heatmaps.append(heatmap_2d)
+                    all_heatmaps.append(heatmap_2d.astype(np.float16))
                     heatmap_keys.append(key)
 
             if (
@@ -371,9 +371,11 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
     gaze_csv_path = camera_dir / config.output_csv
     gaze_df.to_csv(gaze_csv_path, index=False)
 
-    # Save raw heatmaps as compressed numpy archive
+    # Save raw heatmaps as compressed numpy archive (float16, backward-compatible float32 read)
     if all_heatmaps:
-        heatmap_array = np.stack(all_heatmaps)  # [N, 64, 64]
+        heatmap_array = np.stack(all_heatmaps).astype(
+            np.float16, copy=False
+        )  # [N, 64, 64]
         npz_path = camera_dir / config.output_npz
         np.savez_compressed(
             npz_path,
