@@ -1579,6 +1579,8 @@ def build_session_report_step(config: PortalJobConfig) -> CommandStep:
             "video_analysis.session_report",
             "--session-dir",
             str(config.session_output_dir),
+            "--session-config",
+            str(config.session_config_path),
             "--all-sessions-root",
             str(config.output_root),
         ],

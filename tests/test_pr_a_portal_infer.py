@@ -688,3 +688,22 @@ def test_plotting_convergence_ylabel_is_heatmap_overlap() -> None:
     ax = plot_gaze_convergence(df, [])
     assert ax.get_ylabel() == "Heatmap Overlap"
     plt.close(ax.figure)
+
+
+def test_build_session_report_step_passes_session_config(tmp_path: Path) -> None:
+    from portal.jobs import PortalJobConfig, build_session_report_step
+
+    cfg = PortalJobConfig(
+        job_id="job_report",
+        session_id="S1",
+        output_root=tmp_path / "out",
+        job_dir=tmp_path / "jobs" / "job_report",
+        video_a=tmp_path / "a.mp4",
+        video_b=None,
+        session_config_path=tmp_path / "jobs" / "job_report" / "session_config.json",
+        blocks=(),
+    )
+    step = build_session_report_step(cfg)
+    assert "--session-config" in step.argv
+    idx = step.argv.index("--session-config")
+    assert step.argv[idx + 1] == str(cfg.session_config_path)
