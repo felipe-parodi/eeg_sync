@@ -1,7 +1,10 @@
 """Utility helpers shared across the sync_eeg_vid package."""
 
+from __future__ import annotations
+
+import math
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 try:
     import cv2
@@ -10,7 +13,7 @@ except ImportError:
 
 
 def _validate_file_exists(filepath: Union[str, Path]) -> Path:
-    """Validate that a file exists and return Path object."""
+    """Validate that ``filepath`` exists and is a regular file."""
     path = Path(filepath)
     if not path.exists():
         raise FileNotFoundError(f"File not found: {filepath}")
@@ -20,175 +23,96 @@ def _validate_file_exists(filepath: Union[str, Path]) -> Path:
 
 
 def _require_cv2() -> None:
-    """Require OpenCV for interactive video operations."""
+    """Raise an informative error if OpenCV is unavailable."""
     if cv2 is None:
         raise ImportError(
-            "OpenCV is required for video synchronization features. "
-            "Install with: pip install opencv-python"
+            "OpenCV is required for video features. Install: pip install opencv-python"
         )
 
 
 def parse_timestamp(timestamp: Union[str, float, int]) -> float:
-    """
-    Parse human-readable timestamp to seconds.
-
-    Accepts formats:
-    - "1:23" -> 83.0 seconds (1 min 23 sec)
-    - "1:23.5" -> 83.5 seconds
-    - "83" or 83 -> 83.0 seconds
-
-    Args:
-        timestamp: Timestamp in various formats
-
-    Returns:
-        Timestamp in seconds
-
-    Raises:
-        ValueError: If timestamp format is invalid
-    """
+    """Parse ``H:MM:SS(.ms)``, ``M:SS(.ms)``, or numeric seconds into seconds."""
     if isinstance(timestamp, (int, float)):
-        return float(timestamp)
+        val = float(timestamp)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"Invalid timestamp: {timestamp}")
+        return val
 
-    timestamp = str(timestamp).strip()
-
-    if ":" in timestamp:
-        try:
-            parts = timestamp.split(":")
-            if len(parts) != 2:
-                raise ValueError("Timestamp must be in format 'M:SS' or 'M:SS.ms'")
-            minutes = int(parts[0])
-            seconds = float(parts[1])
-            return minutes * 60 + seconds
-        except (ValueError, IndexError) as e:
-            raise ValueError(f"Invalid timestamp format: {timestamp}") from e
-    else:
-        try:
-            return float(timestamp)
-        except ValueError as e:
-            raise ValueError(f"Invalid timestamp format: {timestamp}") from e
+    text = str(timestamp).strip()
+    if not text:
+        raise ValueError("Invalid timestamp format: empty string")
+    try:
+        if ":" in text:
+            parts = text.split(":")
+            if len(parts) not in (2, 3) or any(
+                p.strip().startswith(("-", "+")) for p in parts
+            ):
+                raise ValueError("Expected non-negative 'M:SS' or 'H:MM:SS'")
+            h, m, s = (
+                (0, int(parts[0]), float(parts[1]))
+                if len(parts) == 2
+                else (int(parts[0]), int(parts[1]), float(parts[2]))
+            )
+            if not math.isfinite(s) or h < 0 or m < 0 or s < 0 or s >= 60:
+                raise ValueError("Invalid timestamp component")
+            if len(parts) == 3 and m >= 60:
+                raise ValueError("Minutes must be < 60")
+            return h * 3600.0 + m * 60.0 + s
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid timestamp format: {text}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"Invalid timestamp format: {text}")
+    return val
 
 
 def format_time(seconds: float) -> str:
-    """
-    Format seconds as M:SS.mmm string.
-
-    Args:
-        seconds: Time in seconds
-
-    Returns:
-        Formatted string like "1:23.456"
-    """
-    mins = int(seconds // 60)
-    secs = seconds % 60
-    return f"{mins}:{secs:06.3f}"
+    """Format seconds as ``[-]M:SS.mmm`` with proper sign and rounding carry."""
+    if not math.isfinite(seconds):
+        return str(seconds)
+    total_ms = round(abs(seconds) * 1000)
+    sign = "-" if seconds < 0 and total_ms > 0 else ""
+    mins, rem_ms = divmod(total_ms, 60_000)
+    return f"{sign}{mins}:{rem_ms / 1000:06.3f}"
 
 
 def ask_yes_no(prompt: str) -> bool:
-    """
-    Ask a yes/no question with validation.
-
-    Args:
-        prompt: Question to ask (without y/n suffix)
-
-    Returns:
-        True if yes, False if no
-    """
+    """Prompt until the user enters y/yes or n/no."""
     while True:
-        response = input(f"{prompt} (y/n): ").strip().lower()
-        if response in ["y", "yes"]:
+        resp = input(f"{prompt} (y/n): ").strip().lower()
+        if resp in ("y", "yes"):
             return True
-        elif response in ["n", "no"]:
+        if resp in ("n", "no"):
             return False
-        else:
-            print(f"  ⚠ Invalid input '{response}'. Please enter 'y' or 'n'.")
+        print(f"  Invalid input '{resp}'. Please enter 'y' or 'n'.")
 
 
 def _strip_quotes(filepath: str) -> str:
-    """
-    Strip surrounding quotes from file path and validate.
-
-    REQUIRES quotes around paths with spaces. This prevents common errors
-    from unquoted paths being interpreted incorrectly.
-
-    Args:
-        filepath: Raw file path string
-
-    Returns:
-        File path with quotes removed
-
-    Raises:
-        ValueError: If path contains spaces but is not quoted
-    """
-    original = filepath
-    filepath = filepath.strip()
-
-    # Check if path has quotes
-    has_quotes = False
-    if len(filepath) >= 2:
-        if (filepath[0] == '"' and filepath[-1] == '"') or (
-            filepath[0] == "'" and filepath[-1] == "'"
-        ):
-            has_quotes = True
-            filepath = filepath[1:-1]
-
-    # Validate: if path has spaces, it MUST have been quoted
-    if " " in filepath and not has_quotes:
-        raise ValueError(
-            f"Path contains spaces and must be enclosed in quotes.\n"
-            f"  You entered: {original}\n"
-            f'  Please use:  "{filepath}"'
-        )
-
-    return filepath
+    """Strip matching outer quotes or unescape macOS ``\\ `` spaces."""
+    text = filepath.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        return text[1:-1]
+    return text.replace(r"\ ", " ")
 
 
-def ask_file_path(prompt: str, must_exist: bool = True) -> str:
-    """
-    Ask for a file path with validation.
-
-    Args:
-        prompt: Question to ask
-        must_exist: If True, file must exist
-
-    Returns:
-        Valid file path as string
-    """
+def ask_file_path(
+    prompt: str, must_exist: bool = True, optional: bool = False
+) -> Optional[str]:
+    """Prompt for a file path with validation; returns ``None`` if optional & blank."""
+    hint = "Press ENTER to skip" if optional else "Paste path or drag-and-drop"
     while True:
-        print(f"\n{prompt}")
-        print("(Paste path then press ENTER, or type manually)")
-        print("→ ", end="", flush=True)
-
-        response = input().strip()
-
-        if not response:
-            print("  ⚠ Please enter a file path.")
+        raw = input(f"\n{prompt}\n({hint})\n-> ").strip()
+        if not raw:
+            if optional:
+                return None
+            print("  Please enter a file path.")
             continue
-
-        # Clean up pasted text that might include the prompt
-        # This happens when terminals include prompt text in paste
-        if response.startswith(prompt):
-            response = response[len(prompt) :].strip()
-            # Also remove leading colon if present
-            if response.startswith(":"):
-                response = response[1:].strip()
-
-        # Strip quotes and validate (requires quotes for paths with spaces)
-        try:
-            response = _strip_quotes(response)
-        except ValueError as e:
-            print(f"  ⚠ {e}")
+        if raw.startswith(prompt):
+            raw = raw[len(prompt) :].lstrip(" :")
+        cleaned = _strip_quotes(raw)
+        path = Path(cleaned)
+        if must_exist and not path.is_file():
+            msg = "Path is not a file" if path.exists() else "File not found"
+            print(f"  {msg}: {cleaned}")
             continue
-
-        path = Path(response)
-
-        if must_exist:
-            if not path.exists():
-                print(f"  ⚠ File not found: {response}")
-                print("    Please check the path and try again.")
-                print("    TIP: If path has spaces, wrap it in quotes")
-                continue
-            if not path.is_file():
-                print(f"  ⚠ Path is not a file: {response}")
-                continue
-
         return str(path)

@@ -1,6 +1,10 @@
-{# Shared template macros. Import with: {% from "_macros.html" import chip %} #}
-{# Glyph per chip kind, so a chip never relies on color alone. #}
 {% set CHIP_GLYPHS = {"ok": "✓", "done": "✓", "check": "!", "waiting": "!", "failed": "✕", "running": "•", "insufficient": "–"} %}
 {% macro chip(kind, label) -%}
 <span class="chip chip--{{ kind }}"><span class="chip__icon" aria-hidden="true">{{ CHIP_GLYPHS.get(kind, "?") }}</span>{{ label }}</span>
+{%- endmacro %}
+{% macro step_card(num, title) -%}
+<section class="card step" aria-labelledby="step-{{ num }}">
+  <h2 id="step-{{ num }}"><span class="step__num" aria-hidden="true">{{ num }}</span>{{ title }}</h2>
+  {{ caller() }}
+</section>
 {%- endmacro %}

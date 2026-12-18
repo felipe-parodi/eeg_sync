@@ -1,6 +1,4 @@
-// Job page: poll /jobs/<id>/status.json while the job runs and update the
-// stage list and message in place. When the job stops running (waiting for
-// labels, done, or failed) the page reloads once to show the next action.
+// Job page: poll /jobs/<id>/status.json while active; reload on state change.
 (function () {
   const root = document.getElementById("job");
   if (!root) return;
@@ -9,26 +7,24 @@
 
   function render(job) {
     document.getElementById("job-message").textContent = job.message;
-    job.stages.forEach((stage) => {
-      const li = root.querySelector('.stage[data-stage="' + stage.key + '"]');
+    job.stages.forEach((s) => {
+      const li = root.querySelector('.stage[data-stage="' + s.key + '"]');
       if (!li) return;
-      li.className = "stage stage--" + stage.status;
-      li.querySelector(".stage__state").textContent = STATE_TEXT[stage.status] || "";
+      li.className = "stage stage--" + s.status;
+      li.querySelector(".stage__state").textContent = STATE_TEXT[s.status] || "";
     });
     const cams = document.getElementById("job-cameras");
-    cams.replaceChildren(
-      ...job.cameras.map((cam) => {
-        const li = document.createElement("li");
-        li.textContent = cam.message;
-        return li;
-      })
-    );
+    cams.replaceChildren(...job.cameras.map((c) => Portal.el("li", { text: c.message })));
     cams.hidden = job.cameras.length === 0;
   }
 
   async function poll() {
     try {
-      const res = await fetch(url, { credentials: "same-origin" });
+      const res = await fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } });
+      if (Portal.authExpired(res)) {
+        window.location.href = "/login";
+        return;
+      }
       if (res.ok) {
         const job = await res.json();
         if (!job.polling || job.state !== root.dataset.state) {
@@ -37,8 +33,8 @@
         }
         render(job);
       }
-    } catch (err) {
-      // Network blip: try again on the next tick.
+    } catch (e) {
+      // Transient network error: retry next tick.
     }
     setTimeout(poll, 4000);
   }

@@ -1,21 +1,4 @@
-"""Blind A/B human-verify harness for pose models.
-
-Because every automatic metric we have is graded against teacher labels (circular),
-the only non-circular quality signal is a human looking at predictions on the real
-footage. This builds a *blind* comparison: for a stratified sample of frames it
-renders model A vs model B side by side with the left/right order randomized, so
-the reviewer cannot tell which model is which. The reviewer marks L / R / T (tie)
-in a CSV; ``summarize`` maps the blind sides back to model names and tallies.
-
-Usage:
-    # 1. Build the set (renders pairs + a verdicts.csv to fill in)
-    python -m pose_training.verify build --weights-a <fused3.pt> --weights-b <new.pt> --n 150
-    # 2. Review in the browser (click or press Left / Tie / Right; auto-saves)
-    python -m pose_training.verify review
-    #    -- or hand-edit the 'verdict' column of verdicts.csv with L / R / T.
-    # 3. Tally
-    python -m pose_training.verify summarize
-"""
+"""Blind A/B human-verify harness for pose models (defaults to held-out test split)."""
 
 from __future__ import annotations
 
@@ -32,12 +15,27 @@ from typing import Any, Dict, List
 from urllib.parse import unquote, urlparse
 
 from video_inference.paths import TRAINING_DATA_DIR
-from video_inference.weights import resolve_weights
+
+from ._teachers import load_yolo
 
 VERDICT_FIELDS = ["id", "image", "frame_path", "left_is_a", "verdict"]
-
 DEFAULT_MANIFEST = TRAINING_DATA_DIR / "frame_manifest.csv"
 DEFAULT_OUT = TRAINING_DATA_DIR / "verify"
+
+
+def filter_rows_by_split(
+    rows: List[Dict[str, str]], split: str = "test"
+) -> List[Dict[str, str]]:
+    """Filter manifest rows to ``split`` (or keep all when ``split == 'all'``)."""
+    out = (
+        list(rows)
+        if split == "all"
+        else [r for r in rows if r.get("split", "") == split]
+    )
+    if not out:
+        avail = sorted({r.get("split", "") for r in rows})
+        raise ValueError(f"No manifest rows match split={split!r} (available: {avail})")
+    return out
 
 
 def stratified_sample(
@@ -51,67 +49,52 @@ def stratified_sample(
     for frames in groups.values():
         rng.shuffle(frames)
     order = sorted(groups)
+    cur = {k: 0 for k in order}
     picked: List[Dict[str, str]] = []
-    cursors = {key: 0 for key in order}
-    while len(picked) < n and any(cursors[k] < len(groups[k]) for k in order):
-        for key in order:
-            if cursors[key] < len(groups[key]):
-                picked.append(groups[key][cursors[key]])
-                cursors[key] += 1
-                if len(picked) >= n:
-                    break
+    while len(picked) < n and any(cur[k] < len(groups[k]) for k in order):
+        for k in order:
+            if cur[k] < len(groups[k]) and len(picked) < n:
+                picked.append(groups[k][cur[k]])
+                cur[k] += 1
     return picked
 
 
 def _write_records(csv_path: Path, records: List[Dict[str, Any]]) -> None:
-    """Write the verdict records back to ``csv_path`` with the fixed schema."""
-    with csv_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=VERDICT_FIELDS)
-        writer.writeheader()
-        for record in records:
-            writer.writerow({field: record.get(field, "") for field in VERDICT_FIELDS})
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=VERDICT_FIELDS)
+        w.writeheader()
+        w.writerows({f: r.get(f, "") for f in VERDICT_FIELDS} for r in records)
 
 
 def set_verdict(records: List[Dict[str, Any]], frame_id: Any, verdict: str) -> bool:
-    """Set the verdict (L/R/T) on the record whose id matches ``frame_id``.
-
-    Returns True if a matching record was updated, False otherwise. An empty
-    verdict clears the cell (marks the pair unjudged again).
-    """
-    normalized = str(verdict).strip().upper()
-    if normalized not in ("L", "R", "T", ""):
+    """Set L/R/T (or empty to clear) on the record matching ``frame_id``."""
+    norm = str(verdict).strip().upper()
+    if norm not in ("L", "R", "T", ""):
         return False
-    for record in records:
-        if str(record.get("id")) == str(frame_id):
-            record["verdict"] = normalized
+    for r in records:
+        if str(r.get("id")) == str(frame_id):
+            r["verdict"] = norm
             return True
     return False
 
 
 def tally(records: List[Dict[str, Any]], name_a: str, name_b: str) -> Dict[str, int]:
     """Map blind L/R verdicts back to model names and count wins/ties."""
-    result = {name_a: 0, name_b: 0, "tie": 0, "unjudged": 0}
-    for record in records:
-        verdict = str(record.get("verdict", "")).strip().upper()
-        left_is_a = str(record.get("left_is_a")).lower() in ("true", "1", "yes")
-        if verdict == "L":
-            result[name_a if left_is_a else name_b] += 1
-        elif verdict == "R":
-            result[name_b if left_is_a else name_a] += 1
-        elif verdict == "T":
-            result["tie"] += 1
-        else:
-            result["unjudged"] += 1
-    return result
-
-
-def _predict(model: Any, frame_path: str, imgsz: int, device: str, max_persons: int):
-    from .evaluate import extract_persons
-    from .pseudo_label import _result_to_arrays
-
-    result = model(frame_path, imgsz=imgsz, conf=0.3, device=device, verbose=False)[0]
-    boxes, confs, kxy, kconf = _result_to_arrays(result)
-    return extract_persons(boxes, confs, kxy, kconf, max_persons)
+    res = {name_a: 0, name_b: 0, "tie": 0, "unjudged": 0}
+    for r in records:
+        v = str(r.get("verdict", "")).strip().upper()
+        la = str(r.get("left_is_a")).lower() in ("true", "1", "yes")
+        key = (
+            (name_a if la else name_b)
+            if v == "L"
+            else (
+                (name_b if la else name_a)
+                if v == "R"
+                else "tie" if v == "T" else "unjudged"
+            )
+        )
+        res[key] += 1
+    return res
 
 
 def build_verify_set(
@@ -125,199 +108,94 @@ def build_verify_set(
     device: str = "0",
     max_persons: int = 4,
 ) -> Path:
-    """Render blind side-by-side A/B pairs and a verdicts CSV. Returns CSV path."""
+    """Render blind side-by-side A/B pairs and verdicts.csv; return CSV path."""
     import cv2
     import numpy as np
-    from ultralytics import YOLO
 
-    from .evaluate import _draw_pose
+    from .evaluate import EvalConfig, _draw_pose, _predict_persons
 
-    model_a, model_b = YOLO(resolve_weights(weights_a)), YOLO(
-        resolve_weights(weights_b)
+    cfg = EvalConfig(
+        weights_b,
+        weights_a,
+        imgsz=imgsz,
+        device=device,
+        conf=0.3,
+        max_persons=max_persons,
     )
-    picked = stratified_sample(rows, n, seed)
-    rng = random.Random(seed)
-    pairs_dir = out_dir / "pairs"
-    pairs_dir.mkdir(parents=True, exist_ok=True)
-    records: List[Dict[str, Any]] = []
-    for index, row in enumerate(picked):
+    ma, mb = load_yolo(weights_a), load_yolo(weights_b)
+    rng, pdir, recs = random.Random(seed), out_dir / "pairs", []
+    pdir.mkdir(parents=True, exist_ok=True)
+    for idx, row in enumerate(stratified_sample(rows, n, seed)):
         path = row["frame_path"]
-        image = cv2.imread(path)
-        if image is None:
+        img = cv2.imread(path)
+        if img is None:
             continue
-        a = _draw_pose(image, _predict(model_a, path, imgsz, device, max_persons))
-        b = _draw_pose(image, _predict(model_b, path, imgsz, device, max_persons))
-        left_is_a = rng.random() < 0.5
-        left, right = (a, b) if left_is_a else (b, a)
-        cv2.putText(
-            left, "LEFT", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2
+        a, b = _draw_pose(img, _predict_persons(ma, img, cfg)), _draw_pose(
+            img, _predict_persons(mb, img, cfg)
         )
-        cv2.putText(
-            right, "RIGHT", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2
-        )
+        la = rng.random() < 0.5
+        left, right = (a, b) if la else (b, a)
+        for p, lbl in ((left, "LEFT"), (right, "RIGHT")):
+            cv2.putText(
+                p, lbl, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2
+            )
         gap = np.full((left.shape[0], 6, 3), 255, dtype=np.uint8)
-        name = f"{index:03d}_{Path(path).stem}.png"
-        cv2.imwrite(str(pairs_dir / name), np.hstack([left, gap, right]))
-        records.append(
+        name = f"{idx:03d}_{Path(path).stem}.png"
+        cv2.imwrite(str(pdir / name), np.hstack([left, gap, right]))
+        recs.append(
             {
-                "id": index,
+                "id": idx,
                 "image": name,
                 "frame_path": path,
-                "left_is_a": left_is_a,
+                "left_is_a": la,
                 "verdict": "",
             }
         )
     csv_path = out_dir / "verdicts.csv"
-    _write_records(csv_path, records)
+    _write_records(csv_path, recs)
     return csv_path
 
 
-REVIEW_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Pose verify - blind A/B</title>
-<style>
-  :root { color-scheme: dark; }
-  body { margin:0; font-family: system-ui, sans-serif; background:#111; color:#eee;
-         display:flex; flex-direction:column; height:100vh; }
-  header { padding:8px 16px; display:flex; align-items:center; gap:16px;
-           border-bottom:1px solid #333; }
-  #bar { flex:1; height:12px; background:#333; border-radius:6px; overflow:visible;
-         position:relative; }
-  #fill { height:100%; width:0%; background:#4caf50; transition:width .2s;
-          border-radius:6px 0 0 6px; }
-  #pos { position:absolute; top:-3px; width:3px; height:18px; background:#fff;
-         border-radius:2px; transform:translateX(-1px); transition:left .15s; }
-  #count { font-variant-numeric: tabular-nums; white-space:nowrap; }
-  #toast { position:fixed; left:50%; bottom:84px; transform:translateX(-50%);
-           background:#4caf50; color:#063; font-weight:600; padding:8px 16px;
-           border-radius:8px; opacity:0; transition:opacity .12s; pointer-events:none; }
-  #toast.show { opacity:.96; }
-  main { flex:1; display:flex; align-items:center; justify-content:center;
-         overflow:hidden; padding:8px; position:relative; }
-  img { max-width:100%; max-height:100%; object-fit:contain; border:1px solid #333; }
-  footer { padding:12px 16px; display:flex; gap:12px; align-items:center;
-           justify-content:center; border-top:1px solid #333; flex-wrap:wrap; }
-  button { font-size:16px; padding:12px 20px; border:none; border-radius:8px;
-           cursor:pointer; color:#fff; }
-  #prev,#next { background:#444; }
-  #left { background:#1565c0; }
-  #tie  { background:#616161; }
-  #right{ background:#6a1b9a; }
-  .cur { outline:3px solid #fff; }
-  kbd { background:#000; border:1px solid #555; border-radius:4px; padding:0 6px;
-        font-size:12px; }
-  #hint { opacity:.65; font-size:13px; min-width:120px; }
-  #badge { display:none; gap:8px; align-items:center; color:#4caf50;
-           font-size:13px; white-space:nowrap; }
-  #badge code { background:#000; color:#eee; padding:3px 8px; border-radius:5px; }
-</style>
-</head>
-<body>
-<header>
-  <strong>Blind verify</strong>
-  <div id="bar"><div id="fill"></div><div id="pos"></div></div>
-  <span id="count">0 / 0</span>
-  <span id="badge">&#x2713; all judged &mdash; run <code id="cmd"></code></span>
-</header>
-<main>
-  <img id="img" alt="pair">
-</main>
-<div id="toast"></div>
-<footer>
-  <button id="prev">&#x27F5; Prev <kbd>&larr;</kbd></button>
-  <button id="left">Left better <kbd>1</kbd></button>
-  <button id="tie">Tie <kbd>2</kbd></button>
-  <button id="right">Right better <kbd>3</kbd></button>
-  <button id="next">Next <kbd>&rarr;</kbd> &#x27F6;</button>
-  <span id="hint"></span>
-</footer>
-<script>
-let records = [], i = 0, summarizeCmd = '';
-const $ = id => document.getElementById(id);
-async function load() {
-  const state = await (await fetch('/state')).json();
-  records = state.records;
-  summarizeCmd = state.summarize_cmd || summarizeCmd;
-  $('cmd').textContent = summarizeCmd;
-  const firstUn = records.findIndex(r => !r.verdict);
-  i = firstUn === -1 ? 0 : firstUn;
-  render();
-}
-function judgedCount() { return records.filter(r => r.verdict).length; }
-function render() {
-  if (!records.length) return;
-  const r = records[i];
-  $('img').src = '/pairs/' + encodeURIComponent(r.image) + '?v=' + i;
-  const judged = judgedCount();
-  const left = records.length - judged;
-  $('count').textContent =
-    'pair ' + (i + 1) + ' / ' + records.length +
-    '  ·  ' + judged + ' judged  ·  ' + left + ' left';
-  $('fill').style.width = (100 * judged / records.length) + '%';
-  $('pos').style.left =
-    (records.length > 1 ? (100 * i / (records.length - 1)) : 0) + '%';
-  const map = { left:'L', tie:'T', right:'R' };
-  for (const id of ['left','tie','right'])
-    $(id).classList.toggle('cur', r.verdict === map[id]);
-  const label = { L:'Left', R:'Right', T:'Tie' };
-  $('hint').textContent = r.verdict ? ('marked: ' + label[r.verdict]) : 'unjudged';
-  $('badge').style.display = records.every(x => x.verdict) ? 'flex' : 'none';
-}
-async function vote(v) {
-  const r = records[i];
-  r.verdict = v;
-  fetch('/verdict', { method:'POST', headers:{'Content-Type':'application/json'},
-                      body: JSON.stringify({ id: r.id, verdict: v }) });
-  flash(v);  // confirm the vote registered even when the count does not change
-  i = Math.min(i + 1, records.length - 1);  // advance to the next pair
-  render();
-}
-let toastTimer = null;
-function flash(v) {
-  const label = { L:'Left better', R:'Right better', T:'Tie' };
-  const t = $('toast');
-  t.textContent = '\\u2713 saved: ' + label[v];
-  t.classList.add('show');
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 700);
-}
-function move(d) { i = Math.max(0, Math.min(records.length - 1, i + d)); render(); }
-$('left').onclick  = () => vote('L');
-$('tie').onclick   = () => vote('T');
-$('right').onclick = () => vote('R');
-$('prev').onclick  = () => move(-1);
-$('next').onclick  = () => move(1);
-document.addEventListener('keydown', e => {
-  if (e.key === 'ArrowLeft') move(-1);        // navigate, do not vote
-  else if (e.key === 'ArrowRight') move(1);
-  else if (e.key === '1') vote('L');
-  else if (e.key === '2') vote('T');
-  else if (e.key === '3') vote('R');
-});
-load();
-</script>
-</body>
-</html>
-"""
+REVIEW_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Pose verify - blind A/B</title>
+<style>:root{color-scheme:dark}body{margin:0;font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;flex-direction:column;height:100vh}
+header{padding:8px 16px;display:flex;align-items:center;gap:16px;border-bottom:1px solid #333}#bar{flex:1;height:12px;background:#333;border-radius:6px;position:relative}
+#fill{height:100%;width:0%;background:#4caf50;transition:width .2s;border-radius:6px 0 0 6px}#pos{position:absolute;top:-3px;width:3px;height:18px;background:#fff;border-radius:2px;transform:translateX(-1px);transition:left .15s}
+#count{font-variant-numeric:tabular-nums;white-space:nowrap}#toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:#4caf50;color:#063;font-weight:600;padding:8px 16px;border-radius:8px;opacity:0;transition:opacity .12s;pointer-events:none}
+#toast.err{background:#d32f2f;color:#fff}#toast.show{opacity:.96}main{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:8px}
+img{max-width:100%;max-height:100%;object-fit:contain;border:1px solid #333}footer{padding:12px 16px;display:flex;gap:12px;align-items:center;justify-content:center;border-top:1px solid #333;flex-wrap:wrap}
+button{font-size:16px;padding:12px 20px;border:none;border-radius:8px;cursor:pointer;color:#fff}#prev,#next{background:#444}#left{background:#1565c0}#tie{background:#616161}#right{background:#6a1b9a}
+.cur{outline:3px solid #fff}kbd{background:#000;border:1px solid #555;border-radius:4px;padding:0 6px;font-size:12px}#hint{opacity:.65;font-size:13px;min-width:120px}
+#badge{display:none;gap:8px;align-items:center;color:#4caf50;font-size:13px;white-space:nowrap}#badge code{background:#000;color:#eee;padding:3px 8px;border-radius:5px}</style></head><body>
+<header><strong>Blind verify</strong><div id="bar"><div id="fill"></div><div id="pos"></div></div><span id="count">0 / 0</span><span id="badge">&#x2713; all judged &mdash; run <code id="cmd"></code></span></header>
+<main><img id="img" alt="pair"></main><div id="toast"></div>
+<footer><button id="prev">&#x27F5; Prev <kbd>&larr;</kbd></button><button id="left">Left better <kbd>1</kbd></button><button id="tie">Tie <kbd>2</kbd></button><button id="right">Right better <kbd>3</kbd></button><button id="next">Next <kbd>&rarr;</kbd> &#x27F6;</button><span id="hint"></span></footer>
+<script>let records=[],i=0,tt=null;const $=id=>document.getElementById(id);
+async function load(){const s=await(await fetch('/state')).json();records=s.records;$('cmd').textContent=s.summarize_cmd||'';const u=records.findIndex(r=>!r.verdict);i=u===-1?0:u;render();}
+function render(){if(!records.length)return;const r=records[i],j=records.filter(x=>x.verdict).length;$('img').src='/pairs/'+encodeURIComponent(r.image)+'?v='+i;
+  $('count').textContent=`pair ${i+1} / ${records.length} · ${j} judged · ${records.length-j} left`;$('fill').style.width=(100*j/records.length)+'%';$('pos').style.left=(records.length>1?100*i/(records.length-1):0)+'%';
+  const m={left:'L',tie:'T',right:'R'},lbl={L:'Left',R:'Right',T:'Tie'};for(const id of ['left','tie','right'])$(id).classList.toggle('cur',r.verdict===m[id]);
+  $('hint').textContent=r.verdict?'marked: '+lbl[r.verdict]:'unjudged';$('badge').style.display=records.every(x=>x.verdict)?'flex':'none';}
+function flash(msg,err=false){const t=$('toast');t.textContent=msg;t.classList.toggle('err',err);t.classList.add('show');if(tt)clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('show'),err?1800:700);}
+async function vote(v){const r=records[i],lbl={L:'Left better',R:'Right better',T:'Tie'};
+  try{const res=await fetch('/verdict',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id,verdict:v})});
+    if(!res.ok)throw new Error('HTTP '+res.status);r.verdict=v;flash('\\u2713 saved: '+lbl[v]);i=Math.min(i+1,records.length-1);render();}catch(e){flash('Save failed: '+e.message,true);}}
+const move=d=>{i=Math.max(0,Math.min(records.length-1,i+d));render();};
+$('left').onclick=()=>vote('L');$('tie').onclick=()=>vote('T');$('right').onclick=()=>vote('R');$('prev').onclick=()=>move(-1);$('next').onclick=()=>move(1);
+document.addEventListener('keydown',e=>{const km={ArrowLeft:()=>move(-1),ArrowRight:()=>move(1),'1':()=>vote('L'),'2':()=>vote('T'),'3':()=>vote('R')};if(km[e.key])km[e.key]();});load();</script></body></html>"""
 
 
 class ReviewState:
-    """Shared, lock-guarded state for the review server (records + CSV path)."""
+    """Thread-safe shared state for the review server."""
 
     def __init__(
         self, csv_path: Path, pairs_dir: Path, records: List[Dict[str, Any]], cmd: str
     ) -> None:
-        self.csv_path = csv_path
-        self.pairs_dir = pairs_dir.resolve()
-        self.records = records
-        self.summarize_cmd = cmd
+        self.csv_path, self.pairs_dir = csv_path, pairs_dir.resolve()
+        self.records, self.summarize_cmd = records, cmd
         self.lock = threading.Lock()
 
     def state_json(self) -> bytes:
-        """Blind client payload: only id/image/verdict (never ``left_is_a``)."""
-        records = [
+        recs = [
             {
                 "id": r.get("id"),
                 "image": r.get("image"),
@@ -325,11 +203,11 @@ class ReviewState:
             }
             for r in self.records
         ]
-        payload = {"records": records, "summarize_cmd": self.summarize_cmd}
-        return json.dumps(payload).encode("utf-8")
+        return json.dumps(
+            {"records": recs, "summarize_cmd": self.summarize_cmd}
+        ).encode()
 
     def save_verdict(self, frame_id: Any, verdict: str) -> bool:
-        """Update one verdict and persist the whole CSV. Thread-safe."""
         with self.lock:
             if not set_verdict(self.records, frame_id, verdict):
                 return False
@@ -338,153 +216,131 @@ class ReviewState:
 
 
 class _ReviewHandler(BaseHTTPRequestHandler):
-    """Serves the review UI, the pair images, and verdict writes."""
-
     def __init__(self, *args: Any, state: ReviewState, **kwargs: Any) -> None:
         self.state = state
         super().__init__(*args, **kwargs)
 
-    def log_message(self, *args: Any) -> None:  # noqa: D102 -- silence stdlib logging
+    def log_message(self, *args: Any) -> None:
         pass
 
-    def _send(self, code: int, body: bytes, content_type: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802 -- stdlib handler name
+    def do_GET(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
         if path in ("/", "/index.html"):
-            self._send(200, REVIEW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, REVIEW_HTML.encode(), "text/html; charset=utf-8")
         elif path == "/state":
             self._send(200, self.state.state_json(), "application/json")
         elif path.startswith("/pairs/"):
-            self._serve_image(Path(path).name)
+            tgt = (self.state.pairs_dir / Path(path).name).resolve()
+            ok = self.state.pairs_dir in tgt.parents and tgt.is_file()
+            self._send(
+                200 if ok else 404,
+                tgt.read_bytes() if ok else b"not found",
+                "image/png" if ok else "text/plain",
+            )
         else:
             self._send(404, b"not found", "text/plain")
 
-    def _serve_image(self, name: str) -> None:
-        target = (self.state.pairs_dir / name).resolve()
-        if self.state.pairs_dir not in target.parents or not target.is_file():
-            self._send(404, b"not found", "text/plain")
-            return
-        self._send(200, target.read_bytes(), "image/png")
-
-    def do_POST(self) -> None:  # noqa: N802 -- stdlib handler name
+    def do_POST(self) -> None:  # noqa: N802
         if unquote(urlparse(self.path).path) != "/verdict":
             self._send(404, b"not found", "text/plain")
             return
-        length = int(self.headers.get("Content-Length", 0))
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            ok = self.state.save_verdict(payload.get("id"), payload.get("verdict", ""))
+            data = json.loads(
+                self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}"
+            )
+            ok = self.state.save_verdict(data.get("id"), data.get("verdict", ""))
         except (ValueError, KeyError):
             ok = False
         self._send(
-            200 if ok else 400,
-            json.dumps({"ok": ok}).encode("utf-8"),
-            "application/json",
+            200 if ok else 400, json.dumps({"ok": ok}).encode(), "application/json"
         )
 
 
 def run_review_server(
     out_dir: Path, name_a: str, name_b: str, port: int, open_browser: bool = True
 ) -> None:
-    """Serve the blind review UI from ``out_dir`` until interrupted (Ctrl+C)."""
+    """Serve the blind review UI from ``out_dir`` until interrupted."""
     csv_path = out_dir / "verdicts.csv"
     if not csv_path.is_file():
-        raise FileNotFoundError(
-            f"{csv_path} not found -- run 'verify build' first to create the set."
-        )
-    with csv_path.open(encoding="utf-8") as handle:
-        records = list(csv.DictReader(handle))
-    summarize_cmd = (
-        f"python -m pose_training.verify summarize "
-        f"--name-a {name_a} --name-b {name_b}"
+        raise FileNotFoundError(f"{csv_path} not found -- run 'verify build' first.")
+    with csv_path.open(encoding="utf-8") as fh:
+        records = list(csv.DictReader(fh))
+    cmd = (
+        f"python -m pose_training.verify summarize --name-a {name_a} --name-b {name_b}"
     )
-    state = ReviewState(csv_path, out_dir / "pairs", records, summarize_cmd)
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", port), partial(_ReviewHandler, state=state)
+    srv = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        partial(
+            _ReviewHandler, state=ReviewState(csv_path, out_dir / "pairs", records, cmd)
+        ),
     )
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
-    judged = sum(1 for r in records if str(r.get("verdict", "")).strip())
-    print(f"Review {len(records)} pairs at {url} ({judged} already judged).")
-    print("Click or press 1/Left, 2/Tie, 3/Right. Verdicts auto-save. Ctrl+C to stop.")
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    judged = sum(bool(str(r.get("verdict", "")).strip()) for r in records)
+    print(f"Review {len(records)} pairs at {url} ({judged} judged). Ctrl+C to stop.")
     if open_browser:
         threading.Thread(target=lambda: webbrowser.open(url), daemon=True).start()
     try:
-        server.serve_forever()
+        srv.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped. Verdicts saved to", csv_path)
     finally:
-        server.server_close()
+        srv.server_close()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Blind A/B human-verify harness.")
-    sub = parser.add_subparsers(dest="command", required=True)
-    build = sub.add_parser("build", help="Render blind A/B pairs + verdicts.csv.")
-    build.add_argument("--weights-a", required=True, type=str)
-    build.add_argument("--weights-b", required=True, type=str)
-    build.add_argument("--name-a", default="model_a", type=str)
-    build.add_argument("--name-b", default="model_b", type=str)
-    build.add_argument("--manifest", default=str(DEFAULT_MANIFEST), type=str)
-    build.add_argument("--out-dir", default=str(DEFAULT_OUT), type=str)
-    build.add_argument("--n", default=150, type=int)
-    build.add_argument("--seed", default=0, type=int)
-    build.add_argument("--device", default="0", type=str)
-    review = sub.add_parser("review", help="Click through pairs in the browser.")
-    review.add_argument("--out-dir", default=str(DEFAULT_OUT), type=str)
-    review.add_argument("--name-a", default="model_a", type=str)
-    review.add_argument("--name-b", default="model_b", type=str)
-    review.add_argument("--port", default=8000, type=int)
-    review.add_argument(
-        "--no-open", action="store_true", help="Do not auto-open browser."
-    )
-    summ = sub.add_parser("summarize", help="Tally a filled-in verdicts.csv.")
-    summ.add_argument("--csv", default=str(DEFAULT_OUT / "verdicts.csv"), type=str)
-    summ.add_argument("--name-a", default="model_a", type=str)
-    summ.add_argument("--name-b", default="model_b", type=str)
-    return parser
+    p = argparse.ArgumentParser(description="Blind A/B human-verify harness.")
+    sub = p.add_subparsers(dest="command", required=True)
+    b = sub.add_parser("build", help="Render blind A/B pairs + verdicts.csv.")
+    b.add_argument("--weights-a", required=True, type=str)
+    b.add_argument("--weights-b", required=True, type=str)
+    b.add_argument("--manifest", default=str(DEFAULT_MANIFEST), type=str)
+    b.add_argument("--split", default="test", type=str)
+    b.add_argument("--n", default=150, type=int)
+    b.add_argument("--seed", default=0, type=int)
+    b.add_argument("--device", default="0", type=str)
+    rv = sub.add_parser("review", help="Click through pairs in the browser.")
+    rv.add_argument("--port", default=8000, type=int)
+    rv.add_argument("--no-open", action="store_true")
+    sm = sub.add_parser("summarize", help="Tally a filled-in verdicts.csv.")
+    sm.add_argument("--csv", default=str(DEFAULT_OUT / "verdicts.csv"), type=str)
+    for sp in (b, rv):
+        sp.add_argument("--out-dir", default=str(DEFAULT_OUT), type=str)
+    for sp in (b, rv, sm):
+        sp.add_argument("--name-a", default="model_a", type=str)
+        sp.add_argument("--name-b", default="model_b", type=str)
+    return p
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    if args.command == "build":
-        with open(args.manifest, encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle))
-        csv_path = build_verify_set(
-            args.weights_a,
-            args.weights_b,
+    a = build_arg_parser().parse_args()
+    if a.command == "build":
+        with open(a.manifest, encoding="utf-8") as fh:
+            rows = filter_rows_by_split(list(csv.DictReader(fh)), a.split)
+        csv_p = build_verify_set(
+            a.weights_a,
+            a.weights_b,
             rows,
-            Path(args.out_dir),
-            args.n,
-            args.seed,
-            device=args.device,
+            Path(a.out_dir),
+            a.n,
+            a.seed,
+            device=a.device,
         )
-        print(f"Wrote {csv_path}. Open {Path(args.out_dir) / 'pairs'} and fill the")
-        print("'verdict' column with L (left better), R (right better), or T (tie).")
         print(
-            f"Then: python -m pose_training.verify summarize --csv {csv_path} "
-            f"--name-a {args.name_a} --name-b {args.name_b}"
+            f"Wrote {csv_p}. Run: python -m pose_training.verify review --out-dir {a.out_dir}"
         )
-    elif args.command == "review":
-        run_review_server(
-            Path(args.out_dir),
-            args.name_a,
-            args.name_b,
-            args.port,
-            open_browser=not args.no_open,
-        )
+    elif a.command == "review":
+        run_review_server(Path(a.out_dir), a.name_a, a.name_b, a.port, not a.no_open)
     else:
-        with open(args.csv, encoding="utf-8") as handle:
-            records = list(csv.DictReader(handle))
-        result = tally(records, args.name_a, args.name_b)
-        print("Verify tally:")
-        for key, value in result.items():
-            print(f"  {key}: {value}")
+        with open(a.csv, encoding="utf-8") as fh:
+            res = tally(list(csv.DictReader(fh)), a.name_a, a.name_b)
+        print("Verify tally:\n" + "\n".join(f"  {k}: {v}" for k, v in res.items()))
 
 
 if __name__ == "__main__":

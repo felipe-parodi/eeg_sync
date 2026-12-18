@@ -49,10 +49,11 @@ print(f"Video time {video_time}s = EEG time {eeg_time}s")
 ```python
 import pandas as pd
 
-# Load EEG data
+# Load EEG data (OpenBCI .txt has % comment header lines followed by column names)
 eeg_data = pd.read_csv('EEG_B_OpenBCI-RAW-YYYY-MM-DD_HH-MM-SS.txt',
-                       skiprows=5,  # Skip header lines
-                       comment='%')
+                       comment='%',
+                       index_col=False)
+eeg_data.columns = eeg_data.columns.str.strip()
 
 # EEG is sampled at 250 Hz (250 samples per second)
 sample_rate = 250
@@ -71,11 +72,11 @@ print(f"Extracted {len(eeg_segment)} EEG samples (4 seconds @ 250 Hz)")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Get just the EEG channels (first 8 columns)
-eeg_channels = eeg_segment.iloc[:, :8]
+# Get just the 8 EEG channels (col 0 is Sample Index; EXG Channels 0-7 are cols 1..8)
+eeg_channels = eeg_segment[[f'EXG Channel {i}' for i in range(8)]]
 
-# Create time axis
-time_axis = np.arange(len(eeg_channels)) / sample_rate + (eeg_time - 2)
+# Create time axis aligned to start_sample
+time_axis = (start_sample + np.arange(len(eeg_channels))) / sample_rate
 
 # Plot all 8 channels
 fig, axes = plt.subplots(8, 1, figsize=(12, 10), sharex=True)

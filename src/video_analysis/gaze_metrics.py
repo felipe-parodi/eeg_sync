@@ -1,17 +1,11 @@
-"""Per-block gaze metrics: gaze categories and convergence.
-
-Computes gaze category proportions and gaze convergence scores
-for parent-child dyads, then generates per-block comparison plots.
-"""
+"""Per-block gaze metrics: gaze categories and convergence."""
 
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
@@ -28,41 +22,80 @@ from gaze_analysis.gaze_categories import (
 )
 from gaze_analysis.head_bbox import extract_head_bboxes
 from gaze_analysis.synchrony import compute_gaze_convergence
-
-# ---------------------------------------------------------------------------
-# Nature journal style
-# ---------------------------------------------------------------------------
-
-plt.rcParams.update(
-    {
-        "font.size": 12,
-        "axes.labelsize": 14,
-        "axes.titlesize": 14,
-        "xtick.labelsize": 11,
-        "ytick.labelsize": 11,
-        "legend.fontsize": 11,
-        "figure.dpi": 300,
-        "savefig.dpi": 300,
-        "savefig.bbox": "tight",
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-    }
+from video_analysis._common import (
+    BLOCK_COLORS,
+    JOURNAL_STYLE,
+    build_cli_parser,
+    plot_block_boxplot_and_timeseries,
+    save_figure,
+    slice_time,
+    write_csv_or_empty,
+    write_json,
 )
 
-# Colorblind-safe block colors (match pose_metrics)
-BLOCK_COLORS = {
-    "grocery": "#2196F3",
-    "synchrony": "#4CAF50",
-    "storybook": "#FF9800",
-}
-
-# Gaze category colors
 CATEGORY_ORDER = CATEGORIES
+CATEGORIES_TABLE_COLUMNS = ["frame_idx", "timestamp_s", "gaze_category", "block"]
+CONVERGENCE_TABLE_COLUMNS = [
+    "frame_idx",
+    "gaze_convergence_score",
+    "block",
+    "timestamp_s",
+]
 
 
-# ---------------------------------------------------------------------------
-# Metric computation
-# ---------------------------------------------------------------------------
+def _index_heatmaps(
+    hm_keys: List[str],
+) -> Tuple[Dict[str, int], Dict[int, List[Tuple[int, str]]]]:
+    hm_idx: Dict[str, int] = {}
+    by_f: Dict[int, List[Tuple[int, str]]] = {}
+    for i, raw in enumerate(hm_keys):
+        k = str(raw)
+        hm_idx[k] = i
+        by_f.setdefault(int(k.split("_t")[0][1:]), []).append((i, k))
+    return hm_idx, by_f
+
+
+def _chance_convergence(
+    heatmaps: np.ndarray,
+    hm_keys_or_index: List[str] | Mapping[str, int],
+    block_frames: set,
+    parent_id: int,
+    child_id: int,
+    shift_rows: Optional[int] = None,
+    max_shifts: int = 5,
+) -> Optional[float]:
+    idx = (
+        hm_keys_or_index
+        if isinstance(hm_keys_or_index, Mapping)
+        else {str(k): i for i, k in enumerate(hm_keys_or_index)}
+    )
+    frames = sorted(
+        f
+        for f in block_frames
+        if f"f{f:06d}_t{parent_id}" in idx and f"f{f:06d}_t{child_id}" in idx
+    )
+    n = len(frames)
+    if n < 2:
+        return None
+    if shift_rows and shift_rows > 0:
+        lo = shift_rows % n or n // 2
+        hi = max(lo, n - lo)
+        raw = (
+            np.linspace(lo, hi, max_shifts).round().astype(int)
+            if hi > lo
+            else np.array([lo])
+        )
+        shifts = sorted({int(s) for s in raw if 0 < s < n})
+    else:
+        shifts = [max(1, n // 2)]
+    p_maps = [heatmaps[idx[f"f{f:06d}_t{parent_id}"]] for f in frames]
+    c_maps = [heatmaps[idx[f"f{f:06d}_t{child_id}"]] for f in frames]
+    vals = [
+        heatmap_overlap(p_maps[i], c_maps[(i + s) % n])
+        for s in shifts
+        for i in range(n)
+    ]
+    return float(np.mean(vals)) if vals else None
 
 
 def compute_per_block_gaze_metrics(
@@ -77,432 +110,224 @@ def compute_per_block_gaze_metrics(
     image_width: int = 854,
     image_height: int = 480,
 ) -> Dict[str, Any]:
-    """Compute gaze categories and convergence per block.
+    """Compute gaze categories and convergence per block."""
+    all_cat, all_conv, block_stats = [], [], []
+    heads = extract_head_bboxes(pose_df, tracks_df, image_width, image_height)
+    hm_idx, hm_by_f = _index_heatmaps(hm_keys) if heatmaps.size > 0 else ({}, {})
 
-    Args:
-        gaze_df: Gaze CSV DataFrame (gaze_heatmap.csv schema).
-        pose_df: Pose DataFrame for head bbox extraction.
-        tracks_df: Tracks DataFrame for head bbox fallback.
-        heatmaps: Raw heatmap array [N, 64, 64] from npz.
-        hm_keys: Heatmap keys matching heatmap indices.
-        blocks: Session block definitions.
-        parent_id: Parent track ID.
-        child_id: Child track ID.
-        image_width: Frame width in pixels.
-        image_height: Frame height in pixels.
-
-    Returns:
-        Dict with keys: categories_df, convergence_df, block_stats.
-    """
-    all_categories: List[pd.DataFrame] = []
-    all_convergence: List[pd.DataFrame] = []
-    block_stats: List[Dict[str, Any]] = []
-
-    # Extract head bboxes once for all frames
-    head_bboxes_df = extract_head_bboxes(pose_df, tracks_df, image_width, image_height)
-
-    for block in blocks:
-        # Filter gaze data to block
-        block_gaze = gaze_df[
-            (gaze_df["timestamp_s"] >= block.start_s)
-            & (gaze_df["timestamp_s"] <= block.end_s)
-        ].copy()
-
-        if block_gaze.empty:
+    for blk in blocks:
+        bg = slice_time(gaze_df, blk.start_s, blk.end_s).copy()
+        if bg.empty:
             continue
-
-        # Filter head bboxes to block frames
-        block_frames = set(block_gaze["frame_idx"].unique())
-        block_heads = head_bboxes_df[
-            head_bboxes_df["frame_idx"].isin(block_frames)
-        ].copy()
-
-        # Gaze categories from gaze points vs the other person's boxes.
+        bf = {int(f) for f in bg["frame_idx"].unique()}
+        bh = heads[heads["frame_idx"].isin(bf)].copy()
+        bt = tracks_df[tracks_df["frame_idx"].isin(bf)]
         frames = build_frame_table(
-            block_gaze,
-            block_heads,
-            tracks_df[tracks_df["frame_idx"].isin(block_frames)],
-            (image_width, image_height),
-            parent_id,
-            child_id,
+            bg, bh, bt, (image_width, image_height), parent_id, child_id
         )
         cat_df = gaze_categories(frames) if not frames.empty else pd.DataFrame()
         if not cat_df.empty:
-            cat_df["block"] = block.name
-            all_categories.append(cat_df)
+            all_cat.append(cat_df.assign(block=blk.name))
 
-        # Gaze convergence (from heatmaps)
+        conv_df = pd.DataFrame()
         if heatmaps.size > 0:
-            # Filter heatmap keys to block frames
-            block_hm_indices = []
-            block_hm_keys = []
-            for i, key in enumerate(hm_keys):
-                frame_idx = int(key.split("_t")[0][1:])
-                if frame_idx in block_frames:
-                    block_hm_indices.append(i)
-                    block_hm_keys.append(key)
-
-            if block_hm_indices:
-                block_heatmaps = heatmaps[block_hm_indices]
+            picked = [item for f in sorted(bf) for item in hm_by_f.get(f, ())]
+            if picked:
+                hms = heatmaps[[i for i, _ in picked]]
                 conv_df = compute_gaze_convergence(
-                    block_heatmaps, block_hm_keys, parent_id, child_id
+                    hms, [k for _, k in picked], parent_id, child_id
                 )
                 if not conv_df.empty:
-                    conv_df["block"] = block.name
-                    # Add timestamp_s from gaze_df
-                    ts_lookup = dict(
-                        zip(
-                            block_gaze["frame_idx"].values,
-                            block_gaze["timestamp_s"].values,
-                        )
+                    tmap = dict(
+                        zip(bg["frame_idx"].to_numpy(), bg["timestamp_s"].to_numpy())
                     )
-                    conv_df["timestamp_s"] = conv_df["frame_idx"].map(ts_lookup)
-                    all_convergence.append(conv_df)
+                    conv_df = conv_df.assign(
+                        block=blk.name, timestamp_s=conv_df["frame_idx"].map(tmap)
+                    )
+                    all_conv.append(conv_df)
 
-        # Per-block summary
-        stats: Dict[str, Any] = {"block": block.name}
+        st: Dict[str, Any] = {"block": blk.name}
+        sh = chance_shift_rows(frames) if not frames.empty else 0
         if not cat_df.empty:
-            stats["n_frames"] = len(cat_df)
-            stats.update(category_shares(cat_df["gaze_category"]))
-            # Chance level: the same block with the child's gaze shifted in
-            # time, so only seating positions and box sizes remain.
-            shift = chance_shift_rows(frames)
-            if shift > 0:  # blocks under 40 s get no chance level
-                for key, value in chance_shares(frames, shift).items():
-                    stats[key.replace("_pct", "_chance_pct")] = value
-        if all_convergence and all_convergence[-1]["block"].iloc[0] == block.name:
-            conv_vals = all_convergence[-1]["gaze_convergence_score"]
-            stats["convergence_mean"] = float(conv_vals.mean())
-            stats["convergence_std"] = float(conv_vals.std())
-            stats["convergence_n_frames"] = len(conv_vals)
-            if chance_shift_rows(frames) > 0:
-                stats["convergence_chance"] = _chance_convergence(
-                    heatmaps, hm_keys, block_frames, parent_id, child_id
+            st.update(n_frames=len(cat_df), **category_shares(cat_df["gaze_category"]))
+            if sh > 0:
+                st.update(
+                    {
+                        k.replace("_pct", "_chance_pct"): v
+                        for k, v in chance_shares(frames, sh).items()
+                    }
                 )
-        block_stats.append(stats)
-
-    categories_df = (
-        pd.concat(all_categories, ignore_index=True)
-        if all_categories
-        else pd.DataFrame()
-    )
-    convergence_df = (
-        pd.concat(all_convergence, ignore_index=True)
-        if all_convergence
-        else pd.DataFrame()
-    )
+        if not conv_df.empty:
+            vals = conv_df["gaze_convergence_score"]
+            sv = float(vals.std()) if len(vals) > 1 else None
+            st["convergence_mean"] = float(vals.mean())
+            st["convergence_std"] = sv if sv is not None and np.isfinite(sv) else None
+            st["convergence_n_frames"] = len(vals)
+            if sh > 0:
+                st["convergence_chance"] = _chance_convergence(
+                    heatmaps, hm_idx, bf, parent_id, child_id, shift_rows=sh
+                )
+        block_stats.append(st)
 
     return {
-        "categories_df": categories_df,
-        "convergence_df": convergence_df,
+        "categories_df": (
+            pd.concat(all_cat, ignore_index=True) if all_cat else pd.DataFrame()
+        ),
+        "convergence_df": (
+            pd.concat(all_conv, ignore_index=True) if all_conv else pd.DataFrame()
+        ),
         "block_stats": block_stats,
     }
 
 
-def _chance_convergence(
-    heatmaps: np.ndarray,
-    hm_keys: List[str],
-    block_frames: set,
-    parent_id: int,
-    child_id: int,
-    shift_frac: float = 0.5,
-) -> Optional[float]:
-    """Mean heatmap overlap when the child's maps are shifted in time.
-
-    Args:
-        heatmaps: All heatmaps.
-        hm_keys: Keys ``f{frame}_t{track}`` matching ``heatmaps``.
-        block_frames: Frames in this block.
-        parent_id: Parent track ID.
-        child_id: Child track ID.
-        shift_frac: Shift as a fraction of the block's paired frames.
-
-    Returns:
-        Mean overlap at chance, or None without paired frames.
-    """
-    index = {k: i for i, k in enumerate(hm_keys)}
-    frames = sorted(
-        f
-        for f in block_frames
-        if f"f{f:06d}_t{parent_id}" in index and f"f{f:06d}_t{child_id}" in index
-    )
-    if len(frames) < 2:
-        return None
-    shift = max(1, int(len(frames) * shift_frac))
-    vals = [
-        heatmap_overlap(
-            heatmaps[index[f"f{f:06d}_t{parent_id}"]],
-            heatmaps[index[f"f{frames[(i + shift) % len(frames)]:06d}_t{child_id}"]],
-        )
-        for i, f in enumerate(frames)
-    ]
-    return float(np.mean(vals))
-
-
-# ---------------------------------------------------------------------------
-# Plotting
-# ---------------------------------------------------------------------------
-
-
 def plot_gaze_categories_per_block(
-    categories_df: pd.DataFrame,
-    blocks: List[SessionBlock],
-    output_path: Path,
+    categories_df: pd.DataFrame, blocks: List[SessionBlock], output_path: Path
 ) -> None:
-    """Figure 3: Gaze categories — stacked bar chart per block.
-
-    Args:
-        categories_df: Per-frame gaze categories with 'block' column.
-        blocks: Session block definitions.
-        output_path: Base path for output (without extension).
-    """
-    block_names = [b.name for b in blocks if b.name in categories_df["block"].unique()]
-    if not block_names:
+    """Figure 3: Gaze categories — stacked bar chart per block."""
+    names = [b.name for b in blocks if b.name in categories_df["block"].unique()]
+    if not names:
         return
+    import matplotlib
 
-    fig, ax = plt.subplots(1, 1, figsize=(6, 5))
-    x = np.arange(len(block_names))
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-    # Compute proportions per block
-    bottom = np.zeros(len(block_names))
-    for cat in CATEGORY_ORDER:
-        proportions = []
-        for name in block_names:
-            block_data = categories_df[categories_df["block"] == name]
-            total = len(block_data)
-            count = len(block_data[block_data["gaze_category"] == cat])
-            proportions.append(count / total if total > 0 else 0)
-        proportions = np.array(proportions)
-
-        ax.bar(
-            x,
-            proportions,
-            bottom=bottom,
-            color=CATEGORY_COLORS[cat],
-            alpha=0.85,
-            label=cat.replace("_", " ").title(),
-            edgecolor="white",
-            linewidth=0.5,
+    with plt.rc_context(JOURNAL_STYLE):
+        fig, ax = plt.subplots(1, 1, figsize=(6, 5))
+        x, bottom = np.arange(len(names)), np.zeros(len(names))
+        for cat in CATEGORY_ORDER:
+            props = np.array(
+                [
+                    (
+                        (categories_df["gaze_category"] == cat)
+                        & (categories_df["block"] == n)
+                    ).sum()
+                    / max(1, (categories_df["block"] == n).sum())
+                    for n in names
+                ],
+                dtype=float,
+            )
+            lbl = cat.replace("_", " ").title()
+            ax.bar(
+                x,
+                props,
+                bottom=bottom,
+                color=CATEGORY_COLORS[cat],
+                alpha=0.85,
+                label=lbl,
+                edgecolor="white",
+                linewidth=0.5,
+            )
+            bottom += props
+        ax.set_xticks(x)
+        ax.set_xticklabels([n.capitalize() for n in names])
+        ax.set(ylabel="Proportion", ylim=(0, 1))
+        ax.legend(loc="lower right", fontsize=9, framealpha=0.9)
+        fig.suptitle(
+            "Gaze Category Proportions by Interaction Context",
+            fontsize=14,
+            fontweight="bold",
+            y=1.02,
         )
-        bottom += proportions
-
-    ax.set_xticks(x)
-    ax.set_xticklabels([n.capitalize() for n in block_names])
-    ax.set_ylabel("Proportion")
-    ax.set_ylim(0, 1)
-    ax.legend(
-        loc="lower right",
-        fontsize=9,
-        framealpha=0.9,
-    )
-
-    fig.suptitle(
-        "Gaze Category Proportions by Interaction Context",
-        fontsize=14,
-        fontweight="bold",
-        y=1.02,
-    )
-    fig.tight_layout()
-    fig.savefig(str(output_path) + ".png", dpi=300, bbox_inches="tight")
-    fig.savefig(str(output_path) + ".svg", bbox_inches="tight")
-    plt.close(fig)
-    print(f"[gaze-metrics] saved {output_path}.png/.svg")
+        fig.tight_layout()
+        save_figure(fig, output_path, "gaze-metrics")
 
 
 def plot_gaze_convergence_per_block(
-    convergence_df: pd.DataFrame,
-    blocks: List[SessionBlock],
-    output_path: Path,
+    convergence_df: pd.DataFrame, blocks: List[SessionBlock], output_path: Path
 ) -> None:
-    """Figure 4: Gaze convergence — boxplot + per-block time series.
-
-    Args:
-        convergence_df: Per-frame convergence with 'block' column.
-        blocks: Session block definitions.
-        output_path: Base path for output (without extension).
-    """
-    block_names = [b.name for b in blocks if b.name in convergence_df["block"].unique()]
-    n_blocks = len(block_names)
-    if n_blocks == 0:
-        return
-
-    fig, axes = plt.subplots(
-        1,
-        n_blocks + 1,
-        figsize=(4 + 3.5 * n_blocks, 4),
-        gridspec_kw={"width_ratios": [1.2] + [1] * n_blocks},
-    )
-
-    # Left panel: boxplot comparison
-    ax_box = axes[0]
-    box_data = [
-        convergence_df[convergence_df["block"] == name]["gaze_convergence_score"].values
-        for name in block_names
-    ]
-    colors = [BLOCK_COLORS.get(name, "#999") for name in block_names]
-    bp = ax_box.boxplot(
-        box_data, tick_labels=block_names, patch_artist=True, widths=0.6
-    )
-    for patch, color in zip(bp["boxes"], colors):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.6)
-    ax_box.set_ylabel("Gaze convergence\n(cosine similarity)")
-    ax_box.set_title("Per-block comparison")
-    ax_box.set_ylim(0, 1)
-
-    # Right panels: per-block time series
-    for i, name in enumerate(block_names):
-        ax = axes[i + 1]
-        block_data = convergence_df[convergence_df["block"] == name].sort_values(
-            "timestamp_s"
-        )
-        color = BLOCK_COLORS.get(name, "#999")
-
-        block_start = blocks[[b.name for b in blocks].index(name)].start_s
-        t_rel = block_data["timestamp_s"] - block_start
-
-        ax.plot(
-            t_rel,
-            block_data["gaze_convergence_score"],
-            color=color,
-            alpha=0.3,
-            linewidth=0.5,
-        )
-        # Rolling mean
-        window = min(30, len(block_data) // 4) if len(block_data) > 10 else 1
-        if window > 1:
-            rolling = (
-                block_data["gaze_convergence_score"].rolling(window, center=True).mean()
-            )
-            ax.plot(t_rel, rolling, color=color, linewidth=1.5)
-        ax.set_ylim(0, 1)
-        ax.set_xlabel("Time in block (s)")
-        ax.set_title(name.capitalize())
-        if i > 0:
-            ax.set_yticklabels([])
-
-    fig.suptitle(
+    """Figure 4: Gaze convergence — boxplot + per-block time series."""
+    plot_block_boxplot_and_timeseries(
+        convergence_df,
+        blocks,
+        "gaze_convergence_score",
+        "Gaze convergence\n(heatmap overlap)",
         "Parent-Child Gaze Convergence",
-        fontsize=14,
-        fontweight="bold",
-        y=1.02,
+        output_path,
+        "gaze-metrics",
+        ylim=(0.0, 1.0),
+        rolling_s=6.0,
     )
-    fig.tight_layout()
-    fig.savefig(str(output_path) + ".png", dpi=300, bbox_inches="tight")
-    fig.savefig(str(output_path) + ".svg", bbox_inches="tight")
-    plt.close(fig)
-    print(f"[gaze-metrics] saved {output_path}.png/.svg")
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
+def save_gaze_outputs(
+    camera_dir: Path, results: Dict[str, Any], blocks: List[SessionBlock]
+) -> None:
+    """Write gaze CSVs, summary JSON, and plots, cleaning stale files when empty."""
+    cdir = Path(camera_dir)
+    cat_df, conv_df = results["categories_df"], results["convergence_df"]
+    write_csv_or_empty(
+        cat_df, cdir / "gaze_metrics_categories.csv", CATEGORIES_TABLE_COLUMNS
+    )
+    write_csv_or_empty(
+        conv_df, cdir / "gaze_metrics_convergence.csv", CONVERGENCE_TABLE_COLUMNS
+    )
+    write_json(cdir / "gaze_metrics_summary.json", results["block_stats"])
+    for df, stem, fn in (
+        (cat_df, "gaze_categories", plot_gaze_categories_per_block),
+        (conv_df, "gaze_convergence", plot_gaze_convergence_per_block),
+    ):
+        if not df.empty:
+            fn(df, blocks, cdir / stem)
+        else:
+            for suf in (".png", ".svg"):
+                (cdir / f"{stem}{suf}").unlink(missing_ok=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="video-gaze-metrics",
-        description="Compute per-block gaze categories and convergence.",
+    specs = [
+        ("--camera-dir", str),
+        ("--session-config", str),
+        ("--camera-id", "camera_a", str),
+        ("--gaze-csv", "gaze_heatmap.csv", str),
+        ("--gaze-npz", "gaze_heatmaps.npz", str),
+        ("--pose-input", "pose_3d_smooth.csv", str),
+        ("--tracks-input", "tracks_2d_smooth.csv", str),
+    ]
+    return build_cli_parser(
+        "video-gaze-metrics", "Compute per-block gaze metrics.", specs
     )
-    parser.add_argument("--camera-dir", required=True, type=str)
-    parser.add_argument("--session-config", required=True, type=str)
-    parser.add_argument("--camera-id", default="camera_a", type=str)
-    parser.add_argument("--gaze-csv", default="gaze_heatmap.csv", type=str)
-    parser.add_argument("--gaze-npz", default="gaze_heatmaps.npz", type=str)
-    parser.add_argument("--pose-input", default="pose_3d_filtered_5hz.csv", type=str)
-    parser.add_argument(
-        "--tracks-input", default="tracks_2d_filtered_5hz.csv", type=str
-    )
-    return parser
 
 
 def main() -> None:
     """CLI entry point."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
-
-    camera_dir = Path(args.camera_dir)
-    config = load_session_config(args.session_config)
-    mapping = config.get_camera_mapping(args.camera_id)
-    blocks = config.blocks_for_camera(args.camera_id)
-
-    # Load data
-    gaze_df = pd.read_csv(camera_dir / args.gaze_csv)
-    pose_df = pd.read_csv(camera_dir / args.pose_input)
-    tracks_df = pd.read_csv(camera_dir / args.tracks_input)
-    print(f"[gaze-metrics] loaded {len(gaze_df)} gaze rows")
-
-    # Load heatmaps
-    npz_path = camera_dir / args.gaze_npz
-    if npz_path.exists():
-        npz_data = np.load(npz_path)
-        heatmaps = npz_data["heatmaps"]
-        hm_keys = list(npz_data["keys"])
-        print(f"[gaze-metrics] loaded {len(heatmaps)} heatmaps")
+    a = build_arg_parser().parse_args()
+    cdir = Path(a.camera_dir)
+    cfg = load_session_config(a.session_config)
+    mp, blocks = cfg.get_camera_mapping(a.camera_id), cfg.blocks_for_camera(a.camera_id)
+    npz = cdir / a.gaze_npz
+    if npz.exists():
+        data = np.load(npz)
+        heatmaps, hm_keys = data["heatmaps"], list(data["keys"])
     else:
-        heatmaps = np.array([])
-        hm_keys = []
-
-    image_width, image_height = frame_image_size(
-        camera_dir, (config.image_width, config.image_height)
-    )
-    results = compute_per_block_gaze_metrics(
-        gaze_df,
-        pose_df,
-        tracks_df,
+        heatmaps, hm_keys = np.array([]), []
+    w, h = frame_image_size(cdir, (cfg.image_width, cfg.image_height))
+    res = compute_per_block_gaze_metrics(
+        pd.read_csv(cdir / a.gaze_csv),
+        pd.read_csv(cdir / a.pose_input),
+        pd.read_csv(cdir / a.tracks_input),
         heatmaps,
         hm_keys,
         blocks,
-        parent_id=mapping.parent_track_id,
-        child_id=mapping.child_track_id,
-        image_width=image_width,
-        image_height=image_height,
+        mp.parent_track_id,
+        mp.child_track_id,
+        w,
+        h,
     )
+    save_gaze_outputs(cdir, res, blocks)
 
-    # Save CSVs
-    if not results["categories_df"].empty:
-        cat_path = camera_dir / "gaze_metrics_categories.csv"
-        results["categories_df"].to_csv(cat_path, index=False)
-        print(f"[gaze-metrics] wrote {cat_path} ({len(results['categories_df'])} rows)")
 
-    if not results["convergence_df"].empty:
-        conv_path = camera_dir / "gaze_metrics_convergence.csv"
-        results["convergence_df"].to_csv(conv_path, index=False)
-        print(
-            f"[gaze-metrics] wrote {conv_path} ({len(results['convergence_df'])} rows)"
-        )
-
-    # Save summary JSON
-    summary_path = camera_dir / "gaze_metrics_summary.json"
-    summary_path.write_text(
-        json.dumps(results["block_stats"], indent=2), encoding="utf-8"
-    )
-    print(f"[gaze-metrics] wrote {summary_path}")
-
-    # Print summary
-    for stats in results["block_stats"]:
-        block = stats["block"]
-        n = stats.get("n_frames", 0)
-        mg = stats.get("mutual_gaze_pct", 0)
-        ja = stats.get("joint_attention_pct", 0)
-        conv = stats.get("convergence_mean", 0)
-        print(
-            f"  {block:12s}: n={n}, mutual_gaze={mg:.1f}%, "
-            f"joint_attn={ja:.1f}%, convergence={conv:.3f}"
-        )
-
-    # Generate plots
-    if not results["categories_df"].empty:
-        plot_gaze_categories_per_block(
-            results["categories_df"], blocks, camera_dir / "gaze_categories"
-        )
-
-    if not results["convergence_df"].empty:
-        plot_gaze_convergence_per_block(
-            results["convergence_df"], blocks, camera_dir / "gaze_convergence"
-        )
-
+__all__ = [
+    "BLOCK_COLORS",
+    "CATEGORY_ORDER",
+    "build_arg_parser",
+    "compute_per_block_gaze_metrics",
+    "main",
+    "plot_gaze_categories_per_block",
+    "plot_gaze_convergence_per_block",
+    "save_gaze_outputs",
+]
 
 if __name__ == "__main__":
     main()

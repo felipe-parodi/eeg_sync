@@ -1,280 +1,314 @@
+"""Tests for frame extraction, rapid compression, and the portal compressor script."""
+
+from __future__ import annotations
+
 import csv
+import functools
+import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import video_inference.frames as frames_module
+from video_inference.compress import CompressionResult
 from video_inference.frames import (
     AnalysisWindow,
     extract_frames_ffmpeg,
     parse_analysis_windows,
 )
+from video_inference.rapid_compress import (
+    RapidCompressionConfig,
+    discover_videos,
+    run_rapid_compression,
+)
+
+_W = AnalysisWindow
+_SCRIPT = (
+    Path(__file__).resolve().parents[1] / "scripts" / "compress_videos_for_portal.py"
+)
 
 
-def test_parse_analysis_windows_accepts_seconds_and_timecodes() -> None:
-    windows = parse_analysis_windows("free,1:00,2:00;storybook,90,95.5")
+def _flag(cmd: list[str], name: str) -> str:
+    return cmd[cmd.index(name) + 1]
 
-    assert [(item.name, item.start_s, item.end_s) for item in windows] == [
+
+def _fake_ffmpeg(counts: list[int], cmds: list[list[str]], pts=None):
+    def fake_run(cmd: list[str], check: bool, **kw):
+        assert check and kw.get("capture_output") and kw.get("text")
+        cmds.append(cmd)
+        seg = len(cmds) - 1
+        start = int(_flag(cmd, "-start_number")) if "-start_number" in cmd else 1
+        out_dir = Path(cmd[-1]).parent
+        for off in range(counts[seg]):
+            (out_dir / f"frame_{start + off:06d}.jpg").write_text("x", "utf-8")
+        lines = [
+            f"[Parsed_showinfo_1 @ 0000] n:{i} pts:{int(t * 10240)} pts_time:{t:g} duration:1024"
+            for i, t in enumerate(pts[seg] if pts is not None else ())
+        ]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="\n".join(lines))
+
+    return fake_run
+
+
+def _extract(
+    mp, src, out, counts, wins=None, *, fps=5.0, src_fps=10.0, pts=None, ow=False
+):
+    cmds: list[list[str]] = []
+    mp.setattr(subprocess, "run", _fake_ffmpeg(counts, cmds, pts))
+    mp.setattr(frames_module, "probe_source_frame_rate", lambda *a: src_fps)
+    return (
+        extract_frames_ffmpeg(
+            src, out, frame_rate=fps, analysis_windows=wins, overwrite=ow
+        ),
+        cmds,
+    )
+
+
+def _rows(fdir: Path) -> list[dict[str, str]]:
+    with (fdir / "frame_index.csv").open(encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _times(fdir: Path) -> list[float]:
+    return [float(r["timestamp_s"]) for r in _rows(fdir)]
+
+
+def _src(tmp_path: Path) -> Path:
+    src = tmp_path / "source.mp4"
+    src.write_text("fake", "utf-8")
+    return src
+
+
+def test_parse_windows_segmented_zero_frames_and_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wins = parse_analysis_windows("free,1:00,2:00;storybook,90,95.5")
+    assert [(w.name, w.start_s, w.end_s) for w in wins] == [
         ("free", 60.0, 120.0),
         ("storybook", 90.0, 95.5),
     ]
+    with pytest.raises(ValueError, match="non-negative"):
+        parse_analysis_windows("bad,-5,10")
 
-
-def test_extract_frames_ffmpeg_writes_segmented_source_timestamps(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    source = tmp_path / "source.mp4"
-    source.write_text("fake video", encoding="utf-8")
-    frames_dir = tmp_path / "frames"
-    commands: list[list[str]] = []
-    frames_per_segment = [2, 1]
-
-    def fake_run(command: list[str], check: bool, **kwargs) -> None:
-        assert check is True
-        assert kwargs["capture_output"] is True
-        assert kwargs["text"] is True
-        commands.append(command)
-        start_number = int(command[command.index("-start_number") + 1])
-        count = frames_per_segment[len(commands) - 1]
-        output_pattern = Path(command[-1])
-        for offset in range(count):
-            image_path = (
-                output_pattern.parent / f"frame_{start_number + offset:06d}.jpg"
-            )
-            image_path.write_text("x", encoding="utf-8")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
-
-    result = extract_frames_ffmpeg(
-        video_path=source,
-        frames_dir=frames_dir,
-        frame_rate=2.0,
-        analysis_windows=[
-            AnalysisWindow(name="free", start_s=10.0, end_s=11.0),
-            AnalysisWindow(name="storybook", start_s=20.0, end_s=20.5),
-        ],
-    )
-
-    with (frames_dir / "frame_index.csv").open(encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle))
-
-    assert len(commands) == 2
-    assert commands[0][commands[0].index("-ss") + 1] == "10.000000"
-    assert commands[0][commands[0].index("-t") + 1] == "1.000000"
-    assert commands[0][commands[0].index("-start_number") + 1] == "1"
-    assert commands[1][commands[1].index("-ss") + 1] == "20.000000"
-    assert commands[1][commands[1].index("-start_number") + 1] == "3"
-    assert [path.name for path in result.frame_paths] == [
-        "frame_000001.jpg",
-        "frame_000002.jpg",
-        "frame_000003.jpg",
-    ]
-    assert [
+    src = _src(tmp_path)
+    w2 = [_W("free", 10.0, 11.0), _W("storybook", 20.0, 20.5)]
+    res, cmds = _extract(monkeypatch, src, tmp_path / "f", [2, 1], w2, fps=2.0)
+    assert len(cmds) == 2 and _flag(cmds[1], "-ss") == "20.000000"
+    assert (_flag(cmds[0], "-ss"), _flag(cmds[0], "-t")) == ("10.000000", "1.000000")
+    assert [_flag(c, "-start_number") for c in cmds] == ["1", "3"]
+    exp_names = ["frame_000001.jpg", "frame_000002.jpg", "frame_000003.jpg"]
+    assert [p.name for p in res.frame_paths] == exp_names
+    rows = _rows(tmp_path / "f")
+    got = [
         (
-            int(row["frame_idx"]),
-            float(row["timestamp_s"]),
-            row["image_name"],
-            row["window_name"],
+            int(r["frame_idx"]),
+            float(r["timestamp_s"]),
+            r["image_name"],
+            r["window_name"],
         )
-        for row in rows
-    ] == [
+        for r in rows
+    ]
+    assert got == [
         (0, 10.0, "frame_000001.jpg", "free"),
         (1, 10.5, "frame_000002.jpg", "free"),
         (2, 20.0, "frame_000003.jpg", "storybook"),
     ]
 
-
-def test_extract_frames_ffmpeg_allows_window_with_zero_frames(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    source = tmp_path / "source.mp4"
-    source.write_text("fake video", encoding="utf-8")
-    frames_dir = tmp_path / "frames"
-
-    def fake_run(command: list[str], check: bool, **kwargs) -> None:
-        assert check is True
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
-
-    result = extract_frames_ffmpeg(
-        video_path=source,
-        frames_dir=frames_dir,
-        frame_rate=2.0,
-        analysis_windows=[AnalysisWindow(name="past_eof", start_s=999.0, end_s=1000.0)],
+    er, _ = _extract(
+        monkeypatch, src, tmp_path / "e", [0], [_W("eof", 999.0, 1000.0)], fps=2.0
     )
+    assert er.frame_paths == [] and _rows(tmp_path / "e") == []
 
-    with (frames_dir / "frame_index.csv").open(encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle))
+    def fail_run(cmd, **_kw):
+        raise subprocess.CalledProcessError(1, cmd, stderr="Invalid data found")
 
-    assert result.frame_paths == []
-    assert rows == []
-
-
-def test_extract_frames_ffmpeg_surfaces_stderr_on_failure(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    source = tmp_path / "source.mp4"
-    source.write_text("fake video", encoding="utf-8")
-
-    def fake_run(command: list[str], check: bool, **kwargs) -> None:
-        raise subprocess.CalledProcessError(
-            returncode=1,
-            cmd=command,
-            stderr="Invalid data found when processing input",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
-
+    monkeypatch.setattr(subprocess, "run", fail_run)
     with pytest.raises(RuntimeError, match="Invalid data found"):
         extract_frames_ffmpeg(
-            video_path=source,
-            frames_dir=tmp_path / "frames",
+            src,
+            tmp_path / "bad",
             frame_rate=2.0,
-            analysis_windows=[AnalysisWindow(name="bad", start_s=10.0, end_s=11.0)],
+            analysis_windows=[_W("b", 10.0, 11.0)],
         )
 
 
-# ---- Even frame spacing on a shared grid (metrics-validity plan, phase 0) ----
-
-
-def _fake_ffmpeg(
-    frames_per_segment: list[int],
-    commands: list[list[str]],
-    pts_times: list[list[float]] | None = None,
-):
-    """Fake ffmpeg that writes frame files and, optionally, showinfo lines."""
-
-    def fake_run(command: list[str], check: bool, **kwargs):
-        commands.append(command)
-        segment = len(commands) - 1
-        start_number = int(command[command.index("-start_number") + 1])
-        output_pattern = Path(command[-1])
-        for offset in range(frames_per_segment[segment]):
-            (
-                output_pattern.parent / f"frame_{start_number + offset:06d}.jpg"
-            ).write_text("x", encoding="utf-8")
-        stderr = ""
-        if pts_times is not None:
-            stderr = "\n".join(
-                f"[Parsed_showinfo_1 @ 0000] n:{i} pts:{int(t * 10240)} "
-                f"pts_time:{t:g} duration:1024"
-                for i, t in enumerate(pts_times[segment])
-            )
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr=stderr)
-
-    return fake_run
-
-
-def _index_times(frames_dir: Path) -> list[float]:
-    with (frames_dir / "frame_index.csv").open(encoding="utf-8", newline="") as handle:
-        return [float(row["timestamp_s"]) for row in csv.DictReader(handle)]
-
-
-def test_extraction_keeps_every_kth_source_frame(tmp_path: Path, monkeypatch) -> None:
-    """10 fps source at 5 fps: every 2nd source frame, counted from video start."""
-    source = tmp_path / "source.mp4"
-    source.write_text("fake", encoding="utf-8")
-    commands: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _fake_ffmpeg([5], commands))
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
-
-    result = extract_frames_ffmpeg(
-        source,
-        tmp_path / "frames",
-        frame_rate=5.0,
-        analysis_windows=[AnalysisWindow("g", 838.25, 839.25)],
-    )
-
-    vf = commands[0][commands[0].index("-vf") + 1]
-    # First decoded source frame is 8383 (838.3 s); keep frames where
-    # (n + 8383) is a multiple of 2.
-    assert vf.startswith(r"select=not(mod(n+8383\,2))")
-    assert "showinfo" in vf
-    assert result.frame_rate == 5.0
-    times = _index_times(tmp_path / "frames")
-    assert times == pytest.approx([838.4, 838.6, 838.8, 839.0, 839.2])
-
-
-def test_extraction_frames_sit_on_one_grid_across_blocks(
-    tmp_path: Path, monkeypatch
+def test_extraction_grid_showinfo_overwrite_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Blocks with different start offsets still share one 0.2 s grid."""
-    source = tmp_path / "source.mp4"
-    source.write_text("fake", encoding="utf-8")
-    commands: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _fake_ffmpeg([3, 3], commands))
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
+    src = _src(tmp_path)
 
-    extract_frames_ffmpeg(
-        source,
-        tmp_path / "frames",
-        frame_rate=5.0,
-        analysis_windows=[
-            AnalysisWindow("a", 10.0, 10.6),
-            AnalysisWindow("b", 100.31, 100.91),
-        ],
+    res, cmds = _extract(
+        monkeypatch, src, tmp_path / "k", [5], [_W("g", 838.25, 839.25)]
     )
+    vf = _flag(cmds[0], "-vf")
+    assert vf.startswith(r"select=not(mod(n+8383\,2))") and "showinfo" in vf
+    assert res.frame_rate == 5.0
+    assert _times(tmp_path / "k") == pytest.approx([838.4, 838.6, 838.8, 839.0, 839.2])
 
-    grid = [t * 5.0 for t in _index_times(tmp_path / "frames")]
+    w_grid = [_W("a", 10.0, 10.6), _W("b", 100.31, 100.91)]
+    _extract(monkeypatch, src, tmp_path / "g", [3, 3], w_grid)
+    grid = [t * 5.0 for t in _times(tmp_path / "g")]
     assert grid == pytest.approx([round(g) for g in grid], abs=1e-6)
 
-
-def test_extraction_uses_true_times_reported_by_ffmpeg(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """showinfo times (relative to the seek point) win over the calculation."""
-    source = tmp_path / "source.mp4"
-    source.write_text("fake", encoding="utf-8")
-    commands: list[list[str]] = []
-    # ffmpeg reports frames 0.15 s after the 838.25 seek point, every 0.2 s.
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _fake_ffmpeg([3], commands, pts_times=[[0.15, 0.35, 0.55]]),
+    _extract(
+        monkeypatch,
+        src,
+        tmp_path / "p",
+        [3],
+        [_W("g", 838.25, 838.85)],
+        pts=[[0.15, 0.35, 0.55]],
     )
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: 10.0)
+    assert _times(tmp_path / "p") == pytest.approx([838.4, 838.6, 838.8])
 
-    extract_frames_ffmpeg(
-        source,
-        tmp_path / "frames",
-        frame_rate=5.0,
-        analysis_windows=[AnalysisWindow("g", 838.25, 838.85)],
-    )
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / "frame_000005.jpg").write_text("stale", "utf-8")
+    rf, _ = _extract(monkeypatch, src, stale, [2], ow=True)
+    assert [p.name for p in rf.frame_paths] == ["frame_000001.jpg", "frame_000002.jpg"]
+    assert not (stale / "frame_000005.jpg").exists()
 
-    assert _index_times(tmp_path / "frames") == pytest.approx([838.4, 838.6, 838.8])
+    w_sort = [_W("b", 20.0, 20.4), _W("a", 10.0, 10.4)]
+    _, sc = _extract(monkeypatch, src, tmp_path / "s", [1, 1], w_sort)
+    assert [_flag(c, "-ss") for c in sc] == ["10.000000", "20.000000"]
+
+    with pytest.raises(ValueError, match="Overlapping"):
+        w_ov = [_W("a", 10.0, 20.0), _W("b", 15.0, 25.0)]
+        _extract(monkeypatch, src, tmp_path / "ov", [1, 1], w_ov)
 
 
 @pytest.mark.parametrize(
-    ("source_fps", "expected_rate"),
+    ("src_fps", "exp_rate"),
     [(10.0, 5.0), (8.0, 4.0), (15.0, 5.0), (30.0, 5.0), (59.94, 4.995)],
 )
 def test_extraction_reports_achieved_rate(
-    tmp_path: Path, monkeypatch, source_fps: float, expected_rate: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, src_fps: float, exp_rate: float
 ) -> None:
-    """The achieved rate is source fps / k and is written to extraction_info.json."""
-    source = tmp_path / "source.mp4"
-    source.write_text("fake", encoding="utf-8")
-    commands: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _fake_ffmpeg([2], commands))
-    monkeypatch.setattr(frames_module, "probe_source_frame_rate", lambda *a: source_fps)
-
-    result = extract_frames_ffmpeg(
-        source,
-        tmp_path / "frames",
-        frame_rate=5.0,
-        analysis_windows=[AnalysisWindow("g", 0.0, 1.0)],
+    res, _ = _extract(
+        monkeypatch,
+        _src(tmp_path),
+        tmp_path / "f",
+        [2],
+        [_W("g", 0.0, 1.0)],
+        src_fps=src_fps,
     )
+    assert res.frame_rate == pytest.approx(exp_rate)
+    info = json.loads((tmp_path / "f" / "extraction_info.json").read_text("utf-8"))
+    assert info["source_fps"] == pytest.approx(src_fps)
+    assert info["achieved_frame_rate"] == pytest.approx(exp_rate)
+    assert info["frame_step"] == round(src_fps / 5.0)
 
-    assert result.frame_rate == pytest.approx(expected_rate)
-    info = json.loads((tmp_path / "frames" / "extraction_info.json").read_text())
-    assert info["source_fps"] == pytest.approx(source_fps)
-    assert info["achieved_frame_rate"] == pytest.approx(expected_rate)
-    assert info["frame_step"] == round(source_fps / 5.0)
+
+def test_rapid_compression_discover_and_summary(tmp_path: Path) -> None:
+    listed, in_dir = tmp_path / "listed.mov", tmp_path / "inputs"
+    in_dir.mkdir()
+    for p in (listed, in_dir / "a.mp4", in_dir / "b.txt"):
+        p.write_text("x", "utf-8")
+    found = discover_videos(videos=[str(listed)], input_dir=str(in_dir))
+    assert {p.name for p in found} == {"listed.mov", "a.mp4"}
+
+    calls: list[dict] = []
+
+    def fake_c(**kw):
+        calls.append(kw)
+        return CompressionResult(
+            Path(kw["input_path"]), Path(kw["output_path"]), ["ffmpeg"], False
+        )
+
+    cfg = RapidCompressionConfig(
+        [str(listed), str(in_dir / "a.mp4")], None, str(tmp_path / "out"), dry_run=True
+    )
+    s = run_rapid_compression(cfg, compress_fn=fake_c)
+    assert s["count"] == 2 and len(calls) == 2
+    names = {Path(o["output_path"]).name for o in s["outputs"]}
+    assert names == {"listed_rapid.mp4", "a_rapid.mp4"}
+    assert json.loads(Path(s["summary_path"]).read_text("utf-8"))["count"] == 2
+
+
+@functools.lru_cache(maxsize=1)
+def _comp_mod():
+    spec = importlib.util.spec_from_file_location("compress_videos_for_portal", _SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize(
+    ("enc", "flags"),
+    [
+        ("h264_nvenc", {"-c:v": "h264_nvenc"}),
+        ("libx264", {"-c:v": "libx264", "-preset": "ultrafast", "-crf": "34"}),
+    ],
+)
+def test_colleague_compressor_build_command(
+    tmp_path: Path, enc: str, flags: dict[str, str]
+) -> None:
+    mod = _comp_mod()
+    cmd = mod.build_ffmpeg_command(
+        tmp_path / "raw.mov",
+        tmp_path / "raw_portal.mp4",
+        mod.CompressionSettings(),
+        enc,
+    )
+    assert cmd[:5] == ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    assert "fps=10.0,scale='min(854,iw)':-2" in cmd and "-an" in cmd
+    assert all(_flag(cmd, k) == v for k, v in flags.items())
+
+
+def test_colleague_compressor_discover_collisions_and_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _comp_mod()
+    direct, folder = tmp_path / "direct.mov", tmp_path / "folder"
+    folder.mkdir()
+    nested = folder / "nested.mp4"
+    for p in (direct, nested, folder / "notes.txt"):
+        p.write_text("x", "utf-8")
+    assert mod.discover_videos([direct], folder, recursive=False) == [direct, nested]
+
+    a, b, od = tmp_path / "a/s.mov", tmp_path / "b/s.mp4", tmp_path / "out"
+    outs = [mod.output_path_for(p, od, "_portal") for p in (a, b)]
+    with pytest.raises(ValueError, match="same compressed output"):
+        mod.validate_unique_output_paths([a, b], outs)
+
+    inp, outp = tmp_path / "raw.mov", tmp_path / "raw_portal.mp4"
+    inp.write_bytes(b"x" * 1024)
+    attempts: list[str] = []
+
+    def fallback(cmd, **_kw):
+        enc = _flag(cmd, "-c:v")
+        attempts.append(enc)
+        if enc == "h264_nvenc":
+            raise subprocess.CalledProcessError(1, cmd, stderr="No capable devices")
+        outp.write_bytes(b"compressed")
+
+    monkeypatch.setattr(subprocess, "run", fallback)
+    res = mod.compress_one_video(
+        inp, outp, mod.CompressionSettings(), ("h264_nvenc", "libx264")
+    )
+    assert attempts == ["h264_nvenc", "libx264"]
+    assert res["encoder"] == "libx264" and res["executed"] is True
+
+    outp.write_bytes(b"keep")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ran"))
+    )
+    sk = mod.compress_one_video(
+        inp, outp, mod.CompressionSettings(overwrite=False), ("h264_nvenc", "libx264")
+    )
+    assert sk["skipped"] and not sk["executed"] and outp.read_bytes() == b"keep"
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError())
+    )
+    with pytest.raises(RuntimeError, match="Install ffmpeg"):
+        mod.compress_one_video(
+            inp,
+            tmp_path / "other.mp4",
+            mod.CompressionSettings(ffmpeg_bin="missing_ffmpeg"),
+            ("libx264",),
+        )

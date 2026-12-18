@@ -1,18 +1,4 @@
-"""Per-job run records for troubleshooting and future optimization.
-
-Every command step appends its start/end time to ``<job_dir>/step_timings.jsonl``.
-When a job finishes (or fails), :func:`write_run_record` gathers what is
-useful later -- inputs, timings per step and per phase (with the wait for the
-parent labels kept separate), code/model versions, GPU, frame counts, the
-outcome and per-task verdicts -- and writes it to:
-
-- ``<job_dir>/run_info.json``,
-- ``<session_output_dir>/run_info.json`` (so it ships in the results zip),
-- one line in ``<output_root>/portal_runs.jsonl``, which survives portal
-  restarts (job folders do not).
-
-Recording never raises: a logging problem must not fail a job.
-"""
+"""Per-job run records (``run_info.json`` and ``portal_runs.jsonl``)."""
 
 from __future__ import annotations
 
@@ -24,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from portal.jobs import read_json, tail_lines, write_json
+from portal.update import git_run
 from video_inference.paths import REPO_ROOT
 
 STEP_TIMINGS = "step_timings.jsonl"
@@ -31,7 +19,6 @@ RUN_INFO = "run_info.json"
 RUNS_JSONL = "portal_runs.jsonl"
 RECORD_VERSION = 1
 LOG_TAIL_LINES = 30
-# Step names (prefixes) that run before the parent labels; the rest run after.
 PHASE1_PREFIXES = ("compression", "pose inference", "extract anchors")
 
 _LOCK = threading.Lock()
@@ -45,16 +32,7 @@ def record_step(
     ended: float,
     ok: bool,
 ) -> None:
-    """Append one step's timing to the job's step log (never raises).
-
-    Args:
-        job_dir: Job directory.
-        step: Step name.
-        camera: Camera the step belongs to, if any.
-        started: Start time (epoch seconds).
-        ended: End time (epoch seconds).
-        ok: Whether the step succeeded.
-    """
+    """Append one step's timing to ``step_timings.jsonl`` (never raises)."""
     try:
         line = json.dumps(
             {
@@ -68,15 +46,8 @@ def record_step(
         )
         with _LOCK, (Path(job_dir) / STEP_TIMINGS).open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-    except Exception:  # noqa: BLE001 - logging must never fail a job
+    except Exception:  # noqa: BLE001
         pass
-
-
-def _read_json(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
 
 
 def _read_timings(job_dir: Path) -> list[dict]:
@@ -93,17 +64,7 @@ def _read_timings(job_dir: Path) -> list[dict]:
 
 
 def _git_commit() -> str | None:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return out.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    return git_run(REPO_ROOT, "rev-parse", "--short", "HEAD", timeout=5.0)
 
 
 def _gpu_names() -> list[str]:
@@ -121,52 +82,53 @@ def _gpu_names() -> list[str]:
 
 def _seconds_between(a: str | None, b: str | None) -> float | None:
     try:
-        return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+        return (
+            datetime.fromisoformat(str(b)) - datetime.fromisoformat(str(a))
+        ).total_seconds()
     except (TypeError, ValueError):
         return None
 
 
 def _phase_durations(timings: list[dict]) -> dict[str, float | None]:
-    """Phase 1, label wait, phase 2 and total processing time, in seconds."""
-    phase1 = [t for t in timings if str(t.get("step", "")).startswith(PHASE1_PREFIXES)]
-    phase2 = [t for t in timings if t not in phase1]
-
-    def span(rows: list[dict]) -> float | None:
-        if not rows:
-            return None
-        return max(r["ended"] for r in rows) - min(r["started"] for r in rows)
-
-    wait = None
-    if phase1 and phase2:
-        wait = max(
-            0.0, min(r["started"] for r in phase2) - max(r["ended"] for r in phase1)
-        )
-    busy = [s for s in (span(phase1), span(phase2)) if s is not None]
+    p1 = [t for t in timings if str(t.get("step", "")).startswith(PHASE1_PREFIXES)]
+    p2 = [t for t in timings if t not in p1]
+    span = lambda rows: (  # noqa: E731
+        max(r["ended"] for r in rows) - min(r["started"] for r in rows)
+        if rows
+        else None
+    )
+    s1, s2 = span(p1), span(p2)
+    wait = (
+        max(0.0, min(r["started"] for r in p2) - max(r["ended"] for r in p1))
+        if p1 and p2
+        else None
+    )
+    busy = [s for s in (s1, s2) if s is not None]
     return {
-        "phase1": span(phase1),
+        "phase1": s1,
         "label_wait": wait,
-        "phase2": span(phase2),
+        "phase2": s2,
         "processing": sum(busy) if busy else None,
     }
 
 
 def _video_info(config: Any, meta: dict) -> dict[str, dict]:
     videos: dict[str, dict] = {}
-    for camera_id, info in (meta.get("videos") or {}).items():
+    for cam, info in (meta.get("videos") or {}).items():
+        frames = Path(config.session_output_dir) / cam / "frames"
+        ext = read_json(frames / "extraction_info.json")
         entry: dict[str, Any] = {
             "file_name": info.get("original_filename"),
             "size_mb": round(float(info.get("size_bytes", 0)) / 1e6, 2),
             "duration_s": info.get("duration_s"),
+            "source_fps": ext.get("source_fps"),
+            "achieved_frame_rate": ext.get("achieved_frame_rate"),
         }
-        frames = Path(config.session_output_dir) / camera_id / "frames"
-        extraction = _read_json(frames / "extraction_info.json")
-        entry["source_fps"] = extraction.get("source_fps")
-        entry["achieved_frame_rate"] = extraction.get("achieved_frame_rate")
         index = frames / "frame_index.csv"
         if index.exists():
             with index.open(encoding="utf-8") as fh:
                 entry["frames_extracted"] = max(0, sum(1 for _ in fh) - 1)
-        videos[camera_id] = entry
+        videos[cam] = entry
     return videos
 
 
@@ -182,20 +144,13 @@ def _task_results(config: Any) -> list[dict]:
         for c in ("camera_id", "task", "valid_seconds_both", "quality_verdict")
         if c in table.columns
     ]
-    return table[cols].to_dict(orient="records")
-
-
-def _log_tail(job_dir: Path) -> list[str]:
-    path = job_dir / "job.log"
-    if not path.exists():
-        return []
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return lines[-LOG_TAIL_LINES:]
+    records: list[dict] = table[cols].to_dict(orient="records")
+    return records
 
 
 def _build_record(config: Any, state: str, error: BaseException | None) -> dict:
     job_dir = Path(config.job_dir)
-    meta = _read_json(job_dir / "submission_metadata.json")
+    meta = read_json(job_dir / "submission_metadata.json")
     timings = _read_timings(job_dir)
     from video_analysis.session_report import METRICS_VERSION
 
@@ -217,10 +172,8 @@ def _build_record(config: Any, state: str, error: BaseException | None) -> dict:
         "machine": {"gpus": _gpu_names()},
         "videos": _video_info(config, meta),
         "tasks_submitted": {
-            camera_id: [b["name"] for b in blocks]
-            for camera_id, blocks in (
-                meta.get("analysis_blocks_by_camera") or {}
-            ).items()
+            cam: [b["name"] for b in blocks]
+            for cam, blocks in (meta.get("analysis_blocks_by_camera") or {}).items()
         },
         "dropped_parts": meta.get("dropped_parts_by_camera"),
         "durations_s": {
@@ -237,39 +190,29 @@ def _build_record(config: Any, state: str, error: BaseException | None) -> dict:
     if error is not None:
         record["failed_step"] = getattr(error, "portal_step_name", None)
         record["error"] = f"{type(error).__name__}: {error}"[-2000:]
-        record["log_tail"] = _log_tail(job_dir)
+        record["log_tail"] = tail_lines(job_dir / "job.log", LOG_TAIL_LINES)
     return record
 
 
 def write_run_record(
     config: Any, state: str, error: BaseException | None = None
 ) -> dict[str, Any]:
-    """Write the job's run record (job dir, session dir, portal_runs.jsonl).
-
-    Args:
-        config: The job's ``PortalJobConfig``.
-        state: ``complete`` or ``failed``.
-        error: The exception for a failed job.
-
-    Returns:
-        The record, or ``{}`` if it could not be built (never raises).
-    """
+    """Write ``run_info.json`` and append to ``portal_runs.jsonl`` (never raises)."""
     try:
         record = _build_record(config, state, error)
-        text = json.dumps(record, indent=2, default=str)
-        (Path(config.job_dir) / RUN_INFO).write_text(text, encoding="utf-8")
+        write_json(Path(config.job_dir) / RUN_INFO, record)
         session_dir = Path(config.session_output_dir)
         if session_dir.is_dir():
-            (session_dir / RUN_INFO).write_text(text, encoding="utf-8")
+            write_json(session_dir / RUN_INFO, record)
         output_root = Path(config.output_root)
         output_root.mkdir(parents=True, exist_ok=True)
         with _LOCK, (output_root / RUNS_JSONL).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str) + "\n")
         return record
-    except Exception:  # noqa: BLE001 - logging must never fail a job
+    except Exception:  # noqa: BLE001
         return {}
 
 
 def now() -> float:
-    """Current time in epoch seconds (wrapped for tests)."""
+    """Current epoch seconds (wrapped for tests)."""
     return time.time()

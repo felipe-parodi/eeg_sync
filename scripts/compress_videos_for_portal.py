@@ -1,35 +1,7 @@
-"""Compress GoPro videos before upload to the Video Processing Portal.
+"""Standalone stdlib-only video compressor for collaborator laptops before portal upload.
 
-Purpose:
-    Use this script on a collaborator laptop before uploading videos through the
-    web portal. It makes much smaller MP4 files that are faster to upload and
-    still suitable for pose/gaze processing.
-
-What you need:
-    1. Python 3.10 or newer.
-    2. ffmpeg installed and available on PATH, or an ffmpeg.exe file placed in
-       the same folder as this script.
-
-Examples:
-    Compress one video:
-        python compress_videos_for_portal.py --video "C:\\Videos\\session_A.mov"
-
-    Compress two videos:
-        python compress_videos_for_portal.py --video "A.mov" --video "B.mov"
-
-    Compress every video in a folder:
-        python compress_videos_for_portal.py --input-dir "C:\\Videos"
-
-Outputs:
-    Compressed files are written to a "portal_compressed" folder by default.
-    The script also writes compression_summary.json with the input files,
-    output files, encoder used, and file sizes.
-
-Notes:
-    The script uses only Python's standard library. It tries fast hardware H.264
-    encoders first, then falls back to CPU H.264 if hardware encoding is not
-    available. The defaults match the portal's expected rapid-compression
-    profile: 10 FPS, max width 854 pixels, no audio, aggressive compression.
+Needs Python 3.10+ and ``ffmpeg`` on PATH (or ``ffmpeg.exe`` next to this script).
+Outputs go to ``portal_compressed/`` along with ``compression_summary.json``.
 """
 
 from __future__ import annotations
@@ -66,27 +38,13 @@ class CompressionSettings:
 
 
 def resolve_ffmpeg(script_dir: Path, requested_bin: str) -> str:
-    """Resolve the ffmpeg executable.
-
-    Args:
-        script_dir: Folder containing this script.
-        requested_bin: User-provided ffmpeg executable name or path.
-
-    Returns:
-        Executable path or command name to pass to subprocess.
-    """
-    requested_path = Path(requested_bin)
-    if requested_path.exists():
-        return str(requested_path)
-
-    local_ffmpeg = script_dir / (
-        "ffmpeg.exe" if requested_bin == "ffmpeg" else requested_bin
-    )
-    if local_ffmpeg.exists():
-        return str(local_ffmpeg)
-
-    found = shutil.which(requested_bin)
-    return found or requested_bin
+    """Resolve ``ffmpeg`` from an explicit path, next to this script, or PATH."""
+    if Path(requested_bin).exists():
+        return str(Path(requested_bin))
+    local = script_dir / ("ffmpeg.exe" if requested_bin == "ffmpeg" else requested_bin)
+    if local.exists():
+        return str(local)
+    return shutil.which(requested_bin) or requested_bin
 
 
 def discover_videos(
@@ -94,51 +52,31 @@ def discover_videos(
     input_dir: Path | str | None,
     recursive: bool = False,
 ) -> list[Path]:
-    """Find input videos from explicit files and/or a folder.
-
-    Args:
-        videos: Explicit video file paths.
-        input_dir: Optional folder containing videos.
-        recursive: Whether to search subfolders.
-
-    Returns:
-        Unique input video paths in deterministic order.
-
-    Raises:
-        FileNotFoundError: If a supplied file or folder does not exist.
-        ValueError: If no videos are found or a file extension is unsupported.
-    """
-    discovered = [Path(path) for path in videos if str(path)]
-
+    """Find unique input videos from explicit files and/or a folder."""
+    discovered = [Path(p) for p in videos if str(p)]
     if input_dir:
         folder = Path(input_dir)
         if not folder.exists():
             raise FileNotFoundError(f"Input folder not found: {folder}")
-        iterator = folder.rglob("*") if recursive else folder.iterdir()
+        it = folder.rglob("*") if recursive else folder.iterdir()
         discovered.extend(
             sorted(
-                path
-                for path in iterator
-                if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
+                p for p in it if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
             )
         )
-
     unique: list[Path] = []
-    seen = set()
+    seen: set[str] = set()
     for path in discovered:
         if not path.exists():
             raise FileNotFoundError(f"Input video not found: {path}")
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ValueError(
-                f"Unsupported video extension for {path.name}. "
-                f"Supported: {sorted(VIDEO_EXTENSIONS)}"
+                f"Unsupported video extension for {path.name}. Supported: {sorted(VIDEO_EXTENSIONS)}"
             )
         key = str(path.resolve())
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(path)
-
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
     if not unique:
         raise ValueError("No videos found. Use --video or --input-dir.")
     return unique
@@ -152,38 +90,30 @@ def output_path_for(input_path: Path, output_dir: Path, suffix: str) -> Path:
 def validate_unique_output_paths(
     input_paths: Sequence[Path], output_paths: Sequence[Path]
 ) -> None:
-    """Reject compression plans that would overwrite one input with another."""
+    """Reject compression plans where two inputs map to the same output file."""
     seen: dict[Path, Path] = {}
-    for input_path, output_path in zip(input_paths, output_paths):
-        key = output_path.resolve()
+    for inp, out in zip(input_paths, output_paths):
+        key = out.resolve()
         if key in seen:
             raise ValueError(
-                "Multiple inputs would write the same compressed output: "
-                f"{seen[key]} and {input_path} -> {output_path}"
+                f"Multiple inputs would write the same compressed output: {seen[key]} and {inp} -> {out}"
             )
-        seen[key] = input_path
+        seen[key] = inp
 
 
 def build_ffmpeg_command(
-    input_path: Path,
-    output_path: Path,
-    settings: CompressionSettings,
-    encoder: str,
+    input_path: Path, output_path: Path, settings: CompressionSettings, encoder: str
 ) -> list[str]:
-    """Build an ffmpeg command for one encoder attempt.
-
-    Args:
-        input_path: Source video.
-        output_path: Destination MP4 path.
-        settings: Compression settings.
-        encoder: ffmpeg H.264 encoder name.
-
-    Returns:
-        Command argument list. The command strips audio with ``-an`` because
-        downstream pose and gaze processing do not consume audio.
-    """
+    """Build an ffmpeg H.264 compression command (no audio, browser-safe yuv420p)."""
+    q = str(settings.quality)
+    enc_flags = {
+        "libx264": ["-preset", settings.cpu_preset, "-crf", q],
+        "h264_nvenc": ["-preset", "p1", "-cq", q, "-b:v", "0"],
+        "h264_qsv": ["-global_quality", q],
+        "h264_amf": ["-quality", "speed", "-qp_i", q, "-qp_p", q],
+    }
     vf = f"fps={settings.target_fps},scale='min({settings.max_width},iw)':-2"
-    command = [
+    cmd = [
         settings.ffmpeg_bin,
         "-hide_banner",
         "-loglevel",
@@ -191,23 +121,13 @@ def build_ffmpeg_command(
         "-y" if settings.overwrite else "-n",
     ]
     if encoder != "libx264":
-        command.extend(["-hwaccel", "auto"])
-    command.extend(["-i", str(input_path), "-vf", vf, "-c:v", encoder])
-
-    quality = str(settings.quality)
-    if encoder == "libx264":
-        command.extend(["-preset", settings.cpu_preset, "-crf", quality])
-    elif encoder == "h264_nvenc":
-        command.extend(["-preset", "p1", "-cq", quality, "-b:v", "0"])
-    elif encoder == "h264_qsv":
-        command.extend(["-global_quality", quality])
-    elif encoder == "h264_amf":
-        command.extend(["-quality", "speed", "-qp_i", quality, "-qp_p", quality])
-    else:
-        command.extend(["-crf", quality])
-
-    command.extend(["-an", str(output_path)])
-    return command
+        cmd.extend(["-hwaccel", "auto"])
+    cmd.extend(["-i", str(input_path), "-vf", vf, "-c:v", encoder])
+    cmd.extend(enc_flags.get(encoder, ["-crf", q]))
+    cmd.extend(
+        ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(output_path)]
+    )
+    return cmd
 
 
 def _size_mb(path: Path) -> float:
@@ -221,11 +141,24 @@ def compress_one_video(
     encoders: Sequence[str],
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Compress one video and return a JSON-serializable summary."""
+    """Compress one video, protecting existing files when ``overwrite=False``."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not settings.overwrite and output_path.exists():
+        print(
+            f"Skipping {input_path.name}: {output_path.name} already exists (--no-overwrite)."
+        )
+        return {
+            "input_path": str(input_path),
+            "output_path": str(output_path),
+            "encoder": None,
+            "executed": False,
+            "skipped": True,
+            "command": [],
+        }
+
     errors: list[str] = []
     for encoder in encoders:
-        command = build_ffmpeg_command(input_path, output_path, settings, encoder)
+        cmd = build_ffmpeg_command(input_path, output_path, settings, encoder)
         print(f"Compressing {input_path.name} with {encoder}...")
         if dry_run:
             return {
@@ -233,39 +166,40 @@ def compress_one_video(
                 "output_path": str(output_path),
                 "encoder": encoder,
                 "executed": False,
-                "command": command,
+                "command": cmd,
             }
         try:
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                f"ffmpeg ('{settings.ffmpeg_bin}') was not found. "
+                "Install ffmpeg and add it to PATH, or place ffmpeg.exe next to this script."
+            ) from error
         except subprocess.CalledProcessError as error:
-            stderr = error.stderr.strip() if error.stderr else "no stderr"
-            errors.append(f"{encoder}: {stderr}")
+            errors.append(f"{encoder}: {(error.stderr or 'no stderr').strip()}")
             if output_path.exists():
-                output_path.unlink()
+                output_path.unlink(missing_ok=True)
             continue
 
-        input_mb = _size_mb(input_path)
-        output_mb = _size_mb(output_path)
-        warning = None
-        if output_mb > settings.target_mb:
-            warning = (
-                f"Output is {output_mb:.1f} MB, above the "
-                f"{settings.target_mb:.1f} MB target."
-            )
-        print(f"  Done: {output_mb:.1f} MB from {input_mb:.1f} MB")
+        in_mb, out_mb = _size_mb(input_path), _size_mb(output_path)
+        warning = (
+            f"Output is {out_mb:.1f} MB, above the {settings.target_mb:.1f} MB target."
+            if out_mb > settings.target_mb
+            else None
+        )
+        print(f"  Done: {out_mb:.1f} MB from {in_mb:.1f} MB")
         if warning:
             print(f"  Warning: {warning}")
         return {
             "input_path": str(input_path),
             "output_path": str(output_path),
             "encoder": encoder,
-            "input_size_mb": input_mb,
-            "output_size_mb": output_mb,
+            "input_size_mb": in_mb,
+            "output_size_mb": out_mb,
             "warning": warning,
             "executed": True,
-            "command": command,
+            "command": cmd,
         }
-
     raise RuntimeError(
         f"All encoder attempts failed for {input_path}: {' | '.join(errors)}"
     )
@@ -273,8 +207,7 @@ def compress_one_video(
 
 def run_compression(args: argparse.Namespace) -> dict[str, Any]:
     """Run compression from parsed CLI arguments."""
-    script_dir = Path(__file__).resolve().parent
-    ffmpeg_bin = resolve_ffmpeg(script_dir, args.ffmpeg_bin)
+    ffmpeg_bin = resolve_ffmpeg(Path(__file__).resolve().parent, args.ffmpeg_bin)
     settings = CompressionSettings(
         target_fps=args.target_fps,
         max_width=args.max_width,
@@ -285,19 +218,13 @@ def run_compression(args: argparse.Namespace) -> dict[str, Any]:
         target_mb=args.target_mb,
     )
     inputs = discover_videos(args.video, args.input_dir, args.recursive)
-    output_dir = Path(args.output_dir)
-    output_paths = [output_path_for(path, output_dir, args.suffix) for path in inputs]
-    validate_unique_output_paths(inputs, output_paths)
+    out_dir = Path(args.output_dir)
+    out_paths = [output_path_for(p, out_dir, args.suffix) for p in inputs]
+    validate_unique_output_paths(inputs, out_paths)
     encoders = ENCODER_PRESETS[args.encoder]
     results = [
-        compress_one_video(
-            input_path=path,
-            output_path=output_path,
-            settings=settings,
-            encoders=encoders,
-            dry_run=args.dry_run,
-        )
-        for path, output_path in zip(inputs, output_paths)
+        compress_one_video(inp, out, settings, encoders, dry_run=args.dry_run)
+        for inp, out in zip(inputs, out_paths)
     ]
     summary = {
         "settings": asdict(settings),
@@ -305,8 +232,8 @@ def run_compression(args: argparse.Namespace) -> dict[str, Any]:
         "count": len(results),
         "outputs": results,
     }
-    output_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = output_dir / "compression_summary.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = out_dir / "compression_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Summary written to: {summary_path}")
     return summary
@@ -314,41 +241,32 @@ def run_compression(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
-    parser = argparse.ArgumentParser(
+    p = argparse.ArgumentParser(
         description="Compress videos for upload to the Video Processing Portal."
     )
-    parser.add_argument("--video", action="append", default=[], help="Video file path.")
-    parser.add_argument("--input-dir", default=None, help="Folder of videos.")
-    parser.add_argument(
+    p.add_argument("--video", action="append", default=[], help="Video file path.")
+    p.add_argument("--input-dir", default=None, help="Folder of videos.")
+    p.add_argument(
         "--recursive", action="store_true", help="Search input folder recursively."
     )
-    parser.add_argument(
-        "--output-dir", default="portal_compressed", help="Output folder."
-    )
-    parser.add_argument("--suffix", default="_portal", help="Output filename suffix.")
-    parser.add_argument("--target-fps", default=10.0, type=float)
-    parser.add_argument("--max-width", default=854, type=int)
-    parser.add_argument("--quality", default=34, type=int)
-    parser.add_argument("--cpu-preset", default="ultrafast")
-    parser.add_argument("--target-mb", default=50.0, type=float)
-    parser.add_argument(
-        "--encoder",
-        choices=sorted(ENCODER_PRESETS),
-        default="auto",
-        help="Encoder mode. auto tries GPU first, then CPU.",
-    )
-    parser.add_argument("--ffmpeg-bin", default="ffmpeg")
-    parser.add_argument("--no-overwrite", action="store_true", default=False)
-    parser.add_argument("--dry-run", action="store_true", default=False)
-    return parser
+    p.add_argument("--output-dir", default="portal_compressed", help="Output folder.")
+    p.add_argument("--suffix", default="_portal", help="Output filename suffix.")
+    p.add_argument("--target-fps", default=10.0, type=float)
+    p.add_argument("--max-width", default=854, type=int)
+    p.add_argument("--quality", default=34, type=int)
+    p.add_argument("--cpu-preset", default="ultrafast")
+    p.add_argument("--target-mb", default=50.0, type=float)
+    p.add_argument("--encoder", choices=sorted(ENCODER_PRESETS), default="auto")
+    p.add_argument("--ffmpeg-bin", default="ffmpeg")
+    p.add_argument("--no-overwrite", action="store_true", default=False)
+    p.add_argument("--dry-run", action="store_true", default=False)
+    return p
 
 
 def main() -> None:
     """CLI entry point."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
     try:
-        run_compression(args)
+        run_compression(build_arg_parser().parse_args())
     except Exception as error:
         print(f"ERROR: {error}")
         raise SystemExit(1) from error

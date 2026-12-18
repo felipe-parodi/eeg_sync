@@ -1,35 +1,10 @@
-"""Load per-session analysis windows and multi-person exclusions.
-
-The ``Timing_20 Participants.xlsx`` workbook (one row per participant x camera)
-tells us, for every session, the two task windows worth analysing -- Grocery and
-Storybook -- and, in the free-text NOTES, the spans where a third person is
-visible. Frame sampling for the training set should stay inside the task windows
-and outside the exclusion spans, so the multi-teacher labels never see the noisy
-3+-person sections.
-
-Mapping to the rest of the pipeline:
-    - Camera "SHORT" -> ``camera_a`` -> ``{pid}_FULL_SHORT_compressed.mp4``
-    - Camera "TALL"  -> ``camera_b`` -> ``{pid}_FULL_TALL_compressed.mp4``
-
-Window / exclusion rules (confirmed with the user):
-    - Sample both task windows (Grocery and Storybook).
-    - Exclusions are only the explicit ``Extra Person MM:SS-MM:SS`` ranges plus
-      the 1018 EEG-headband re-fit gap (a manual override; the pair leaves the
-      interaction area). Vague "possible background person ... outside the
-      interaction area" notes carry no window and are not excluded.
-    - A task window with a missing end time is recovered from a cut/stop time in
-      the NOTES when present (e.g. "video stops recording at 23:04"); otherwise
-      that single window is dropped and the other task window is kept.
-
-Spreadsheet times are the compressed videos' wall-clock (verified: 1013 TALL is
-23.07 min long and its note reads "stops recording at 23:04"), so the times here
-can be used directly against the compressed mp4s.
-"""
+"""Load per-session analysis windows and multi-person exclusions from timing xlsx."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,37 +15,41 @@ from video_inference.paths import REPO_ROOT, TRAINING_DATA_DIR
 DEFAULT_XLSX = REPO_ROOT / "compressed_video" / "Timing_20 Participants.xlsx"
 DEFAULT_VIDEO_DIR = REPO_ROOT / "compressed_video"
 DEFAULT_SHEET = "AllParticipants"
-
 TASK_COLUMNS = (
     ("grocery", "grocery_start", "grocery_end"),
     ("storybook", "storybook_start", "storybook_end"),
 )
 CAMERA_TO_ID = {"SHORT": "camera_a", "TALL": "camera_b"}
-
-_MMSS = re.compile(r"(\d{1,2}):(\d{2})")
-_RANGE = re.compile(r"(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})")
-
-# Manual exclusions that are not encoded as "Extra Person" ranges. The 1018 pair
-# left to re-fit the EEG headband mid-Grocery; those frames have 0-1 people, so
-# they are noise for a 2-person set. Keyed by (participant_id, camera).
+_TIME = re.compile(r"(?:(\d+):)?(\d{1,3}):(\d{2})")
+_RANGE = re.compile(r"((?:\d+:)?\d{1,3}:\d{2})\s*[-–]\s*((?:\d+:)?\d{1,3}:\d{2})")
 MANUAL_EXCLUSIONS: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {
     ("1018", "SHORT"): [("23:40", "31:06", "EEG headband re-fit gap")],
     ("1018", "TALL"): [("23:18", "31:05", "EEG headband re-fit gap")],
 }
+_KEYS = (
+    "participant_id",
+    "camera",
+    "grocery_start",
+    "grocery_end",
+    "storybook_start",
+    "storybook_end",
+    "notes",
+)
 
 
 def parse_mmss(value: object) -> Optional[float]:
-    """Return seconds for the first ``MM:SS`` found in ``value``, else None.
-
-    Tolerates trailing prose so cells like ``"22:52 video ends"`` parse to the
-    embedded time. Returns None for empty cells or cells with no time.
-    """
+    """Return seconds for the first ``MM:SS``, ``MMM:SS``, or ``HH:MM:SS`` in ``value``."""
     if value is None:
         return None
-    match = _MMSS.search(str(value))
-    if match is None:
+    if isinstance(value, datetime.timedelta):
+        return float(value.total_seconds())
+    if isinstance(value, datetime.time):
+        return float(value.hour * 3600 + value.minute * 60 + value.second)
+    m = _TIME.search(str(value))
+    if m is None:
         return None
-    return int(match.group(1)) * 60 + int(match.group(2))
+    hrs = int(m.group(1)) if m.group(1) is not None else 0
+    return hrs * 3600 + int(m.group(2)) * 60 + int(m.group(3))
 
 
 @dataclass(frozen=True)
@@ -96,8 +75,8 @@ class SessionTiming:
     """All timing for one participant x camera session."""
 
     participant_id: str
-    camera: str  # "SHORT" | "TALL"
-    camera_id: str  # "camera_a" | "camera_b"
+    camera: str
+    camera_id: str
     video_path: Optional[Path]
     windows: List[TimeWindow] = field(default_factory=list)
     exclusions: List[Exclusion] = field(default_factory=list)
@@ -105,22 +84,18 @@ class SessionTiming:
 
     @property
     def session_id(self) -> str:
-        """Stable id used for filenames and split grouping."""
         return f"{self.participant_id}_{self.camera}"
 
     @property
     def is_sampleable(self) -> bool:
-        """True when there is a video on disk and at least one valid span."""
         return self.video_path is not None and bool(self.sampling_spans())
 
     def sampling_spans(self, min_len_s: float = 1.0) -> List[Tuple[float, float]]:
-        """Task windows with exclusion spans removed (fragments >= min_len_s)."""
-        spans = [(w.start_s, w.end_s) for w in self.windows]
-        excl = [(e.start_s, e.end_s) for e in self.exclusions]
-        return subtract_exclusions(spans, excl, min_len_s=min_len_s)
+        ws = [(w.start_s, w.end_s) for w in self.windows]
+        ex = [(e.start_s, e.end_s) for e in self.exclusions]
+        return subtract_exclusions(ws, ex, min_len_s=min_len_s)
 
     def valid_seconds(self) -> float:
-        """Total sampleable duration in seconds (windows minus exclusions)."""
         return sum(b - a for a, b in self.sampling_spans())
 
 
@@ -129,31 +104,22 @@ def subtract_exclusions(
     exclusions: Sequence[Tuple[float, float]],
     min_len_s: float = 1.0,
 ) -> List[Tuple[float, float]]:
-    """Remove exclusion spans from ``spans``, fragmenting where they overlap.
-
-    Args:
-        spans: Task windows as ``(start_s, end_s)`` pairs.
-        exclusions: Spans to remove as ``(start_s, end_s)`` pairs.
-        min_len_s: Drop result fragments shorter than this.
-
-    Returns:
-        Sorted, non-overlapping ``(start_s, end_s)`` fragments.
-    """
+    """Remove exclusion spans from ``spans``, dropping fragments shorter than ``min_len_s``."""
     result: List[Tuple[float, float]] = []
     for start, end in spans:
-        fragments = [(start, end)]
-        for ex_start, ex_end in exclusions:
-            next_fragments: List[Tuple[float, float]] = []
-            for frag_start, frag_end in fragments:
-                if ex_end <= frag_start or ex_start >= frag_end:
-                    next_fragments.append((frag_start, frag_end))
-                    continue
-                if frag_start < ex_start:
-                    next_fragments.append((frag_start, ex_start))
-                if ex_end < frag_end:
-                    next_fragments.append((ex_end, frag_end))
-            fragments = next_fragments
-        result.extend(f for f in fragments if f[1] - f[0] >= min_len_s)
+        frags = [(start, end)]
+        for ex0, ex1 in exclusions:
+            nxt: List[Tuple[float, float]] = []
+            for a, b in frags:
+                if ex1 <= a or ex0 >= b:
+                    nxt.append((a, b))
+                else:
+                    if a < ex0:
+                        nxt.append((a, ex0))
+                    if ex1 < b:
+                        nxt.append((ex1, b))
+            frags = nxt
+        result.extend(f for f in frags if f[1] - f[0] >= min_len_s)
     return sorted(result)
 
 
@@ -162,65 +128,55 @@ def extra_person_exclusions(notes: str) -> List[Exclusion]:
     if "extra person" not in notes.lower():
         return []
     out: List[Exclusion] = []
-    for start_text, end_text in _RANGE.findall(notes):
-        start_s, end_s = parse_mmss(start_text), parse_mmss(end_text)
-        if start_s is not None and end_s is not None and end_s > start_s:
-            out.append(Exclusion(start_s, end_s, "extra person"))
+    for s_txt, e_txt in _RANGE.findall(notes):
+        s, e = parse_mmss(s_txt), parse_mmss(e_txt)
+        if s is not None and e is not None and e > s:
+            out.append(Exclusion(s, e, "extra person"))
     return out
 
 
 def _build_windows(row: Dict[str, object]) -> List[TimeWindow]:
-    """Build task windows for a row, recovering a missing end from the note."""
     notes = str(row.get("notes") or "")
-    note_cut = parse_mmss(notes)  # first MM:SS in the note (the cut time)
+    note_cut = parse_mmss(_RANGE.sub("", notes))
     windows: List[TimeWindow] = []
-    for name, start_key, end_key in TASK_COLUMNS:
-        start_s = parse_mmss(row.get(start_key))
-        end_s = parse_mmss(row.get(end_key))
+    for name, s_key, e_key in TASK_COLUMNS:
+        start_s, end_s = parse_mmss(row.get(s_key)), parse_mmss(row.get(e_key))
         if start_s is None:
             continue
-        if end_s is None:  # camera cut / "video ends": recover from the note
-            end_s = note_cut
-        if end_s is None or end_s <= start_s:
-            continue
-        windows.append(TimeWindow(name, start_s, end_s))
+        end_s = end_s if end_s is not None else note_cut
+        if end_s is not None and end_s > start_s:
+            windows.append(TimeWindow(name, start_s, end_s))
     return windows
 
 
 def build_sessions(
     rows: Sequence[Dict[str, object]], video_dir: Path = DEFAULT_VIDEO_DIR
 ) -> List[SessionTiming]:
-    """Turn raw spreadsheet rows into ``SessionTiming`` records.
-
-    Rows with no task windows at all (e.g. "No camera footage") are skipped.
-    A session with windows but no video on disk is returned with
-    ``video_path=None`` so the mismatch is visible (``is_sampleable`` is False).
-    """
+    """Turn raw spreadsheet rows into ``SessionTiming`` records."""
     sessions: List[SessionTiming] = []
     for row in rows:
         pid = str(row.get("participant_id") or "").strip()
-        camera = str(row.get("camera") or "").strip().upper()
-        if not pid or camera not in CAMERA_TO_ID:
+        cam = str(row.get("camera") or "").strip().upper()
+        if not pid or cam not in CAMERA_TO_ID:
             continue
-        windows = _build_windows(row)
-        if not windows:
+        wins = _build_windows(row)
+        if not wins:
             continue
         notes = str(row.get("notes") or "")
-        exclusions = extra_person_exclusions(notes)
-        for start_text, end_text, reason in MANUAL_EXCLUSIONS.get((pid, camera), []):
-            exclusions.append(
-                Exclusion(parse_mmss(start_text), parse_mmss(end_text), reason)
-            )
-        video_path = video_dir / f"{pid}_FULL_{camera}_compressed.mp4"
+        manual = [
+            Exclusion(parse_mmss(a), parse_mmss(b), reason)
+            for a, b, reason in MANUAL_EXCLUSIONS.get((pid, cam), [])
+        ]
+        vp = video_dir / f"{pid}_FULL_{cam}_compressed.mp4"
         sessions.append(
             SessionTiming(
-                participant_id=pid,
-                camera=camera,
-                camera_id=CAMERA_TO_ID[camera],
-                video_path=video_path if video_path.is_file() else None,
-                windows=windows,
-                exclusions=exclusions,
-                notes=notes,
+                pid,
+                cam,
+                CAMERA_TO_ID[cam],
+                vp if vp.is_file() else None,
+                wins,
+                extra_person_exclusions(notes) + manual,
+                notes,
             )
         )
     return sessions
@@ -232,22 +188,12 @@ def read_xlsx_rows(
     """Read the timing workbook into row dicts (lazy openpyxl import)."""
     import openpyxl
 
-    workbook = openpyxl.load_workbook(xlsx_path, data_only=True)
-    worksheet = workbook[sheet]
-    rows = list(worksheet.iter_rows(values_only=True))
-    keys = (
-        "participant_id",
-        "camera",
-        "grocery_start",
-        "grocery_end",
-        "storybook_start",
-        "storybook_end",
-        "notes",
-    )
-    out: List[Dict[str, object]] = []
-    for values in rows[1:]:  # skip header
-        out.append({key: values[index] for index, key in enumerate(keys)})
-    return out
+    ws = openpyxl.load_workbook(xlsx_path, data_only=True)[sheet]
+    rows = list(ws.iter_rows(values_only=True))
+    return [
+        {k: (vals[i] if i < len(vals) else None) for i, k in enumerate(_KEYS)}
+        for vals in rows[1:]
+    ]
 
 
 def load_session_timings(
@@ -257,74 +203,69 @@ def load_session_timings(
     return build_sessions(read_xlsx_rows(xlsx_path), video_dir=video_dir)
 
 
-def _format_mmss(seconds: float) -> str:
-    return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
+def _fmt(sec: float) -> str:
+    return f"{int(sec // 60):02d}:{int(sec % 60):02d}"
 
 
 def write_summary_csv(sessions: Sequence[SessionTiming], out_path: Path) -> None:
-    """Write a per-session summary (windows, exclusions, valid minutes)."""
+    """Write a per-session summary CSV."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            [
-                "session_id",
-                "participant_id",
-                "camera",
-                "camera_id",
-                "has_video",
-                "windows",
-                "exclusions",
-                "valid_minutes",
-                "sampleable",
-            ]
-        )
-        for session in sessions:
-            windows = "; ".join(
-                f"{w.name} {_format_mmss(w.start_s)}-{_format_mmss(w.end_s)}"
-                for w in session.windows
+    header = [
+        "session_id",
+        "participant_id",
+        "camera",
+        "camera_id",
+        "has_video",
+        "windows",
+        "exclusions",
+        "valid_minutes",
+        "sampleable",
+    ]
+    with out_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(header)
+        for s in sessions:
+            ws = "; ".join(
+                f"{x.name} {_fmt(x.start_s)}-{_fmt(x.end_s)}" for x in s.windows
             )
-            exclusions = "; ".join(
-                f"{_format_mmss(e.start_s)}-{_format_mmss(e.end_s)} ({e.reason})"
-                for e in session.exclusions
+            ex = "; ".join(
+                f"{_fmt(e.start_s)}-{_fmt(e.end_s)} ({e.reason})" for e in s.exclusions
             )
-            writer.writerow(
+            w.writerow(
                 [
-                    session.session_id,
-                    session.participant_id,
-                    session.camera,
-                    session.camera_id,
-                    session.video_path is not None,
-                    windows,
-                    exclusions,
-                    f"{session.valid_seconds() / 60:.2f}",
-                    session.is_sampleable,
+                    s.session_id,
+                    s.participant_id,
+                    s.camera,
+                    s.camera_id,
+                    s.video_path is not None,
+                    ws,
+                    ex,
+                    f"{s.valid_seconds() / 60:.2f}",
+                    s.is_sampleable,
                 ]
             )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Summarize session timing windows.")
-    parser.add_argument("--xlsx", default=str(DEFAULT_XLSX), type=str)
-    parser.add_argument("--video-dir", default=str(DEFAULT_VIDEO_DIR), type=str)
-    parser.add_argument(
-        "--csv",
-        default=str(TRAINING_DATA_DIR / "session_windows.csv"),
-        type=str,
+    p = argparse.ArgumentParser(description="Summarize session timing windows.")
+    p.add_argument("--xlsx", default=str(DEFAULT_XLSX), type=str)
+    p.add_argument("--video-dir", default=str(DEFAULT_VIDEO_DIR), type=str)
+    p.add_argument(
+        "--csv", default=str(TRAINING_DATA_DIR / "session_windows.csv"), type=str
     )
-    args = parser.parse_args()
-    sessions = load_session_timings(Path(args.xlsx), Path(args.video_dir))
-    sampleable = [s for s in sessions if s.is_sampleable]
-    no_video = [s for s in sessions if s.video_path is None]
-    total_minutes = sum(s.valid_seconds() for s in sampleable) / 60
-    print(f"Sessions with windows: {len(sessions)}")
-    print(f"  sampleable (video + valid spans): {len(sampleable)}")
-    print(f"  windows but no video on disk: {len(no_video)}")
-    if no_video:
-        print("   ", ", ".join(s.session_id for s in no_video))
-    print(f"Total sampleable footage: {total_minutes:.1f} min")
-    write_summary_csv(sessions, Path(args.csv))
-    print(f"Wrote {args.csv}")
+    a = p.parse_args()
+    sessions = load_session_timings(Path(a.xlsx), Path(a.video_dir))
+    usable = [s for s in sessions if s.is_sampleable]
+    no_vid = [s for s in sessions if s.video_path is None]
+    mins = sum(s.valid_seconds() for s in usable) / 60
+    print(
+        f"Sessions: {len(sessions)}; sampleable: {len(usable)}; no video: {len(no_vid)}"
+    )
+    if no_vid:
+        print(" ", ", ".join(s.session_id for s in no_vid))
+    print(f"Total sampleable footage: {mins:.1f} min")
+    write_summary_csv(sessions, Path(a.csv))
+    print(f"Wrote {a.csv}")
 
 
 if __name__ == "__main__":

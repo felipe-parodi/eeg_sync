@@ -1,8 +1,4 @@
-"""Apply track ID corrections to tracks and pose CSVs.
-
-Reads a ``track_corrections.json`` produced by the interactive annotator
-and rewrites ``tracks_2d.csv`` and ``pose_3d.csv`` with corrected IDs.
-"""
+"""Apply track ID corrections from ``track_corrections.json`` to tracks and pose CSVs."""
 
 from __future__ import annotations
 
@@ -13,23 +9,16 @@ from typing import Any, Dict
 
 import pandas as pd
 
+from video_analysis._common import build_cli_parser
+
+_ROLE_LABELS = {0: "parent", 1: "child"}
+
 
 def load_corrections(path: Path) -> Dict[int, Dict[int, int]]:
-    """Load corrections JSON.
-
-    Args:
-        path: Path to ``track_corrections.json``.
-
-    Returns:
-        Dict mapping ``frame_idx`` → ``{old_track_id: new_track_id}``.
-
-    Raises:
-        FileNotFoundError: If *path* does not exist.
-    """
+    """Load ``{frame_idx: {old_track_id: new_track_id}}`` from JSON."""
     if not path.exists():
         raise FileNotFoundError(f"Corrections file not found: {path}")
-    with open(path) as f:
-        raw = json.load(f)
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
     return {int(k): {int(ok): int(nv) for ok, nv in v.items()} for k, v in raw.items()}
 
 
@@ -38,31 +27,32 @@ def apply_corrections(
     corrections: Dict[int, Dict[int, int]],
     id_column: str = "track_id",
 ) -> pd.DataFrame:
-    """Apply track ID remapping to a DataFrame.
-
-    For each frame in *corrections*, the ``id_column`` values are remapped
-    according to the old→new mapping.  ID swaps are handled atomically
-    per frame (all remaps applied simultaneously).
-
-    Args:
-        df: DataFrame with ``frame_idx`` and *id_column* columns.
-        corrections: ``{frame_idx: {old_id: new_id}}`` mapping.
-        id_column: Name of the column containing track IDs.
-
-    Returns:
-        New DataFrame with corrected IDs.
-    """
-    df = df.copy()
-    for frame_idx, remap in corrections.items():
-        mask = df["frame_idx"] == frame_idx
-        if not mask.any():
-            continue
-        # Atomic swap: map through a temporary series.
-        original = df.loc[mask, id_column].copy()
-        df.loc[mask, id_column] = original.map(
-            lambda tid, r=remap: r.get(int(tid), int(tid))
-        )
-    return df
+    """Apply atomic per-frame track ID remapping and keep ``track_label`` consistent."""
+    out = df.copy()
+    if out.empty or not corrections:
+        return out
+    flat = {
+        (int(f), int(o)): int(n) for f, r in corrections.items() for o, n in r.items()
+    }
+    frames = out["frame_idx"].to_numpy(dtype=int)
+    old_ids = out[id_column].to_numpy(dtype=int)
+    new_ids = [flat.get((f, tid), tid) for f, tid in zip(frames, old_ids)]
+    out[id_column] = new_ids
+    if "track_label" in out.columns:
+        orig = out["track_label"].astype(str).tolist()
+        uses_roles = any(lbl in ("parent", "child") for lbl in orig)
+        flbl = {(f, tid): lbl for f, tid, lbl in zip(frames, old_ids, orig)}
+        labels = []
+        for f, old_id, new_id, lbl in zip(frames, old_ids, new_ids, orig):
+            if new_id == old_id:
+                labels.append(lbl)
+            elif (uses_roles or lbl in ("parent", "child")) and new_id in _ROLE_LABELS:
+                labels.append(_ROLE_LABELS[new_id])
+            else:
+                fb = f"person_{new_id:02d}" if lbl.startswith("person_") else lbl
+                labels.append(flbl.get((f, new_id), fb))
+        out["track_label"] = labels
+    return out
 
 
 def apply_corrections_to_session(
@@ -73,103 +63,58 @@ def apply_corrections_to_session(
     tracks_output: str = "tracks_2d_corrected.csv",
     pose_output: str = "pose_3d_corrected.csv",
 ) -> Dict[str, Any]:
-    """Apply corrections to tracks and pose CSVs in a session.
-
-    Args:
-        camera_dir: Path to the camera directory.
-        corrections_path: Path to ``track_corrections.json``.
-        tracks_input: Input tracks CSV filename.
-        pose_input: Input pose CSV filename.
-        tracks_output: Output tracks CSV filename.
-        pose_output: Output pose CSV filename.
-
-    Returns:
-        Summary dict with file paths and correction counts.
-    """
+    """Apply corrections to tracks and/or pose CSVs in a camera directory."""
     corrections = load_corrections(corrections_path)
-    n_frames = len(corrections)
-    n_remaps = sum(len(v) for v in corrections.values())
-    print(f"[track-correction] loaded {n_remaps} remaps across {n_frames} frames")
-
-    tracks_path = camera_dir / tracks_input
-    pose_path = camera_dir / pose_input
-
-    if not tracks_path.exists() and not pose_path.exists():
+    targets = [
+        ("tracks", tracks_input, tracks_output),
+        ("pose", pose_input, pose_output),
+    ]
+    if not any((camera_dir / inp).exists() for _, inp, _ in targets):
         raise FileNotFoundError(
-            f"Neither '{tracks_input}' nor '{pose_input}' found in "
-            f"{camera_dir}. Check --session-dir / --camera, or pass "
-            "--tracks-input / --pose-input if your files are named differently."
+            f"Neither '{tracks_input}' nor '{pose_input}' found in {camera_dir}."
         )
-
     summary: Dict[str, Any] = {
         "corrections_file": str(corrections_path),
-        "n_corrected_frames": n_frames,
-        "n_remaps": n_remaps,
+        "n_corrected_frames": len(corrections),
+        "n_remaps": sum(len(v) for v in corrections.values()),
     }
-
-    if tracks_path.exists():
-        tracks_df = pd.read_csv(tracks_path)
-        tracks_df = apply_corrections(tracks_df, corrections)
-        out_path = camera_dir / tracks_output
-        tracks_df.to_csv(out_path, index=False)
-        summary["tracks_output"] = str(out_path)
-        print(f"[track-correction] wrote {out_path}")
-    else:
-        print(f"[track-correction] skipped tracks: '{tracks_input}' not found")
-
-    if pose_path.exists():
-        pose_df = pd.read_csv(pose_path)
-        pose_df = apply_corrections(pose_df, corrections)
-        out_path = camera_dir / pose_output
-        pose_df.to_csv(out_path, index=False)
-        summary["pose_output"] = str(out_path)
-        print(f"[track-correction] wrote {out_path}")
-    else:
-        print(f"[track-correction] skipped pose: '{pose_input}' not found")
-
+    for kind, inp_name, out_name in targets:
+        inp_path = camera_dir / inp_name
+        if inp_path.exists():
+            out_path = camera_dir / out_name
+            res = apply_corrections(pd.read_csv(inp_path), corrections)
+            res.to_csv(out_path, index=False)
+            summary[f"{kind}_output"] = str(out_path)
     return summary
-
-
-# ------------------------------------------------------------------
-# CLI
-# ------------------------------------------------------------------
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="video-correct-tracks",
-        description="Apply track ID corrections from annotator JSON.",
+    specs = [
+        ("--session-dir", str),
+        ("--camera", "camera_a", str),
+        ("--corrections", "track_corrections.json", str),
+        ("--tracks-input", "tracks_2d.csv", str),
+        ("--pose-input", "pose_3d.csv", str),
+        ("--tracks-output", "tracks_2d_corrected.csv", str),
+        ("--pose-output", "pose_3d_corrected.csv", str),
+    ]
+    return build_cli_parser(
+        "video-correct-tracks", "Apply track ID corrections.", specs
     )
-    parser.add_argument("--session-dir", required=True, type=str)
-    parser.add_argument("--camera", default="camera_a", type=str)
-    parser.add_argument(
-        "--corrections",
-        default="track_corrections.json",
-        type=str,
-        help="Corrections JSON filename",
-    )
-    parser.add_argument("--tracks-input", default="tracks_2d.csv", type=str)
-    parser.add_argument("--pose-input", default="pose_3d.csv", type=str)
-    parser.add_argument("--tracks-output", default="tracks_2d_corrected.csv", type=str)
-    parser.add_argument("--pose-output", default="pose_3d_corrected.csv", type=str)
-    return parser
 
 
 def main() -> None:
     """CLI entry point."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
-    session_dir = Path(args.session_dir)
-    camera_dir = session_dir / args.camera
-    corrections_path = camera_dir / args.corrections
+    a = build_arg_parser().parse_args()
+    cam = Path(a.session_dir) / a.camera
     summary = apply_corrections_to_session(
-        camera_dir=camera_dir,
-        corrections_path=corrections_path,
-        tracks_input=args.tracks_input,
-        pose_input=args.pose_input,
-        tracks_output=args.tracks_output,
-        pose_output=args.pose_output,
+        cam,
+        cam / a.corrections,
+        a.tracks_input,
+        a.pose_input,
+        a.tracks_output,
+        a.pose_output,
     )
     print(json.dumps(summary, indent=2))
 

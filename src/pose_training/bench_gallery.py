@@ -1,14 +1,4 @@
-"""Side-by-side gallery of frames where two association variants disagree.
-
-For visual precision checks: renders the baseline (left) and candidate (right)
-assignments on the same frame, grouped by what changed (person added, person
-removed, roles changed). Writes JPEG tiles plus a self-contained local HTML
-page. The page holds participant frames, so keep it local; do not upload it.
-
-Example:
-    uv run python -m pose_training.bench_gallery --baseline deployed \
-        --candidate offline --out data/training/gallery_offline
-"""
+"""Side-by-side HTML diff gallery for frames where two association variants disagree."""
 
 from __future__ import annotations
 
@@ -33,32 +23,29 @@ from pose_training.bench import (
 )
 
 COLORS = {"parent": (0, 200, 0), "child": (0, 140, 255)}
-SKELETON = [
-    (5, 7),
-    (7, 9),
-    (6, 8),
-    (8, 10),
-    (5, 6),
-    (5, 11),
-    (6, 12),
-    (11, 12),
-    (11, 13),
-    (13, 15),
-    (12, 14),
-    (14, 16),
-]
 
 
-def run_variant(camera: BenchCamera, name: str, cache_dir: Path) -> pd.DataFrame:
+def run_variant(
+    camera: BenchCamera,
+    name: str,
+    cache_dir: Path,
+    *,
+    cache: DetCache | None = None,
+    fit: list | None = None,
+) -> pd.DataFrame:
     """Run a named variant on one camera with the fit anchors."""
     import pose_training.assoc_variants  # noqa: F401
     import pose_training.bench as registry
 
-    fit, _ = split_anchors(load_anchor_gold(camera.job_dir, camera.camera_id))
+    anchors = (
+        fit
+        if fit is not None
+        else split_anchors(load_anchor_gold(camera.job_dir, camera.camera_id))[0]
+    )
     if name == "deployed":
-        return deployed_assignment(camera, fit)
-    cache = DetCache.load(cache_dir / f"{camera.key}.npz")
-    return registry.VARIANTS[name](cache, fit)
+        return deployed_assignment(camera, anchors)
+    c = cache if cache is not None else DetCache.load(cache_dir / f"{camera.key}.npz")
+    return registry.VARIANTS[name](c, anchors)
 
 
 def classify_diff(base: dict[str, tuple], cand: dict[str, tuple]) -> str | None:
@@ -67,10 +54,11 @@ def classify_diff(base: dict[str, tuple], cand: dict[str, tuple]) -> str | None:
         return "added"
     if len(cand) < len(base):
         return "removed"
-    for role, box in cand.items():
-        if role not in base or box_iou(box, base[role]) < 0.5:
-            return "changed"
-    return None
+    return (
+        "changed"
+        if any(r not in base or box_iou(b, base[r]) < 0.5 for r, b in cand.items())
+        else None
+    )
 
 
 def _boxes(df: pd.DataFrame) -> dict[int, dict[str, tuple]]:
@@ -90,15 +78,15 @@ def draw(image: np.ndarray, roles: dict[str, tuple], title: str) -> np.ndarray:
     """Draw role boxes (with confidence) on a copy of ``image``."""
     img = image.copy()
     for role, (x1, y1, x2, y2, conf) in roles.items():
-        color = COLORS[role]
-        cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
+        col = COLORS[role]
+        cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), col, 2)
         cv2.putText(
             img,
             f"{role[0].upper()} {conf:.2f}",
             (int(x1) + 2, max(14, int(y1) + 16)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
-            color,
+            col,
             2,
         )
     cv2.putText(img, title, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
@@ -131,9 +119,16 @@ def main() -> None:
         "changed": [],
     }
     counts: dict[str, dict[str, int]] = {}
+    need_cache = args.baseline != "deployed" or args.candidate != "deployed"
     for cam in cameras:
-        base = _boxes(run_variant(cam, args.baseline, args.cache_dir))
-        cand = _boxes(run_variant(cam, args.candidate, args.cache_dir))
+        fit, _ = split_anchors(load_anchor_gold(cam.job_dir, cam.camera_id))
+        cache = DetCache.load(args.cache_dir / f"{cam.key}.npz") if need_cache else None
+        base = _boxes(
+            run_variant(cam, args.baseline, args.cache_dir, cache=cache, fit=fit)
+        )
+        cand = _boxes(
+            run_variant(cam, args.candidate, args.cache_dir, cache=cache, fit=fit)
+        )
         index = pd.read_csv(cam.camera_dir / "frames" / "frame_index.csv")
         names = dict(zip(index["frame_idx"], index["image_name"]))
         diffs: dict[str, list[int]] = {"added": [], "removed": [], "changed": []}
@@ -148,32 +143,31 @@ def main() -> None:
         for kind, frames in diffs.items():
             for f in rng.sample(frames, min(args.per_camera, len(frames))):
                 image = cv2.imread(str(cam.camera_dir / "frames" / names[f]))
+                if image is None:
+                    continue
                 tile = np.hstack(
                     [
-                        draw(image, base.get(f, {}), f"{args.baseline}"),
-                        draw(image, cand.get(f, {}), f"{args.candidate}"),
+                        draw(image, base.get(f, {}), args.baseline),
+                        draw(image, cand.get(f, {}), args.candidate),
                     ]
                 )
-                label = f"{cam.key} frame {f}"
                 cv2.imwrite(str(args.out / f"{kind}_{cam.key}_{f}.jpg"), tile)
-                groups[kind].append((label, tile))
+                groups[kind].append((f"{cam.key} frame {f}", tile))
         print(f"[gallery] {cam.key}: {counts[cam.key]}", flush=True)
 
     parts = [
-        "<html><head><meta charset=utf-8><title>Association diff gallery</title>",
-        "<style>body{font-family:sans-serif;background:#111;color:#eee}"
-        "figure{margin:6px 0}img{width:100%;max-width:1400px}</style></head><body>",
-        f"<h1>{args.baseline} (left) vs {args.candidate} (right)</h1>",
-        "<p>Green = parent, orange = child, number = detection confidence.</p>",
-        "<pre>" + pd.DataFrame(counts).T.to_string() + "</pre>",
+        "<html><head><meta charset=utf-8><title>Association diff gallery</title>"
+        "<style>body{font-family:sans-serif;background:#111;color:#eee}figure{margin:6px 0}img{width:100%;max-width:1400px}</style></head><body>",
+        f"<h1>{args.baseline} (left) vs {args.candidate} (right)</h1>"
+        "<p>Green = parent, orange = child, number = detection confidence.</p>"
+        f"<pre>{pd.DataFrame(counts).T.to_string()}</pre>",
     ]
     for kind, tiles in groups.items():
         parts.append(f"<h2>{kind} ({len(tiles)} shown)</h2>")
         for label, tile in tiles:
-            ok, buf = cv2.imencode(".jpg", tile, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            _, buf = cv2.imencode(".jpg", tile, [cv2.IMWRITE_JPEG_QUALITY, 80])
             parts.append(
-                f"<figure><img src='data:image/jpeg;base64,{base64.b64encode(buf).decode()}'>"
-                f"<figcaption>{label}</figcaption></figure>"
+                f"<figure><img src='data:image/jpeg;base64,{base64.b64encode(buf).decode()}'><figcaption>{label}</figcaption></figure>"
             )
     parts.append("</body></html>")
     (args.out / "gallery.html").write_text("\n".join(parts), encoding="utf-8")

@@ -1,10 +1,4 @@
-"""COCO-17 keypoint constants shared across the pose-training pipeline.
-
-Single source of truth for the keypoint names, the horizontal-flip index, the
-skeleton edges, and the OKS sigmas. Keeping these in one place avoids drift
-between the dataset export (which writes ``flip_idx`` into ``data.yaml``) and
-the evaluation code (which needs the OKS sigmas).
-"""
+"""COCO-17 keypoint constants shared across the pose-training pipeline."""
 
 from __future__ import annotations
 
@@ -12,8 +6,7 @@ from typing import List, Tuple
 
 NUM_KEYPOINTS = 17
 
-# Canonical COCO-17 ordering. gaze_analysis/head_bbox.py relies on indices 0-4
-# being the head group (nose, eyes, ears).
+# Canonical COCO-17 ordering (indices 0-4 are the head group used by gaze_analysis).
 KEYPOINT_NAMES: List[str] = [
     "nose",
     "left_eye",
@@ -34,13 +27,9 @@ KEYPOINT_NAMES: List[str] = [
     "right_ankle",
 ]
 
-# When an image is mirrored horizontally, each keypoint takes the position of
-# its left/right counterpart. Central keypoints (the nose) map to themselves.
-# Ultralytics reads this from data.yaml as ``flip_idx`` and applies it during
-# fliplr augmentation; a wrong value corrupts every left/right joint silently.
+# Horizontal-flip left/right swap table (written to Ultralytics data.yaml).
 FLIP_IDX: List[int] = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
 
-# COCO-17 skeleton edges (0-indexed), matching video_analysis.visualize_pose_tracks.
 SKELETON_EDGES: Tuple[Tuple[int, int], ...] = (
     (0, 1),
     (0, 2),
@@ -60,8 +49,6 @@ SKELETON_EDGES: Tuple[Tuple[int, int], ...] = (
     (14, 16),
 )
 
-# Standard COCO OKS per-keypoint sigmas, used for object-keypoint-similarity
-# during evaluation (Phase 5).
 OKS_SIGMAS: List[float] = [
     0.026,
     0.025,
@@ -84,14 +71,8 @@ OKS_SIGMAS: List[float] = [
 
 
 def validate_flip_idx() -> None:
-    """Raise if FLIP_IDX is not a valid involution permutation of the keypoints.
-
-    Raises:
-        ValueError: If FLIP_IDX is not a permutation of range(NUM_KEYPOINTS)
-            or is not its own inverse.
-    """
+    """Raise ValueError if FLIP_IDX is not a valid involution of 0..16."""
     if sorted(FLIP_IDX) != list(range(NUM_KEYPOINTS)):
         raise ValueError("FLIP_IDX must be a permutation of range(NUM_KEYPOINTS)")
-    for index, mapped in enumerate(FLIP_IDX):
-        if FLIP_IDX[mapped] != index:
-            raise ValueError("FLIP_IDX must be its own inverse (an involution)")
+    if any(FLIP_IDX[mapped] != idx for idx, mapped in enumerate(FLIP_IDX)):
+        raise ValueError("FLIP_IDX must be its own inverse (an involution)")

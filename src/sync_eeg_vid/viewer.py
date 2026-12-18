@@ -1,7 +1,10 @@
 """Interactive video frame viewer for precise synchronization."""
 
+from __future__ import annotations
+
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -12,136 +15,159 @@ try:
 except ImportError:
     cv2 = None
 
-# Video viewer constants
-# Linux/Windows arrow keys
-ARROW_KEY_LEFT = 81
-ARROW_KEY_RIGHT = 83
-ARROW_KEY_UP = 82
-ARROW_KEY_DOWN = 84
+ARROW_KEY_LEFT, ARROW_KEY_RIGHT, ARROW_KEY_UP, ARROW_KEY_DOWN = 81, 83, 82, 84
+ARROW_KEYS_LEFT = frozenset({81, 65361, 63234, 2424832})
+ARROW_KEYS_RIGHT = frozenset({83, 65363, 63235, 2555904})
+ARROW_KEYS_UP = frozenset({82, 65362, 63232, 2490368})
+ARROW_KEYS_DOWN = frozenset({84, 65364, 63233, 2621440})
+KEY_ESC, KEY_ENTER, KEY_ENTER_LF = 27, 13, 10
+MAX_DISPLAY_WIDTH, KEYBOARD_POLL_MS = 1920, 50
+MAX_CACHE_FRAMES, MAX_DECODE_FAILURES = 60, 5
 
-# macOS arrow keys (when masked with 0xFF)
-# macOS returns 63234, 63235, 63232, 63233 which become 2, 3, 0, 1
-ARROW_KEY_LEFT_MAC = 2
-ARROW_KEY_RIGHT_MAC = 3
-ARROW_KEY_UP_MAC = 0
-ARROW_KEY_DOWN_MAC = 1
+_NAV_SPEC: List[Tuple[Any, Optional[float], int]] = [
+    (ARROW_KEYS_LEFT, None, -1),
+    (ARROW_KEYS_RIGHT, None, 1),
+    (ARROW_KEYS_UP, 1.0, 1),
+    (ARROW_KEYS_DOWN, 1.0, -1),
+    ((ord(","), ord("<")), 10.0, -1),
+    ((ord("."), ord(">")), 10.0, 1),
+    ((ord("["), ord("{")), 60.0, -1),
+    ((ord("]"), ord("}")), 60.0, 1),
+]
+_NAV_KEYS = {k: (sec, sgn) for ks, sec, sgn in _NAV_SPEC for k in ks}
+_WASD_KEYS: Dict[int, Tuple[Optional[float], int]] = {
+    ord("a"): (None, -1),
+    ord("d"): (None, 1),
+    ord("w"): (1.0, 1),
+    ord("s"): (1.0, -1),
+}
 
-KEY_ESC = 27
-KEY_ENTER = 13
-KEY_NO_PRESS = 255
 
-# Navigation step sizes (in seconds)
-STEP_SINGLE_FRAME = 1.0  # Will be divided by FPS
-STEP_ONE_SECOND = 1.0
-STEP_TEN_SECONDS = 10.0
-STEP_ONE_MINUTE = 60.0
-
-# Display settings
-MAX_DISPLAY_WIDTH = 1920
-KEYBOARD_POLL_MS = 1
-DEBUG_KEY_EVENTS = False
+def _norm_key(key: int) -> int:
+    """Lowercase ASCII letters while keeping extended keycodes intact."""
+    return key + 32 if 65 <= key <= 90 else key
 
 
 class VideoFrameViewer:
-    """
-    ULTRA-FAST interactive video frame viewer for precise synchronization.
-
-    Optimized for long videos (2+ hours) with efficient frame seeking
-    and responsive controls.
-    """
+    """Fast interactive video frame viewer with LRU caching and cross-platform keys."""
 
     def __init__(
         self, video_path: Union[str, Path], max_display_width: int = MAX_DISPLAY_WIDTH
-    ):
-        """
-        Initialize video viewer.
-
-        Args:
-            video_path: Path to video file
-            max_display_width: Max width for display (auto-downscale if larger)
-
-        Raises:
-            FileNotFoundError: If video file doesn't exist
-            ValueError: If video can't be opened or has invalid properties
-        """
+    ) -> None:
         _require_cv2()
         self.video_path = _validate_file_exists(video_path)
         self.max_display_width = max_display_width
-
-        # Open video
         self.cap = cv2.VideoCapture(str(self.video_path))
         if not self.cap.isOpened():
             raise ValueError(f"Could not open video file: {video_path}")
 
-        # Get and validate video properties
-        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
+        self.fps = float(self.cap.get(cv2.CAP_PROP_FPS))
         self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-        if self.fps <= 0:
-            self.cap.release()
-            raise ValueError(f"Invalid FPS: {self.fps}")
-        if self.total_frames <= 0:
-            self.cap.release()
-            raise ValueError(f"Invalid frame count: {self.total_frames}")
+        if self.fps <= 0 or self.total_frames <= 0:
+            self.close()
+            raise ValueError(
+                f"Invalid metadata: fps={self.fps}, frames={self.total_frames}"
+            )
 
         self.duration = self.total_frames / self.fps
+        self.scale = min(1.0, max_display_width / self.width) if self.width else 1.0
+        self.frame_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._last_read_frame: Optional[int] = None
 
-        # Calculate display scaling
-        self.scale = 1.0
-        if self.width > max_display_width:
-            self.scale = max_display_width / self.width
+    def close(self) -> None:
+        """Release OpenCV capture handle without affecting other windows."""
+        cap = getattr(self, "cap", None)
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
 
-        # Frame cache for instant navigation
-        self.frame_cache: Dict[int, np.ndarray] = {}
+    def __enter__(self) -> VideoFrameViewer:
+        return self
 
-    def __del__(self):
-        """Ensure video capture is released."""
-        if cv2 is None:
-            return
-        if hasattr(self, "cap"):
-            self.cap.release()
-            cv2.destroyAllWindows()
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
     def jump_to_timestamp(self, timestamp: Union[str, float]) -> None:
-        """
-        Jump to specific timestamp in video.
-
-        Args:
-            timestamp: Time in seconds or "M:SS" format
-        """
-        if isinstance(timestamp, str):
-            time_sec = parse_timestamp(timestamp)
-        else:
-            time_sec = float(timestamp)
-
-        frame_num = int(time_sec * self.fps)
-        frame_num = max(0, min(frame_num, self.total_frames - 1))
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+        """Seek video capture to ``timestamp`` (seconds or ``M:SS``/``H:MM:SS``)."""
+        idx = max(
+            0, min(int(parse_timestamp(timestamp) * self.fps), self.total_frames - 1)
+        )
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        self._last_read_frame = None
 
     def _read_frame(self, frame_num: int) -> Optional[np.ndarray]:
-        """
-        Read frame from video with caching.
-
-        Args:
-            frame_num: Frame number to read
-
-        Returns:
-            Frame as numpy array, or None if failed
-        """
-        # Check cache first
+        """Read ``frame_num`` using a 60-frame LRU cache and sequential-read shortcut."""
         if frame_num in self.frame_cache:
+            self.frame_cache.move_to_end(frame_num)
             return self.frame_cache[frame_num].copy()
-
-        # Seek to frame BEFORE reading (cap.read() advances position!)
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+        if self._last_read_frame is None or frame_num != self._last_read_frame + 1:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
         ret, frame = self.cap.read()
-        if ret:
-            # Cache current frame
-            self.frame_cache = {frame_num: frame.copy()}
-            return frame
-        return None
+        if not ret or frame is None:
+            self._last_read_frame = None
+            return None
+        self._last_read_frame = frame_num
+        self.frame_cache[frame_num] = frame.copy()
+        if len(self.frame_cache) > MAX_CACHE_FRAMES:
+            self.frame_cache.popitem(last=False)
+        return frame
+
+    def _render_hud(
+        self,
+        frame: np.ndarray,
+        current_frame: int,
+        current_time: float,
+        extra_lines: List[Tuple[str, Tuple[int, int, int], float]],
+    ) -> np.ndarray:
+        """Resize frame if needed and draw non-overlapping status HUD."""
+        if self.scale < 1.0:
+            sz = (int(self.width * self.scale), int(self.height * self.scale))
+            disp = cv2.resize(frame, sz, interpolation=cv2.INTER_LINEAR)
+        else:
+            disp = frame.copy()
+
+        dh, dw = disp.shape[:2]
+        s = min(1.0, max(0.45, dw / 1280.0))
+        fs, th, lh = 1.4 * s, max(1, int(round(2 * s))), int(28 * s)
+        th2 = max(1, th - 1)
+        bw = min(dw - 20, int(580 * s))
+        bh = min(dh - 20, int(100 * s) + len(extra_lines) * lh)
+        cv2.rectangle(disp, (10, 10), (10 + bw, 10 + bh), (0, 0, 0), -1)
+
+        t_str = format_time(current_time)
+        f_str = f"Frame {current_frame}/{self.total_frames}"
+        rows = [
+            (int(48 * s), t_str, (0, 255, 0), fs, cv2.FONT_HERSHEY_DUPLEX, th),
+            (
+                int(80 * s),
+                f_str,
+                (255, 255, 255),
+                fs * 0.52,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                th2,
+            ),
+        ]
+        for i, (txt, col, rel) in enumerate(extra_lines, 1):
+            rows.append(
+                (
+                    int(80 * s) + i * lh,
+                    txt,
+                    col,
+                    fs * rel,
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    th2,
+                )
+            )
+        for ry, txt, col, sc, font, thick in rows:
+            cv2.putText(disp, txt, (20, ry), font, sc, col, thick)
+        return disp
 
     def _create_display_frame(
         self,
@@ -150,323 +176,133 @@ class VideoFrameViewer:
         current_time: float,
         paused: bool = True,
     ) -> np.ndarray:
-        """
-        Create display frame with overlay.
-
-        Args:
-            frame: Original frame
-            current_frame: Current frame number
-            current_time: Current time in seconds
-            paused: If True, show "PAUSED" indicator
-
-        Returns:
-            Frame with timestamp overlay
-        """
-        # Scale if needed
-        if self.scale < 1.0:
-            new_width = int(self.width * self.scale)
-            new_height = int(self.height * self.scale)
-            display_frame = cv2.resize(
-                frame, (new_width, new_height), interpolation=cv2.INTER_LINEAR
-            )
-        else:
-            display_frame = frame.copy()
-
-        # Format timestamp
-        time_str = format_time(current_time)
-        frame_str = f"Frame {current_frame}/{self.total_frames}"
-
-        # Calculate overlay scaling
-        overlay_scale = self.scale if self.scale < 1.0 else 1.0
-        font_scale = 1.5 * overlay_scale
-        thickness = max(1, int(2 * overlay_scale))
-
-        # Draw background rectangle
-        cv2.rectangle(
-            display_frame,
-            (10, 10),
-            (int(550 * overlay_scale), int(130 * overlay_scale)),
-            (0, 0, 0),
-            -1,
+        """Create display frame with single-mark timestamp overlay."""
+        extra = (
+            [("[PAUSED - Arrows/WASD to navigate]", (0, 255, 255), 0.48)]
+            if paused
+            else []
         )
+        return self._render_hud(frame, current_frame, current_time, extra)
 
-        # Draw timestamp
-        cv2.putText(
-            display_frame,
-            time_str,
-            (20, int(50 * overlay_scale)),
-            cv2.FONT_HERSHEY_DUPLEX,
-            font_scale,
-            (0, 255, 0),
-            thickness,
+    def _handle_key(
+        self, key: int, current_frame: int, current_time: float
+    ) -> Optional[Dict[str, Any]]:
+        """Handle mark/quit keys for single-frame mode."""
+        k = _norm_key(key)
+        if k in (ord("q"), KEY_ESC):
+            return {}
+        if k == ord(" "):
+            tf = format_time(current_time)
+            print(f"\nMarked: Frame {current_frame} at {tf} ({current_time:.4f}s)")
+            return {
+                "frame_number": current_frame,
+                "timestamp": current_time,
+                "time_formatted": tf,
+                "marked": True,
+            }
+        return None
+
+    def _calculate_new_frame(
+        self, key: int, current_frame: int, allow_wasd: bool = True
+    ) -> int:
+        """Compute new clamped frame index for navigation keycodes."""
+        k = _norm_key(key)
+        spec = _NAV_KEYS.get(k) or (_WASD_KEYS.get(k) if allow_wasd else None)
+        if spec is None:
+            return current_frame
+        secs, sign = spec
+        step = 1 if secs is None else max(1, int(self.fps * secs))
+        return max(0, min(current_frame + sign * step, self.total_frames - 1))
+
+    def _run_viewer_loop(
+        self,
+        window_name: str,
+        start_timestamp: Optional[Union[str, float]],
+        render_fn: Callable[[np.ndarray, int, float], np.ndarray],
+        on_key: Callable[[int, int, float], Tuple[bool, Any, bool]],
+        cancel_value: Any,
+    ) -> Any:
+        """Unified OpenCV event loop with window-close detection and safe teardown."""
+        if start_timestamp is not None:
+            self.jump_to_timestamp(start_timestamp)
+        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        cur = max(
+            0, min(int(self.cap.get(cv2.CAP_PROP_POS_FRAMES)), self.total_frames - 1)
         )
+        cur_t, redraw, first, fails = cur / self.fps, True, True, 0
+        try:
+            while True:
+                if redraw:
+                    frame = self._read_frame(cur)
+                    if frame is None:
+                        fails += 1
+                        if cur > 0 and fails < MAX_DECODE_FAILURES:
+                            cur -= 1
+                            continue
+                        raise RuntimeError(
+                            f"Could not decode frame {cur} ({self.video_path.name})"
+                        )
+                    fails, cur_t = 0, cur / self.fps
+                    cv2.imshow(window_name, render_fn(frame, cur, cur_t))
+                    if first:
+                        for v in (1, 0):
+                            try:
+                                cv2.setWindowProperty(
+                                    window_name, cv2.WND_PROP_TOPMOST, v
+                                )
+                            except Exception:
+                                pass
+                        first = False
+                    redraw = False
 
-        # Draw frame number
-        cv2.putText(
-            display_frame,
-            frame_str,
-            (20, int(85 * overlay_scale)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale * 0.53,
-            (255, 255, 255),
-            max(1, thickness - 1),
-        )
+                key = cv2.waitKeyEx(KEYBOARD_POLL_MS)
+                try:
+                    if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                        return cancel_value
+                except cv2.error:
+                    return cancel_value
+                if key == -1:
+                    continue
 
-        # Draw PAUSED indicator
-        if paused:
-            cv2.putText(
-                display_frame,
-                "[PAUSED - Use arrows to navigate]",
-                (20, int(115 * overlay_scale)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                font_scale * 0.5,
-                (0, 255, 255),  # Yellow
-                max(1, thickness - 1),
-            )
-
-        return display_frame
+                done, val, want_redraw = on_key(key, cur, cur_t)
+                if done:
+                    return val
+                if want_redraw:
+                    redraw = True
+                    continue
+                nxt = self._calculate_new_frame(key, cur, allow_wasd=True)
+                if nxt != cur:
+                    cur, redraw = nxt, True
+        finally:
+            try:
+                cv2.destroyWindow(window_name)
+                cv2.waitKey(1)
+            except cv2.error:
+                pass
+            self.close()
 
     def find_frame(
         self,
         window_name: str = "Frame Finder",
         start_timestamp: Optional[Union[str, float]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Interactive frame finder with keyboard navigation.
-
-        Controls:
-        - LEFT/RIGHT arrows: ±1 frame
-        - UP/DOWN arrows: ±1 second
-        - , / . keys: ±10 seconds
-        - [ / ] keys: ±1 minute
-        - SPACE: Mark frame and exit
-        - Q/ESC: Quit without marking
-
-        Args:
-            window_name: Name for OpenCV window
-            start_timestamp: Optional starting timestamp
-
-        Returns:
-            Dict with frame info if marked, None if cancelled
-        """
-        # Jump to start position if provided
-        if start_timestamp is not None:
-            self.jump_to_timestamp(start_timestamp)
-
-        # Print info
-        print(f"\n{'='*60}")
-        print("OPENING VIDEO WINDOW - LOOK FOR IT ON YOUR SCREEN!")
-        print(f"{'='*60}")
-        print(f"\nVideo: {self.video_path.name}")
+        """Interactive single-frame finder; returns frame dict or ``{}`` if cancelled."""
         print(
-            f"Duration: {format_time(self.duration)} | "
-            f"FPS: {self.fps:.1f} | "
-            f"Frames: {self.total_frames}"
+            f"\nVideo: {self.video_path.name} ({format_time(self.duration)}, {self.fps:.1f} fps)"
         )
+        print("Arrows/WASD +-1f/+-1s | ,/. +-10s | [/] +-1m | SPACE mark | Q/ESC quit")
 
-        if self.scale < 1.0:
-            print(
-                f"Auto-downscaling for speed: "
-                f"{self.width}px → {self.max_display_width}px"
-            )
+        def _on_key(key: int, idx: int, t: float) -> Tuple[bool, Any, bool]:
+            res = self._handle_key(key, idx, t)
+            return (True, res, False) if res is not None else (False, None, False)
 
-        if start_timestamp is not None:
-            start_time = parse_timestamp(start_timestamp)
-            print(f"→ Jumped to {format_time(start_time)}")
-
-        print("\nControls:")
-        print("  A/D or ← →:         ±1 frame")
-        print("  W/S or ↑ ↓:         ±1 second")
-        print("  , / . keys:         ±10 seconds")
-        print("  [ / ] keys:         ±1 minute")
-        print("  SPACE:              Mark frame and EXIT")
-        print("  Q/ESC:              Quit")
-
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-
-        # Initial display - get starting frame position
-        current_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
-        needs_redraw = True
-
-        # Flag to set window to topmost after first frame is shown
-        first_display = True
-
-        try:
-            while True:
-                # Only redraw if needed (key was pressed)
-                if needs_redraw:
-                    # DON'T call cap.get() here - it returns position AFTER last read!
-                    # Use the manually tracked current_frame instead
-                    current_time = current_frame / self.fps
-
-                    # Read frame
-                    frame = self._read_frame(current_frame)
-                    if frame is None:
-                        # Hit end of video, go back one frame
-                        current_frame = max(0, current_frame - 1)
-                        continue
-
-                    # Create display with PAUSED indicator
-                    display_frame = self._create_display_frame(
-                        frame, current_frame, current_time, paused=True
-                    )
-                    cv2.imshow(window_name, display_frame)
-
-                    # On first display, try to bring window to front
-                    if first_display:
-                        try:
-                            cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 1)
-                            # Then turn off topmost so user can move it if needed
-                            cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 0)
-                        except Exception:
-                            pass  # Ignore if property not supported
-                        first_display = False
-                        print(
-                            f"\n>>> VIDEO WINDOW OPENED: '{window_name}' - Check your screen! <<<"
-                        )
-
-                    needs_redraw = False
-
-                # Wait for key press (PAUSED - no continuous redraw!)
-                key = cv2.waitKey(0) & 0xFF
-
-                # Process key
-                result = self._handle_key(key, current_frame, current_time)
-                if result is not None:
-                    return result  # User marked frame or quit
-
-                # Check if navigation key was pressed
-                new_frame = self._calculate_new_frame(key, current_frame)
-                if new_frame != current_frame:
-                    current_frame = new_frame
-                    needs_redraw = True
-
-        finally:
-            cv2.destroyWindow(window_name)
-            cv2.waitKey(1)  # Process window events on macOS
-            cv2.destroyAllWindows()
-
-    def _handle_key(
-        self, key: int, current_frame: int, current_time: float
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Handle keyboard input.
-
-        Args:
-            key: Key code
-            current_frame: Current frame number
-            current_time: Current time in seconds
-
-        Returns:
-            Result dict if user marked frame or cancelled, None to continue
-        """
-        if DEBUG_KEY_EVENTS:
-            # Debug: Print key code and action (use spaces to clear previous line)
-            key_name = self._get_key_name(key)
-            print(f"[DEBUG] Key: {key} ({key_name})                    ", end="\r")
-
-        # Quit
-        if key == ord("q") or key == KEY_ESC:
-            print("\n✗ Cancelled")
-            return {}  # Empty dict signals cancellation
-
-        # Mark frame
-        if key == ord(" "):
-            result = {
-                "frame_number": current_frame,
-                "timestamp": current_time,
-                "time_formatted": format_time(current_time),
-                "marked": True,
-            }
-            print(
-                f"\n✓ Marked: Frame {current_frame} at "
-                f"{format_time(current_time)} ({current_time:.4f}s)"
-            )
-            return result
-
-        # No action taken (navigation is handled separately)
-        return None
-
-    def _get_key_name(self, key: int) -> str:
-        """Get human-readable name for key code."""
-        key_map = {
-            ARROW_KEY_LEFT: "LEFT",
-            ARROW_KEY_RIGHT: "RIGHT",
-            ARROW_KEY_UP: "UP",
-            ARROW_KEY_DOWN: "DOWN",
-            ARROW_KEY_LEFT_MAC: "LEFT(mac)",
-            ARROW_KEY_RIGHT_MAC: "RIGHT(mac)",
-            ARROW_KEY_UP_MAC: "UP(mac)",
-            ARROW_KEY_DOWN_MAC: "DOWN(mac)",
-            ord("a"): "A",
-            ord("d"): "D",
-            ord("w"): "W",
-            ord("s"): "S",
-            ord("q"): "Q",
-            ord(" "): "SPACE",
-            KEY_ESC: "ESC",
-            KEY_ENTER: "ENTER",
-        }
-        return key_map.get(key, "?")
-
-    def _calculate_new_frame(
-        self, key: int, current_frame: int, allow_wasd: bool = True
-    ) -> int:
-        """
-        Calculate new frame based on key press.
-
-        Args:
-            key: Key code
-            current_frame: Current frame number
-            allow_wasd: If True, allow W/A/S/D keys for navigation (default True)
-                        If False, only arrow keys work (for multi-clap mode)
-
-        Returns:
-            New frame number
-        """
-        # Single frame navigation (arrow keys + A/D fallback)
-        # Support both Linux (81/83) and macOS (2/3) arrow codes
-        if key in [ARROW_KEY_RIGHT, ARROW_KEY_RIGHT_MAC]:
-            return min(current_frame + 1, self.total_frames - 1)
-        elif key == ord("d") and allow_wasd:
-            return min(current_frame + 1, self.total_frames - 1)
-        elif key in [ARROW_KEY_LEFT, ARROW_KEY_LEFT_MAC]:
-            return max(current_frame - 1, 0)
-        elif key == ord("a") and allow_wasd:
-            return max(current_frame - 1, 0)
-
-        # 1 second navigation (arrow keys + W/S fallback)
-        # Support both Linux (82/84) and macOS (0/1) arrow codes
-        elif key in [ARROW_KEY_UP, ARROW_KEY_UP_MAC]:
-            return min(
-                current_frame + int(self.fps * STEP_ONE_SECOND), self.total_frames - 1
-            )
-        elif key == ord("w") and allow_wasd:
-            return min(
-                current_frame + int(self.fps * STEP_ONE_SECOND), self.total_frames - 1
-            )
-        elif key in [ARROW_KEY_DOWN, ARROW_KEY_DOWN_MAC]:
-            return max(current_frame - int(self.fps * STEP_ONE_SECOND), 0)
-        elif key == ord("s") and allow_wasd:
-            return max(current_frame - int(self.fps * STEP_ONE_SECOND), 0)
-
-        # 10 second navigation
-        elif key == ord(",") or key == ord("<"):
-            return max(current_frame - int(self.fps * STEP_TEN_SECONDS), 0)
-        elif key == ord(".") or key == ord(">"):
-            return min(
-                current_frame + int(self.fps * STEP_TEN_SECONDS), self.total_frames - 1
-            )
-
-        # 1 minute navigation
-        elif key == ord("[") or key == ord("{"):
-            return max(current_frame - int(self.fps * STEP_ONE_MINUTE), 0)
-        elif key == ord("]") or key == ord("}"):
-            return min(
-                current_frame + int(self.fps * STEP_ONE_MINUTE), self.total_frames - 1
-            )
-
-        return current_frame
+        return self._run_viewer_loop(
+            window_name,
+            start_timestamp,
+            lambda f, idx, t: self._create_display_frame(f, idx, t, paused=True),
+            _on_key,
+            {},
+        )
 
     def find_multiple_frames(
         self,
@@ -474,301 +310,48 @@ class VideoFrameViewer:
         start_timestamp: Optional[Union[str, float]] = None,
         expected_count: Optional[int] = None,
     ) -> Optional[List[Dict[str, Any]]]:
-        """
-        Interactive multi-frame marker for clap synchronization.
-
-        Controls:
-        - C: Mark a clap at current frame
-        - U: Undo last marked clap
-        - ENTER/SPACE: Save and exit
-        - A/D or ← →: ±1 frame
-        - W/S or ↑ ↓: ±1 second
-        - , / . keys: ±10 seconds
-        - [ / ] keys: ±1 minute
-        - Q/ESC: Quit without saving
-
-        Args:
-            window_name: Name for OpenCV window
-            start_timestamp: Optional starting timestamp
-            expected_count: Optional expected number of claps to mark
-
-        Returns:
-            List of marked frame dicts if saved, None if cancelled
-        """
-        # Jump to start position if provided
-        if start_timestamp is not None:
-            self.jump_to_timestamp(start_timestamp)
-
-        # Print info
-        print(f"\n{'='*60}")
-        print("MULTI-CLAP MARKING MODE")
-        print(f"{'='*60}")
-        print(f"\nVideo: {self.video_path.name}")
+        """Interactive multi-clap frame marker; returns list of clap dicts or ``None``."""
         print(
-            f"Duration: {format_time(self.duration)} | "
-            f"FPS: {self.fps:.1f} | "
-            f"Frames: {self.total_frames}"
+            f"\nMulti-clap: {self.video_path.name} | C mark | U undo | ENTER save | Q quit"
         )
+        marked: List[Dict[str, Any]] = []
 
-        if expected_count:
-            print(f"\n⚠ Please mark exactly {expected_count} claps")
-
-        if start_timestamp is not None:
-            start_time = parse_timestamp(start_timestamp)
-            print(f"→ Jumped to {format_time(start_time)}")
-
-        print("\nControls:")
-        print("  C:                  Mark clap at current frame")
-        print("  U:                  Undo last marked clap")
-        print("  ENTER/SPACE:        Save and EXIT")
-        print("  ← →:                ±1 frame")
-        print("  ↑ ↓:                ±1 second")
-        print("  , / . keys:         ±10 seconds")
-        print("  [ / ] keys:         ±1 minute")
-        print("  Q/ESC:              Quit without saving")
-
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-
-        # Track marked claps
-        marked_claps: List[Dict[str, Any]] = []
-
-        # Initial display - get starting frame position
-        current_frame = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
-        needs_redraw = True
-
-        # Flag to set window to topmost after first frame is shown
-        first_display = True
-
-        try:
-            while True:
-                # Only redraw if needed
-                if needs_redraw:
-                    # DON'T call cap.get() here - use manually tracked current_frame
-                    current_time = current_frame / self.fps
-
-                    # Read frame
-                    frame = self._read_frame(current_frame)
-                    if frame is None:
-                        current_frame = max(0, current_frame - 1)
-                        continue
-
-                    # Create display with marked claps overlay
-                    display_frame = self._create_multi_clap_display(
-                        frame, current_frame, current_time, marked_claps, expected_count
-                    )
-                    cv2.imshow(window_name, display_frame)
-
-                    # On first display, try to bring window to front
-                    if first_display:
-                        try:
-                            cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 1)
-                            # Then turn off topmost so user can move it if needed
-                            cv2.setWindowProperty(window_name, cv2.WND_PROP_TOPMOST, 0)
-                        except Exception:
-                            pass  # Ignore if property not supported
-                        first_display = False
-                        print(
-                            f"\n>>> VIDEO WINDOW OPENED: '{window_name}' - Check your screen! <<<"
-                        )
-
-                    needs_redraw = False
-
-                # Wait for key press
-                key = cv2.waitKey(0) & 0xFF
-
-                if DEBUG_KEY_EVENTS:
-                    # Debug key code
-                    key_name = self._get_key_name(key)
-                    print(
-                        f"[DEBUG] Key: {key} ({key_name})                    ", end="\r"
-                    )
-
-                # Handle clap marking keys
-                if key == ord("c"):
-                    # Mark clap and update display immediately
-                    clap_info = {
-                        "frame_number": current_frame,
-                        "timestamp": current_time,
-                        "time_formatted": format_time(current_time),
-                    }
-                    marked_claps.append(clap_info)
-                    print(
-                        f"\n✓ Marked clap #{len(marked_claps)} at "
-                        f"{format_time(current_time)} (frame {current_frame})"
-                    )
-                    # Redraw to update clap counter display (Bug fix #2)
-                    needs_redraw = True
-
-                elif key == ord("u"):
-                    # Undo last clap
-                    if marked_claps:
-                        removed = marked_claps.pop()
-                        print(
-                            f"\n↶ Undid clap at "
-                            f"{removed['time_formatted']} "
-                            f"(frame {removed['frame_number']})"
-                        )
-                        # Redraw to update clap count display
-                        needs_redraw = True
-                    else:
-                        print("\n⚠ No claps to undo", end="\r")
-
-                # Save and exit
-                elif key == ord(" ") or key == KEY_ENTER:  # SPACE or ENTER
-                    if not marked_claps:
-                        print(
-                            "\n⚠ No claps marked! Press C to mark claps, or Q to quit"
-                        )
-                        continue
-
-                    if expected_count and len(marked_claps) != expected_count:
-                        print(
-                            f"\n⚠ Expected {expected_count} claps, "
-                            f"but you marked {len(marked_claps)}. "
-                            "Saving with mismatched counts.",
-                        )
-
-                    print(f"\n✓ Saved {len(marked_claps)} claps!")
-                    return marked_claps
-
-                # Quit
-                elif key == ord("q") or key == KEY_ESC:  # Q or ESC
-                    print("\n✗ Cancelled (no claps saved)")
-                    return None
-
-                # Navigation (disable W/A/S/D to avoid conflicts with C key)
-                else:
-                    new_frame = self._calculate_new_frame(
-                        key, current_frame, allow_wasd=False
-                    )
-                    if new_frame != current_frame:
-                        current_frame = new_frame
-                        needs_redraw = True
-
-        finally:
-            cv2.destroyWindow(window_name)
-            cv2.waitKey(1)  # Process window events on macOS
-            cv2.destroyAllWindows()
-
-    def _create_multi_clap_display(
-        self,
-        frame: np.ndarray,
-        current_frame: int,
-        current_time: float,
-        marked_claps: List[Dict[str, Any]],
-        expected_count: Optional[int] = None,
-    ) -> np.ndarray:
-        """
-        Create display frame with multi-clap marking overlay.
-
-        Args:
-            frame: Original frame
-            current_frame: Current frame number
-            current_time: Current time in seconds
-            marked_claps: List of marked clap dictionaries
-            expected_count: Expected number of claps (for progress display)
-
-        Returns:
-            Frame with overlay
-        """
-        # Scale if needed
-        if self.scale < 1.0:
-            new_width = int(self.width * self.scale)
-            new_height = int(self.height * self.scale)
-            display_frame = cv2.resize(
-                frame, (new_width, new_height), interpolation=cv2.INTER_LINEAR
+        def _render(frame: np.ndarray, idx: int, t: float) -> np.ndarray:
+            cnt = (
+                f"Marked: {len(marked)}/{expected_count}"
+                if expected_count
+                else f"Marked: {len(marked)}"
             )
-        else:
-            display_frame = frame.copy()
+            ok = not expected_count or len(marked) == expected_count
+            lines: List[Tuple[str, Tuple[int, int, int], float]] = [
+                (f"{cnt} claps", (0, 255, 0) if ok else (0, 165, 255), 0.48)
+            ]
+            if marked:
+                s = ", ".join(c["time_formatted"] for c in marked[-5:])
+                lines.append((f"Claps: {s}", (100, 200, 255), 0.43))
+            lines.append(("[C: mark | U: undo | ENTER: save]", (200, 200, 200), 0.43))
+            return self._render_hud(frame, idx, t, lines)
 
-        # Calculate overlay scaling
-        overlay_scale = self.scale if self.scale < 1.0 else 1.0
-        font_scale = 1.5 * overlay_scale
-        thickness = max(1, int(2 * overlay_scale))
+        def _on_key(key: int, idx: int, t: float) -> Tuple[bool, Any, bool]:
+            k = _norm_key(key)
+            if k == ord("c"):
+                if any(c["frame_number"] == idx for c in marked):
+                    return False, None, False
+                tf = format_time(t)
+                marked.append(
+                    {"frame_number": idx, "timestamp": t, "time_formatted": tf}
+                )
+                print(f"\nMarked clap #{len(marked)} at {tf} (frame {idx})")
+                return False, None, True
+            if k == ord("u") and marked:
+                marked.pop()
+                return False, None, True
+            if k in (ord(" "), KEY_ENTER, KEY_ENTER_LF) and marked:
+                return True, marked, False
+            if k in (ord("q"), KEY_ESC):
+                return True, None, False
+            return False, None, False
 
-        # Format timestamp
-        time_str = format_time(current_time)
-        frame_str = f"Frame {current_frame}/{self.total_frames}"
-
-        # Count display
-        if expected_count:
-            count_str = f"Marked: {len(marked_claps)}/{expected_count} claps"
-        else:
-            count_str = f"Marked: {len(marked_claps)} claps"
-
-        # Draw background rectangle
-        bg_height = 180 if marked_claps else 130
-        cv2.rectangle(
-            display_frame,
-            (10, 10),
-            (int(600 * overlay_scale), int(bg_height * overlay_scale)),
-            (0, 0, 0),
-            -1,
+        return self._run_viewer_loop(
+            window_name, start_timestamp, _render, _on_key, None
         )
-
-        # Draw timestamp
-        cv2.putText(
-            display_frame,
-            time_str,
-            (20, int(50 * overlay_scale)),
-            cv2.FONT_HERSHEY_DUPLEX,
-            font_scale,
-            (0, 255, 0),
-            thickness,
-        )
-
-        # Draw frame number
-        cv2.putText(
-            display_frame,
-            frame_str,
-            (20, int(85 * overlay_scale)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale * 0.53,
-            (255, 255, 255),
-            max(1, thickness - 1),
-        )
-
-        # Draw clap count
-        color = (
-            (0, 255, 0)
-            if (not expected_count or len(marked_claps) == expected_count)
-            else (0, 165, 255)
-        )
-        cv2.putText(
-            display_frame,
-            count_str,
-            (20, int(115 * overlay_scale)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale * 0.5,
-            color,
-            max(1, thickness - 1),
-        )
-
-        # Draw marked claps list
-        if marked_claps:
-            y_pos = 145
-            claps_str = "Claps: " + ", ".join(
-                f"{c['time_formatted']}" for c in marked_claps
-            )
-            cv2.putText(
-                display_frame,
-                claps_str,
-                (20, int(y_pos * overlay_scale)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                font_scale * 0.45,
-                (100, 200, 255),
-                max(1, thickness - 1),
-            )
-
-        # Draw instructions reminder
-        cv2.putText(
-            display_frame,
-            "[C: mark | U: undo | ENTER: save]",
-            (20, int((bg_height - 10) * overlay_scale)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale * 0.45,
-            (200, 200, 200),
-            max(1, thickness - 1),
-        )
-
-        return display_frame

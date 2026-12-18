@@ -1,4 +1,4 @@
-"""Session configuration for gaze analysis and synchrony metrics."""
+"""Session configuration and time-range helpers for gaze analysis."""
 
 from __future__ import annotations
 
@@ -33,19 +33,7 @@ class SessionBlock:
 
 @dataclass
 class SessionConfig:
-    """Top-level configuration for a gaze analysis session.
-
-    Attributes:
-        session_id: Unique identifier for the session (e.g. "P001c").
-        output_dir: Path to the video inference output directory.
-        image_width: Frame width in pixels.
-        image_height: Frame height in pixels.
-        frame_rate: Video sampling rate in FPS.
-        camera_mappings: Per-camera parent/child track ID assignments.
-        session_blocks: Labeled time windows for analysis (all cameras).
-        session_blocks_by_camera: Per-camera windows on each camera's own
-            clock. When present, they take precedence over session_blocks.
-    """
+    """Top-level configuration for a gaze analysis session."""
 
     session_id: str
     output_dir: str
@@ -59,127 +47,65 @@ class SessionConfig:
     )
 
     def blocks_for_camera(self, camera_id: str) -> List[SessionBlock]:
-        """Return the analysis blocks on one camera's clock.
-
-        Args:
-            camera_id: Camera identifier (e.g. "camera_a").
-
-        Returns:
-            The camera's own blocks, or the shared session_blocks for
-            configs written before per-camera blocks existed.
-        """
+        """Return analysis blocks on one camera's clock, falling back to shared."""
         return self.session_blocks_by_camera.get(camera_id, self.session_blocks)
 
-    def get_session_block(self, name: str) -> SessionBlock:
-        """Return the session block with the given name.
-
-        Args:
-            name: Block name (e.g. "grocery_free_play").
-
-        Returns:
-            The matching SessionBlock.
-
-        Raises:
-            KeyError: If no block exists with that name.
-        """
-        for block in self.session_blocks:
+    def get_session_block(
+        self, name: str, camera_id: Optional[str] = None
+    ) -> SessionBlock:
+        """Return the named session block (scoped to ``camera_id`` if given)."""
+        blocks = self.blocks_for_camera(camera_id) if camera_id else self.session_blocks
+        for block in blocks:
             if block.name == name:
                 return block
-        available = [b.name for b in self.session_blocks]
-        raise KeyError(f"No session block named '{name}'. Available: {available}")
+        raise KeyError(
+            f"No session block named '{name}'. Available: {[b.name for b in blocks]}"
+        )
 
     def get_camera_mapping(self, camera_id: str) -> CameraPersonMapping:
-        """Return the mapping for a given camera_id.
-
-        Args:
-            camera_id: Camera identifier (e.g. "camera_a").
-
-        Returns:
-            The CameraPersonMapping for this camera.
-
-        Raises:
-            KeyError: If no mapping exists for the camera_id.
-        """
-        for mapping in self.camera_mappings:
-            if mapping.camera_id == camera_id:
-                return mapping
+        """Return the parent/child track mapping for ``camera_id``."""
+        for m in self.camera_mappings:
+            if m.camera_id == camera_id:
+                return m
         raise KeyError(f"No camera mapping found for '{camera_id}'")
 
 
 def _validate_raw(data: Dict[str, Any]) -> None:
-    """Validate raw JSON dict before constructing dataclasses.
-
-    Args:
-        data: Parsed JSON dict.
-
-    Raises:
-        ValueError: On any validation failure.
-    """
     if "session_id" not in data:
         raise ValueError("session_id is required")
-    if "camera_mappings" not in data or not data["camera_mappings"]:
+    if not data.get("camera_mappings"):
         raise ValueError("camera_mappings is required and must be non-empty")
-
-    for mapping in data["camera_mappings"]:
-        if mapping.get("parent_track_id") == mapping.get("child_track_id"):
+    for m in data["camera_mappings"]:
+        if m.get("parent_track_id") == m.get("child_track_id"):
             raise ValueError(
-                f"parent_track_id and child_track_id must differ "
-                f"(camera '{mapping.get('camera_id', '?')}')"
+                f"parent_track_id and child_track_id must differ (camera '{m.get('camera_id', '?')}')"
             )
-
-    for block in data.get("session_blocks", []):
-        if block.get("start_s", 0) > block.get("end_s", 0):
+    for k in ("image_width", "image_height", "frame_rate"):
+        if k in data and data[k] <= 0:
+            raise ValueError(f"{k} must be positive, got {data[k]}")
+    all_blocks = list(data.get("session_blocks", []))
+    for blks in (data.get("session_blocks_by_camera") or {}).values():
+        all_blocks.extend(blks)
+    for b in all_blocks:
+        if b.get("start_s", 0) > b.get("end_s", 0):
             raise ValueError(
-                f"Block '{block.get('name', '?')}': "
-                f"start_s ({block['start_s']}) must be <= end_s ({block['end_s']})"
+                f"Block '{b.get('name', '?')}': start_s ({b['start_s']}) must be <= end_s ({b['end_s']})"
             )
 
 
 def load_session_config(path: Path | str) -> SessionConfig:
-    """Load and validate a session config from a JSON file.
-
-    Args:
-        path: Path to the JSON config file.
-
-    Returns:
-        Validated SessionConfig instance.
-
-    Raises:
-        FileNotFoundError: If the file does not exist.
-        ValueError: On validation errors.
-    """
+    """Load and validate a session config from a JSON file."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
-
     data = json.loads(path.read_text(encoding="utf-8"))
     _validate_raw(data)
 
-    camera_mappings = [
-        CameraPersonMapping(
-            camera_id=m["camera_id"],
-            parent_track_id=m["parent_track_id"],
-            child_track_id=m["child_track_id"],
-        )
-        for m in data["camera_mappings"]
-    ]
-
-    def _blocks(raw: List[Dict[str, Any]]) -> List[SessionBlock]:
+    def _blks(raw: List[Dict[str, Any]]) -> List[SessionBlock]:
         return [
-            SessionBlock(
-                name=b["name"],
-                start_s=b["start_s"],
-                end_s=b["end_s"],
-                color=b.get("color", "gray"),
-            )
+            SessionBlock(b["name"], b["start_s"], b["end_s"], b.get("color", "gray"))
             for b in raw
         ]
-
-    session_blocks = _blocks(data.get("session_blocks", []))
-    session_blocks_by_camera = {
-        camera_id: _blocks(blocks)
-        for camera_id, blocks in (data.get("session_blocks_by_camera") or {}).items()
-    }
 
     return SessionConfig(
         session_id=data["session_id"],
@@ -187,41 +113,31 @@ def load_session_config(path: Path | str) -> SessionConfig:
         image_width=data.get("image_width", 854),
         image_height=data.get("image_height", 480),
         frame_rate=data.get("frame_rate", 5.0),
-        camera_mappings=camera_mappings,
-        session_blocks=session_blocks,
-        session_blocks_by_camera=session_blocks_by_camera,
+        camera_mappings=[
+            CameraPersonMapping(
+                m["camera_id"], m["parent_track_id"], m["child_track_id"]
+            )
+            for m in data["camera_mappings"]
+        ],
+        session_blocks=_blks(data.get("session_blocks", [])),
+        session_blocks_by_camera={
+            c: _blks(blks)
+            for c, blks in (data.get("session_blocks_by_camera") or {}).items()
+        },
     )
 
 
 def frame_image_size(
     camera_dir: Path | str, fallback: Tuple[int, int]
 ) -> Tuple[int, int]:
-    """Return the (width, height) of a camera's extracted frames.
-
-    The session config's image size is a default that can disagree with the
-    uploaded video (for example 854x480 configured, 960x540 uploaded). Head
-    boxes are normalized by image size, so the real size must be used.
-
-    Args:
-        camera_dir: Camera output folder with ``frames/``.
-        fallback: Size to use when no frame image is found.
-
-    Returns:
-        (width, height) in pixels.
-    """
+    """Return the (width, height) of a camera's extracted frames."""
     from PIL import Image
 
-    frames_dir = Path(camera_dir) / "frames"
-    first = next(iter(sorted(frames_dir.glob("frame_*.jpg"))), None)
+    first = next((Path(camera_dir) / "frames").glob("frame_*.jpg"), None)
     if first is None:
         return fallback
-    with Image.open(first) as image:
-        return image.size
-
-
-# ====================================================================
-# Time-range filtering
-# ====================================================================
+    with Image.open(first) as img:
+        return img.size
 
 
 def resolve_time_range(
@@ -229,28 +145,12 @@ def resolve_time_range(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
     time_block: Optional[str] = None,
+    camera_id: Optional[str] = None,
 ) -> Tuple[float, float]:
-    """Resolve CLI time-range arguments into a (start_s, end_s) pair.
-
-    If ``time_block`` is provided, its start/end override ``start_s``/``end_s``.
-    Otherwise falls back to the explicit values, using 0.0 / inf as defaults.
-
-    Args:
-        session_config: Session configuration (for block lookup).
-        start_s: Explicit start time in seconds (None = session start).
-        end_s: Explicit end time in seconds (None = session end).
-        time_block: Named session block whose range to use.
-
-    Returns:
-        (start_s, end_s) tuple.
-
-    Raises:
-        KeyError: If time_block name is not found in session_config.
-    """
+    """Resolve CLI time-range arguments into a ``(start_s, end_s)`` pair."""
     if time_block is not None:
-        block = session_config.get_session_block(time_block)
-        return (block.start_s, block.end_s)
-
+        b = session_config.get_session_block(time_block, camera_id=camera_id)
+        return (b.start_s, b.end_s)
     return (
         start_s if start_s is not None else 0.0,
         end_s if end_s is not None else float("inf"),
@@ -258,26 +158,12 @@ def resolve_time_range(
 
 
 def filter_by_time_range(
-    df: pd.DataFrame,
-    start_s: float,
-    end_s: float,
-    time_column: str = "timestamp_s",
+    df: pd.DataFrame, start_s: float, end_s: float, time_column: str = "timestamp_s"
 ) -> pd.DataFrame:
-    """Filter a DataFrame to rows within [start_s, end_s].
-
-    Args:
-        df: Input DataFrame.
-        start_s: Start of time range (inclusive).
-        end_s: End of time range (inclusive).
-        time_column: Column containing timestamps.
-
-    Returns:
-        Filtered copy of the DataFrame.
-    """
+    """Filter a DataFrame to rows within ``[start_s, end_s]``."""
     if start_s <= 0.0 and end_s == float("inf"):
         return df
-    mask = (df[time_column] >= start_s) & (df[time_column] <= end_s)
-    return df.loc[mask].copy()
+    return df.loc[(df[time_column] >= start_s) & (df[time_column] <= end_s)].copy()
 
 
 def filter_heatmaps_by_time_range(
@@ -287,57 +173,26 @@ def filter_heatmaps_by_time_range(
     start_s: float,
     end_s: float,
 ) -> Tuple[np.ndarray, list[str]]:
-    """Filter heatmaps array + keys by time range.
-
-    Args:
-        heatmaps: Array of shape [N, 64, 64].
-        keys: List of keys like "f000001_t0".
-        frame_to_timestamp: Mapping from frame_idx to timestamp_s.
-        start_s: Start of time range (inclusive).
-        end_s: End of time range (inclusive).
-
-    Returns:
-        (filtered_heatmaps, filtered_keys) tuple.
-    """
+    """Filter heatmaps array + keys to frames within ``[start_s, end_s]``."""
     if start_s <= 0.0 and end_s == float("inf"):
         return heatmaps, keys
-
-    keep_indices = []
-    for i, key in enumerate(keys):
-        frame_idx = int(key.split("_t")[0][1:])  # "f000001_t0" → 1
-        ts = frame_to_timestamp.get(frame_idx, -1.0)
-        if start_s <= ts <= end_s:
-            keep_indices.append(i)
-
-    if not keep_indices:
-        return np.array([]).reshape(0, 64, 64), []
-
-    return heatmaps[keep_indices], [keys[i] for i in keep_indices]
+    keep = [
+        i
+        for i, key in enumerate(keys)
+        if (ts := frame_to_timestamp.get(int(key.split("_t")[0][1:]))) is not None
+        and start_s <= ts <= end_s
+    ]
+    if not keep:
+        tail = heatmaps.shape[1:] if heatmaps.ndim >= 2 else (64, 64)
+        return np.empty((0, *tail), dtype=heatmaps.dtype), []
+    return heatmaps[keep], [keys[i] for i in keep]
 
 
 def add_time_range_args(parser: argparse.ArgumentParser) -> None:
-    """Add shared --start-s, --end-s, --time-block arguments to a CLI parser.
-
-    Args:
-        parser: Argument parser to extend.
-    """
-    group = parser.add_argument_group("time range")
-    group.add_argument(
-        "--start-s",
-        type=float,
-        default=None,
-        help="Start time in seconds (e.g. 600 for minute 10). Default: session start.",
-    )
-    group.add_argument(
-        "--end-s",
-        type=float,
-        default=None,
-        help="End time in seconds (e.g. 2226 for 37:06). Default: session end.",
-    )
-    group.add_argument(
-        "--time-block",
-        type=str,
-        default=None,
-        help="Use a named session block's time range instead of --start-s/--end-s. "
-        "e.g. 'grocery_free_play', 'storybook_reading'.",
+    """Add shared --start-s, --end-s, --time-block arguments to a CLI parser."""
+    g = parser.add_argument_group("time range")
+    g.add_argument("--start-s", type=float, default=None, help="Start time in seconds.")
+    g.add_argument("--end-s", type=float, default=None, help="End time in seconds.")
+    g.add_argument(
+        "--time-block", type=str, default=None, help="Named session block range."
     )

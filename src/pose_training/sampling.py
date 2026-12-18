@@ -1,11 +1,4 @@
-"""Sample, deduplicate, and split frames from the compressed session videos.
-
-Produces a stratified, participant-disjoint set of candidate training frames
-plus a ``frame_manifest.csv`` describing each kept frame. Frames are sampled
-evenly across each clip, near-duplicates are dropped with a difference hash,
-and participants are split into train/val/test so no participant appears in
-more than one split (which would leak identity into the validation metrics).
-"""
+"""Sample, deduplicate, and split frames from compressed session videos."""
 
 from __future__ import annotations
 
@@ -16,12 +9,14 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
 from video_inference.paths import REPO_ROOT, TRAINING_DATA_DIR
+
+from ._teachers import add_dataclass_args
 
 DEFAULT_VIDEO_DIR = REPO_ROOT / "compressed_video"
 DEFAULT_OUTPUT_DIR = TRAINING_DATA_DIR
@@ -37,6 +32,16 @@ MANIFEST_FIELDS = [
 ]
 VALID_ANGLES = {"SHORT", "TALL"}
 HASH_SIZE = 8
+_CLI_SKIP = (
+    "output_dir",
+    "margin_frac",
+    "dedup_mode",
+    "all_train",
+    "jpeg_quality",
+    "ffmpeg_bin",
+    "ffprobe_bin",
+    "max_videos",
+)
 
 
 @dataclass(frozen=True)
@@ -51,19 +56,16 @@ class VideoMeta:
 class SamplingConfig:
     """Configuration for the frame-sampling stage."""
 
-    video_dir: Path
-    output_dir: Path
+    video_dir: Path = DEFAULT_VIDEO_DIR
+    output_dir: Path = DEFAULT_OUTPUT_DIR
     sample_fps: float = 0.2
     max_frames_per_video: int = 150
     margin_frac: float = 0.03
     dedup_threshold: int = 6
-    # Dedup strategy. "global" (legacy) keeps frames far from EVERY kept frame --
-    # which collapses fixed-camera, near-static session footage to a handful.
-    # "none" relies on temporal spacing alone (right for dense window sampling);
-    # "consecutive" drops only runs near the previous kept frame (frozen video).
     dedup_mode: str = "global"
     n_test_participants: int = 3
     n_val_participants: int = 2
+    all_train: bool = False
     jpeg_quality: int = 2
     workers: int = 8
     seed: int = 1234
@@ -73,174 +75,97 @@ class SamplingConfig:
 
 
 def parse_video_name(filename: str) -> VideoMeta:
-    """Parse ``<participant>_FULL_<ANGLE>_compressed.mp4`` into its parts.
-
-    Args:
-        filename: Clip filename (basename or full path string).
-
-    Returns:
-        VideoMeta with the participant id and camera angle.
-
-    Raises:
-        ValueError: If the filename does not match the expected pattern.
-    """
-    stem = Path(filename).stem
-    parts = stem.split("_")
+    """Parse ``<participant>_FULL_<ANGLE>_compressed.mp4`` into participant and angle."""
+    parts = Path(filename).stem.split("_")
     if len(parts) < 3 or parts[1].upper() != "FULL":
         raise ValueError(f"Unexpected clip filename: {filename!r}")
     angle = parts[2].upper()
     if angle not in VALID_ANGLES:
         raise ValueError(f"Unknown camera angle in {filename!r}: {angle}")
-    return VideoMeta(participant=parts[0], angle=angle)
+    return VideoMeta(parts[0], angle)
 
 
 def evenly_spaced_timestamps(
     duration_s: float, count: int, margin_frac: float = 0.03
 ) -> List[float]:
-    """Return ``count`` timestamps spread evenly across a clip, inside margins.
-
-    Args:
-        duration_s: Clip duration in seconds.
-        count: Number of timestamps to return.
-        margin_frac: Fraction of the duration to skip at the head and tail.
-
-    Returns:
-        Ascending list of timestamps in seconds.
-    """
+    """Return ``count`` timestamps spread evenly across a clip inside margins."""
     if count <= 0 or duration_s <= 0:
         return []
     if count == 1:
         return [duration_s / 2.0]
-    start = duration_s * margin_frac
-    end = duration_s * (1.0 - margin_frac)
-    return [float(t) for t in np.linspace(start, end, count)]
+    lo, hi = duration_s * margin_frac, duration_s * (1.0 - margin_frac)
+    return [float(t) for t in np.linspace(lo, hi, count)]
 
 
 def dhash(image: np.ndarray, hash_size: int = HASH_SIZE) -> int:
-    """Compute a difference hash of an image as a 64-bit integer.
-
-    Args:
-        image: BGR or grayscale uint8 image array.
-        hash_size: Output hash side length; the hash has hash_size**2 bits.
-
-    Returns:
-        Integer hash; similar images produce small Hamming distances.
-    """
+    """Compute a 64-bit difference hash of an image."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
-    diff = resized[:, 1:] > resized[:, :-1]
-    value = 0
-    for bit in diff.flatten():
-        value = (value << 1) | int(bit)
-    return value
+    small = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
+    val = 0
+    for bit in (small[:, 1:] > small[:, :-1]).flatten():
+        val = (val << 1) | int(bit)
+    return val
 
 
 def hamming(a: int, b: int) -> int:
-    """Return the Hamming distance (number of differing bits) of two hashes."""
-    return bin(a ^ b).count("1")
-
-
-def dedup_indices(hashes: Sequence[int], threshold: int) -> List[int]:
-    """Greedily keep frames whose hash is far from every already-kept frame.
-
-    Args:
-        hashes: Per-frame difference hashes in frame order.
-        threshold: Maximum Hamming distance considered a near-duplicate.
-
-    Returns:
-        Sorted indices of frames to keep.
-    """
-    kept: List[int] = []
-    kept_hashes: List[int] = []
-    for index, value in enumerate(hashes):
-        if any(hamming(value, other) <= threshold for other in kept_hashes):
-            continue
-        kept.append(index)
-        kept_hashes.append(value)
-    return kept
+    """Return the Hamming distance between two integer hashes."""
+    return (a ^ b).bit_count()
 
 
 def select_indices(hashes: Sequence[int], mode: str, threshold: int) -> List[int]:
-    """Choose which frame indices to keep under a dedup ``mode``.
-
-    Args:
-        hashes: Per-frame difference hashes in frame order.
-        mode: "none" (keep all), "consecutive" (drop frames within ``threshold``
-            of the previous kept frame), or "global" (drop frames within
-            ``threshold`` of any kept frame).
-        threshold: Hamming distance treated as a near-duplicate.
-
-    Returns:
-        Sorted indices of frames to keep.
-    """
+    """Choose kept frame indices under ``none``, ``consecutive``, or ``global`` dedup."""
     if mode == "none":
         return list(range(len(hashes)))
-    if mode == "global":
-        return dedup_indices(hashes, threshold)
-    if mode == "consecutive":
-        kept: List[int] = []
-        for index, value in enumerate(hashes):
-            if kept and hamming(value, hashes[kept[-1]]) <= threshold:
+    if mode not in ("global", "consecutive"):
+        raise ValueError(f"Unknown dedup mode: {mode!r}")
+    kept: List[int] = []
+    for idx, val in enumerate(hashes):
+        if mode == "global":
+            if any(hamming(val, hashes[k]) <= threshold for k in kept):
                 continue
-            kept.append(index)
-        return kept
-    raise ValueError(f"Unknown dedup mode: {mode!r}")
+        elif kept and hamming(val, hashes[kept[-1]]) <= threshold:
+            continue
+        kept.append(idx)
+    return kept
+
+
+def dedup_indices(hashes: Sequence[int], threshold: int) -> List[int]:
+    """Greedily keep frames far from every already-kept frame (global dedup)."""
+    return select_indices(hashes, "global", threshold)
 
 
 def assign_splits(
     participants: Sequence[str], n_test: int, n_val: int, seed: int
 ) -> Dict[str, str]:
-    """Assign each participant to exactly one of train/val/test.
-
-    Args:
-        participants: Participant ids (duplicates allowed; deduped internally).
-        n_test: Number of participants held out entirely for test.
-        n_val: Number of participants used for validation.
-        seed: RNG seed for a reproducible shuffle.
-
-    Returns:
-        Mapping participant id -> split name.
-
-    Raises:
-        ValueError: If there are not enough participants for the requested
-            test and validation counts (at least one must remain for train).
-    """
+    """Assign each participant to exactly one of train, val, or test."""
     unique = sorted(set(participants))
     if n_test + n_val >= len(unique):
         raise ValueError(
-            f"{len(unique)} participants cannot fill n_test={n_test} + "
-            f"n_val={n_val} and still leave any for training"
+            f"{len(unique)} participants cannot fill test={n_test} + val={n_val}"
         )
     shuffled = list(unique)
     random.Random(seed).shuffle(shuffled)
-    splits: Dict[str, str] = {}
-    for participant in shuffled[:n_test]:
-        splits[participant] = "test"
-    for participant in shuffled[n_test : n_test + n_val]:
-        splits[participant] = "val"
-    for participant in shuffled[n_test + n_val :]:
-        splits[participant] = "train"
-    return splits
+    return {
+        p: ("test" if i < n_test else "val" if i < n_test + n_val else "train")
+        for i, p in enumerate(shuffled)
+    }
 
 
 def ffprobe_duration(video: Path, ffprobe_bin: str = "ffprobe") -> float:
     """Return a clip's duration in seconds via ffprobe."""
-    proc = subprocess.run(
-        [
-            ffprobe_bin,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(video),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(video),
+    ]
+    return float(
+        subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
     )
-    return float(proc.stdout.strip())
 
 
 def extract_frame(
@@ -250,88 +175,27 @@ def extract_frame(
     ffmpeg_bin: str = "ffmpeg",
     jpeg_quality: int = 2,
 ) -> bool:
-    """Extract a single frame at a timestamp using fast input seeking.
-
-    Args:
-        video: Source clip.
-        timestamp_s: Seek time in seconds.
-        out_path: Destination jpg path.
-        ffmpeg_bin: ffmpeg executable.
-        jpeg_quality: ffmpeg ``-q:v`` value (lower is higher quality).
-
-    Returns:
-        True if the frame file was written.
-    """
+    """Extract a single frame at ``timestamp_s`` via ffmpeg, checking return code."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{timestamp_s:.3f}",
-            "-i",
-            str(video),
-            "-frames:v",
-            "1",
-            "-q:v",
-            str(jpeg_quality),
-            "-y",
-            str(out_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return out_path.exists()
-
-
-def _sample_one_video(
-    video: Path, meta: VideoMeta, split: str, config: SamplingConfig
-) -> List[Dict[str, object]]:
-    """Sample, extract, and dedup frames for one clip. Returns manifest rows."""
-    duration = ffprobe_duration(video, config.ffprobe_bin)
-    count = min(
-        config.max_frames_per_video,
-        max(1, int(duration * config.sample_fps)),
-    )
-    timestamps = evenly_spaced_timestamps(duration, count, config.margin_frac)
-    stream_dir = config.output_dir / "frames" / f"{meta.participant}_{meta.angle}"
-
-    extracted: List[Dict[str, object]] = []
-    for index, timestamp in enumerate(timestamps):
-        out_path = stream_dir / f"{meta.participant}_{meta.angle}_{index:04d}.jpg"
-        if not extract_frame(
-            video, timestamp, out_path, config.ffmpeg_bin, config.jpeg_quality
-        ):
-            continue
-        image = cv2.imread(str(out_path))
-        if image is None:
-            out_path.unlink(missing_ok=True)
-            continue
-        extracted.append(
-            {
-                "frame_path": out_path,
-                "participant": meta.participant,
-                "angle": meta.angle,
-                "split": split,
-                "source_video": video.name,
-                "source_timestamp_s": round(float(timestamp), 3),
-                "dhash": dhash(image),
-            }
-        )
-
-    keep = set(
-        dedup_indices([row["dhash"] for row in extracted], config.dedup_threshold)
-    )
-    rows: List[Dict[str, object]] = []
-    for index, row in enumerate(extracted):
-        if index in keep:
-            rows.append(row)
-        else:
-            Path(row["frame_path"]).unlink(missing_ok=True)
-    return rows
+    out_path.unlink(missing_ok=True)
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{timestamp_s:.3f}",
+        "-i",
+        str(video),
+        "-frames:v",
+        "1",
+        "-q:v",
+        str(jpeg_quality),
+        "-y",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return proc.returncode == 0 and out_path.exists()
 
 
 def timestamps_in_spans(
@@ -340,272 +204,226 @@ def timestamps_in_spans(
     max_frames: int,
     margin_frac: float = 0.01,
 ) -> List[float]:
-    """Spread sample timestamps across the union of spans (windows-only mode).
-
-    The total number of samples is ``min(max_frames, total_seconds *
-    sample_fps)``, allocated to each span in proportion to its length and spaced
-    evenly within it. Timestamps always fall inside a span, so frames never land
-    on the excluded 3+-person sections.
-
-    Args:
-        spans: Valid ``(start_s, end_s)`` spans for one session.
-        sample_fps: Frames per second of valid footage.
-        max_frames: Per-session cap on the number of timestamps.
-        margin_frac: Fraction of each span skipped at its head and tail.
-
-    Returns:
-        Ascending list of timestamps in seconds.
-    """
-    total = sum(end - start for start, end in spans)
+    """Spread sample timestamps proportionally across valid ``(start_s, end_s)`` spans."""
+    total = sum(b - a for a, b in spans)
     if total <= 0:
         return []
     desired = min(max_frames, max(1, int(round(total * sample_fps))))
-    raw = [(end - start) / total * desired for start, end in spans]
-    counts = [int(value) for value in raw]
-    leftover = desired - sum(counts)
-    order = sorted(range(len(spans)), key=lambda i: raw[i] - counts[i], reverse=True)
-    for index in order[:leftover]:
-        counts[index] += 1
-    out: List[float] = []
-    for (start, end), count in zip(spans, counts):
-        out.extend(
-            start + t for t in evenly_spaced_timestamps(end - start, count, margin_frac)
-        )
-    return sorted(out)
-
-
-def _write_manifest(rows: Sequence[Dict[str, object]], manifest_path: Path) -> Path:
-    """Write manifest rows with the canonical schema and return the path."""
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    with manifest_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=MANIFEST_FIELDS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({**row, "frame_path": str(row["frame_path"])})
-    return manifest_path
-
-
-def sample_one_session(
-    session: "object", config: SamplingConfig
-) -> List[Dict[str, object]]:
-    """Sample, extract, and dedup frames inside one session's valid spans.
-
-    Args:
-        session: A ``pose_training.timing.SessionTiming`` (video + spans).
-        config: Sampling configuration (``sample_fps``, caps, dedup, codecs).
-
-    Returns:
-        Manifest rows for the kept frames (all marked ``split='train'``).
-    """
-    spans = session.sampling_spans()
-    timestamps = timestamps_in_spans(
-        spans, config.sample_fps, config.max_frames_per_video, config.margin_frac
+    raw = [(b - a) / total * desired for a, b in spans]
+    counts = [int(v) for v in raw]
+    rem = desired - sum(counts)
+    for i in sorted(range(len(spans)), key=lambda j: raw[j] - counts[j], reverse=True)[
+        :rem
+    ]:
+        counts[i] += 1
+    return sorted(
+        a + t
+        for (a, b), n in zip(spans, counts)
+        for t in evenly_spaced_timestamps(b - a, n, margin_frac)
     )
-    stream_dir = config.output_dir / "frames" / session.session_id
+
+
+def _extract_and_dedup(
+    video: Path,
+    timestamps: Sequence[float],
+    stream_name: str,
+    participant: str,
+    angle: str,
+    split: str,
+    cfg: SamplingConfig,
+) -> List[Dict[str, object]]:
+    sdir = cfg.output_dir / "frames" / stream_name
     extracted: List[Dict[str, object]] = []
-    for index, timestamp in enumerate(timestamps):
-        out_path = stream_dir / f"{session.session_id}_{index:04d}.jpg"
-        if not extract_frame(
-            session.video_path,
-            timestamp,
-            out_path,
-            config.ffmpeg_bin,
-            config.jpeg_quality,
-        ):
+    for idx, ts in enumerate(timestamps):
+        out = sdir / f"{stream_name}_{idx:04d}.jpg"
+        if not extract_frame(video, ts, out, cfg.ffmpeg_bin, cfg.jpeg_quality):
             continue
-        image = cv2.imread(str(out_path))
-        if image is None:
-            out_path.unlink(missing_ok=True)
+        im = cv2.imread(str(out))
+        if im is None:
+            out.unlink(missing_ok=True)
             continue
         extracted.append(
             {
-                "frame_path": out_path,
-                "participant": session.participant_id,
-                "angle": session.camera,
-                "split": "train",
-                "source_video": session.video_path.name,
-                "source_timestamp_s": round(float(timestamp), 3),
-                "dhash": dhash(image),
+                "frame_path": out,
+                "participant": participant,
+                "angle": angle,
+                "split": split,
+                "source_video": video.name,
+                "source_timestamp_s": round(float(ts), 3),
+                "dhash": dhash(im),
             }
         )
     keep = set(
         select_indices(
-            [row["dhash"] for row in extracted],
-            config.dedup_mode,
-            config.dedup_threshold,
+            [int(r["dhash"]) for r in extracted], cfg.dedup_mode, cfg.dedup_threshold
         )
     )
     rows: List[Dict[str, object]] = []
-    for index, row in enumerate(extracted):
-        if index in keep:
+    for idx, row in enumerate(extracted):
+        if idx in keep:
             rows.append(row)
         else:
-            Path(row["frame_path"]).unlink(missing_ok=True)
+            Path(str(row["frame_path"])).unlink(missing_ok=True)
     return rows
 
 
-def sample_sessions(sessions: Sequence["object"], config: SamplingConfig) -> Path:
-    """Window-aware, all-train sampling over timing sessions.
+def _sample_one_video(
+    video: Path, meta: VideoMeta, split: str, cfg: SamplingConfig
+) -> List[Dict[str, object]]:
+    dur = ffprobe_duration(video, cfg.ffprobe_bin)
+    n = min(cfg.max_frames_per_video, max(1, int(dur * cfg.sample_fps)))
+    stamps = evenly_spaced_timestamps(dur, n, cfg.margin_frac)
+    return _extract_and_dedup(
+        video,
+        stamps,
+        f"{meta.participant}_{meta.angle}",
+        meta.participant,
+        meta.angle,
+        split,
+        cfg,
+    )
 
-    Only sessions with a video on disk and at least one valid span are sampled;
-    every kept frame is assigned to the train split (no leave-one-session-out).
 
-    Args:
-        sessions: ``SessionTiming`` records from ``pose_training.timing``.
-        config: Sampling configuration.
+def sample_one_session(
+    session: Any, cfg: SamplingConfig, split: str = "train"
+) -> List[Dict[str, object]]:
+    """Sample, extract, and dedup frames inside one session's valid spans."""
+    stamps = timestamps_in_spans(
+        session.sampling_spans(),
+        cfg.sample_fps,
+        cfg.max_frames_per_video,
+        cfg.margin_frac,
+    )
+    return _extract_and_dedup(
+        session.video_path,
+        stamps,
+        session.session_id,
+        session.participant_id,
+        session.camera,
+        split,
+        cfg,
+    )
 
-    Returns:
-        Path to the written ``frame_manifest.csv``.
 
-    Raises:
-        ValueError: If no session is sampleable.
-    """
-    sampleable = [s for s in sessions if s.is_sampleable]
-    if not sampleable:
+def _split_map(participants: Sequence[str], cfg: SamplingConfig) -> Dict[str, str]:
+    return (
+        {p: "train" for p in participants}
+        if cfg.all_train
+        else assign_splits(
+            participants, cfg.n_test_participants, cfg.n_val_participants, cfg.seed
+        )
+    )
+
+
+def _run_parallel_sampling(
+    items: Sequence[Any],
+    fn: Callable[[Any], List[Dict[str, object]]],
+    cfg: SamplingConfig,
+) -> Path:
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    rows: List[Dict[str, object]] = []
+    with ThreadPoolExecutor(max_workers=cfg.workers) as pool:
+        for fut in as_completed(pool.submit(fn, it) for it in items):
+            rows.extend(fut.result())
+    rows.sort(key=lambda r: (str(r["source_video"]), str(r["frame_path"])))
+    mpath = cfg.output_dir / "frame_manifest.csv"
+    with mpath.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
+        w.writeheader()
+        w.writerows({**r, "frame_path": str(r["frame_path"])} for r in rows)
+    return mpath
+
+
+def sample_sessions(sessions: Sequence[Any], config: SamplingConfig) -> Path:
+    """Window-aware sampling over timing sessions with participant-disjoint splits."""
+    usable = [s for s in sessions if s.is_sampleable]
+    if not usable:
         raise ValueError("No sampleable sessions (need a video and a valid span).")
-    config.output_dir.mkdir(parents=True, exist_ok=True)
-    all_rows: List[Dict[str, object]] = []
-    with ThreadPoolExecutor(max_workers=config.workers) as pool:
-        futures = {
-            pool.submit(sample_one_session, session, config): session
-            for session in sampleable
-        }
-        for future in as_completed(futures):
-            all_rows.extend(future.result())
-    all_rows.sort(key=lambda row: (str(row["source_video"]), str(row["frame_path"])))
-    return _write_manifest(all_rows, config.output_dir / "frame_manifest.csv")
+    splits = _split_map([s.participant_id for s in usable], config)
+    return _run_parallel_sampling(
+        usable,
+        lambda s: sample_one_session(s, config, splits[s.participant_id]),
+        config,
+    )
 
 
 def sample_dataset(config: SamplingConfig) -> Path:
-    """Run the full sampling stage and write ``frame_manifest.csv``.
-
-    Args:
-        config: Sampling configuration.
-
-    Returns:
-        Path to the written manifest CSV.
-
-    Raises:
-        FileNotFoundError: If no clips are found in the video directory.
-    """
-    videos = sorted(config.video_dir.glob("*.mp4"))
-    if config.max_videos is not None:
-        videos = videos[: config.max_videos]
-    if not videos:
+    """Run the full clip-sampling stage and write ``frame_manifest.csv``."""
+    vids = sorted(config.video_dir.glob("*.mp4"))[: config.max_videos]
+    if not vids:
         raise FileNotFoundError(f"No .mp4 clips found in {config.video_dir}")
-
-    metas = {video: parse_video_name(video.name) for video in videos}
-    splits = assign_splits(
-        [meta.participant for meta in metas.values()],
-        n_test=config.n_test_participants,
-        n_val=config.n_val_participants,
-        seed=config.seed,
+    metas = [(v, parse_video_name(v.name)) for v in vids]
+    splits = _split_map([m.participant for _, m in metas], config)
+    return _run_parallel_sampling(
+        metas,
+        lambda vm: _sample_one_video(vm[0], vm[1], splits[vm[1].participant], config),
+        config,
     )
-
-    config.output_dir.mkdir(parents=True, exist_ok=True)
-    all_rows: List[Dict[str, object]] = []
-    with ThreadPoolExecutor(max_workers=config.workers) as pool:
-        futures = {
-            pool.submit(
-                _sample_one_video,
-                video,
-                meta,
-                splits[meta.participant],
-                config,
-            ): video
-            for video, meta in metas.items()
-        }
-        for future in as_completed(futures):
-            all_rows.extend(future.result())
-
-    all_rows.sort(key=lambda row: (str(row["source_video"]), str(row["frame_path"])))
-    return _write_manifest(all_rows, config.output_dir / "frame_manifest.csv")
 
 
 def summarize_manifest(manifest_path: Path) -> str:
     """Return a short per-split / per-angle summary of a manifest."""
-    with manifest_path.open(encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    by_split: Dict[str, int] = {}
-    by_angle: Dict[str, int] = {}
-    participants_by_split: Dict[str, set] = {}
-    for row in rows:
-        by_split[row["split"]] = by_split.get(row["split"], 0) + 1
-        by_angle[row["angle"]] = by_angle.get(row["angle"], 0) + 1
-        participants_by_split.setdefault(row["split"], set()).add(row["participant"])
-    lines = [f"Total kept frames: {len(rows)}"]
-    for split in ("train", "val", "test"):
-        n_part = len(participants_by_split.get(split, set()))
-        lines.append(
-            f"  {split}: {by_split.get(split, 0)} frames, {n_part} participant(s)"
-        )
-    lines.append(f"  by angle: {by_angle}")
-    return "\n".join(lines)
+    with manifest_path.open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    by_s, by_a, parts = {}, {}, {}
+    for r in rows:
+        by_s[r["split"]] = by_s.get(r["split"], 0) + 1
+        by_a[r["angle"]] = by_a.get(r["angle"], 0) + 1
+        parts.setdefault(r["split"], set()).add(r["participant"])
+    lines = [f"Total kept frames: {len(rows)}"] + [
+        f"  {s}: {by_s.get(s, 0)} frames, {len(parts.get(s, set()))} participant(s)"
+        for s in ("train", "val", "test")
+    ]
+    return "\n".join(lines + [f"  by angle: {by_a}"])
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Sample and deduplicate training frames from session clips."
+    p = argparse.ArgumentParser(description="Sample and deduplicate training frames.")
+    add_dataclass_args(p, SamplingConfig(), skip=_CLI_SKIP)
+    p.add_argument("--output-dir", default=None, type=str)
+    p.add_argument(
+        "--dedup-mode", default=None, choices=["none", "consecutive", "global"]
     )
-    parser.add_argument("--video-dir", default=str(DEFAULT_VIDEO_DIR), type=str)
-    parser.add_argument("--output-dir", default=None, type=str)
-    parser.add_argument("--sample-fps", default=0.2, type=float)
-    parser.add_argument("--max-frames-per-video", default=150, type=int)
-    parser.add_argument("--dedup-threshold", default=6, type=int)
-    parser.add_argument(
-        "--dedup-mode",
-        default=None,
-        choices=["none", "consecutive", "global"],
-        help="Dedup strategy (default: none for --use-timing, global otherwise).",
-    )
-    parser.add_argument("--n-test-participants", default=3, type=int)
-    parser.add_argument("--n-val-participants", default=2, type=int)
-    parser.add_argument("--workers", default=8, type=int)
-    parser.add_argument("--seed", default=1234, type=int)
-    parser.add_argument("--max-videos", default=None, type=int)
-    parser.add_argument(
-        "--use-timing",
-        action="store_true",
-        help="Window-aware, all-train sampling from the timing workbook.",
-    )
-    parser.add_argument(
-        "--xlsx",
-        default=None,
-        type=str,
-        help="Timing workbook (defaults to the bundled one) for --use-timing.",
-    )
-    return parser
+    p.add_argument("--all-train", action="store_true")
+    p.add_argument("--max-videos", default=None, type=int)
+    p.add_argument("--use-timing", action="store_true")
+    p.add_argument("--xlsx", default=None, type=str)
+    return p
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    default_output = (
-        DEFAULT_TIMING_OUTPUT_DIR if args.use_timing else DEFAULT_OUTPUT_DIR
+    a = build_arg_parser().parse_args()
+    out = (
+        Path(a.output_dir)
+        if a.output_dir
+        else (DEFAULT_TIMING_OUTPUT_DIR if a.use_timing else DEFAULT_OUTPUT_DIR)
     )
-    default_dedup = "none" if args.use_timing else "global"
-    config = SamplingConfig(
-        video_dir=Path(args.video_dir),
-        output_dir=Path(args.output_dir) if args.output_dir else default_output,
-        sample_fps=args.sample_fps,
-        max_frames_per_video=args.max_frames_per_video,
-        dedup_threshold=args.dedup_threshold,
-        dedup_mode=args.dedup_mode or default_dedup,
-        n_test_participants=args.n_test_participants,
-        n_val_participants=args.n_val_participants,
-        workers=args.workers,
-        seed=args.seed,
-        max_videos=args.max_videos,
+    cfg = SamplingConfig(
+        video_dir=Path(a.video_dir),
+        output_dir=out,
+        sample_fps=a.sample_fps,
+        max_frames_per_video=a.max_frames_per_video,
+        dedup_threshold=a.dedup_threshold,
+        dedup_mode=a.dedup_mode or ("none" if a.use_timing else "global"),
+        n_test_participants=a.n_test_participants,
+        n_val_participants=a.n_val_participants,
+        all_train=a.all_train,
+        workers=a.workers,
+        seed=a.seed,
+        max_videos=a.max_videos,
     )
-    if args.use_timing:
+    if a.use_timing:
         from .timing import DEFAULT_XLSX, load_session_timings
 
-        xlsx = Path(args.xlsx) if args.xlsx else DEFAULT_XLSX
-        sessions = load_session_timings(xlsx, config.video_dir)
-        manifest_path = sample_sessions(sessions, config)
+        manifest = sample_sessions(
+            load_session_timings(
+                Path(a.xlsx) if a.xlsx else DEFAULT_XLSX, cfg.video_dir
+            ),
+            cfg,
+        )
     else:
-        manifest_path = sample_dataset(config)
-    print(f"Wrote manifest: {manifest_path}")
-    print(summarize_manifest(manifest_path))
+        manifest = sample_dataset(cfg)
+    print(f"Wrote manifest: {manifest}\n{summarize_manifest(manifest)}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Visualization for synchrony metrics with session block coloring."""
+"""Visualization for parent-child synchrony metrics with session block shading."""
 
 from __future__ import annotations
 
@@ -20,26 +20,18 @@ from gaze_analysis.config import (
 )
 
 
-def _shade_blocks(
-    ax: plt.Axes,
-    blocks: List[SessionBlock],
-    alpha: float = 0.15,
-) -> None:
-    """Add vertical shading for session blocks.
+def _ensure_ax(
+    ax: Optional[plt.Axes], figsize: tuple[float, float] = (14, 3)
+) -> plt.Axes:
+    return ax if ax is not None else plt.subplots(1, 1, figsize=figsize)[1]
 
-    Args:
-        ax: Matplotlib axes to shade.
-        blocks: Session blocks with start/end times and colors.
-        alpha: Shading transparency.
-    """
-    for block in blocks:
-        ax.axvspan(
-            block.start_s,
-            block.end_s,
-            alpha=alpha,
-            color=block.color,
-            label=block.name.replace("_", " "),
-        )
+
+def _shade_blocks(
+    ax: plt.Axes, blocks: List[SessionBlock], alpha: float = 0.15
+) -> None:
+    """Add vertical background shading for session blocks (omitted from legend)."""
+    for b in blocks:
+        ax.axvspan(b.start_s, b.end_s, alpha=alpha, color=b.color)
 
 
 def plot_torso_proximity(
@@ -47,19 +39,8 @@ def plot_torso_proximity(
     blocks: List[SessionBlock],
     ax: Optional[plt.Axes] = None,
 ) -> plt.Axes:
-    """Plot torso proximity distance over time.
-
-    Args:
-        proximity_df: DataFrame with timestamp_s, torso_distance_px.
-        blocks: Session blocks for background shading.
-        ax: Axes to plot on (creates one if None).
-
-    Returns:
-        The axes with the plot.
-    """
-    if ax is None:
-        _, ax = plt.subplots(1, 1, figsize=(14, 3))
-
+    """Plot torso proximity distance over time."""
+    ax = _ensure_ax(ax)
     _shade_blocks(ax, blocks)
     ax.plot(
         proximity_df["timestamp_s"],
@@ -68,9 +49,7 @@ def plot_torso_proximity(
         color="black",
         alpha=0.7,
     )
-    ax.set_ylabel("Distance (px)")
-    ax.set_title("Torso Proximity")
-    ax.set_xlabel("Time (s)")
+    ax.set(ylabel="Distance (px)", title="Torso Proximity", xlabel="Time (s)")
     return ax
 
 
@@ -79,35 +58,22 @@ def plot_movement_xcorr(
     blocks: List[SessionBlock],
     axes: Optional[tuple[plt.Axes, plt.Axes]] = None,
 ) -> tuple[plt.Axes, plt.Axes]:
-    """Plot movement cross-correlation: peak r and peak lag.
-
-    Args:
-        xcorr_df: DataFrame with window_start_s, peak_xcorr, peak_lag_s.
-        blocks: Session blocks for background shading.
-        axes: Pair of axes (creates if None).
-
-    Returns:
-        Tuple of (correlation axes, lag axes).
-    """
-    if axes is None:
-        _, axes = plt.subplots(2, 1, figsize=(14, 5), sharex=True)
-    ax_r, ax_lag = axes
-
-    mid_time = (xcorr_df["window_start_s"] + xcorr_df["window_end_s"]) / 2
-
+    """Plot movement cross-correlation peak r and peak lag."""
+    ax_r, ax_lag = (
+        axes
+        if axes is not None
+        else plt.subplots(2, 1, figsize=(14, 5), sharex=True)[1]
+    )
+    mid = (xcorr_df["window_start_s"] + xcorr_df["window_end_s"]) / 2
     _shade_blocks(ax_r, blocks)
-    ax_r.bar(mid_time, xcorr_df["peak_xcorr"], width=1.0, color="steelblue", alpha=0.7)
-    ax_r.set_ylabel("Peak r")
-    ax_r.set_title("Movement Cross-Correlation")
-    ax_r.set_ylim(0, 1)
-
+    ax_r.bar(mid, xcorr_df["peak_xcorr"], width=1.0, color="steelblue", alpha=0.7)
+    ax_r.set(ylabel="Peak r", title="Movement Cross-Correlation", ylim=(0, 1))
     _shade_blocks(ax_lag, blocks)
-    ax_lag.bar(mid_time, xcorr_df["peak_lag_s"], width=1.0, color="coral", alpha=0.7)
+    ax_lag.bar(mid, xcorr_df["peak_lag_s"], width=1.0, color="coral", alpha=0.7)
     ax_lag.axhline(0, color="gray", linewidth=0.5, linestyle="--")
-    ax_lag.set_ylabel("Lag (s)")
-    ax_lag.set_xlabel("Time (s)")
-    ax_lag.set_title("Peak Lag (positive = child follows)")
-
+    ax_lag.set(
+        ylabel="Lag (s)", xlabel="Time (s)", title="Peak Lag (positive = child follows)"
+    )
     return ax_r, ax_lag
 
 
@@ -117,21 +83,8 @@ def plot_movement_sync(
     chance: Optional[Dict[str, float]] = None,
     ax: Optional[plt.Axes] = None,
 ) -> plt.Axes:
-    """Plot whole-body movement synchrony per 20 s window, with chance levels.
-
-    Args:
-        sync_df: ``pose_metrics_sync.csv`` rows (window_start_s, window_end_s,
-            sync_r, block).
-        blocks: Session blocks for background shading.
-        chance: Chance level per block name, drawn as a dashed line across
-            that block.
-        ax: Axes to draw on (creates if None).
-
-    Returns:
-        The axes.
-    """
-    if ax is None:
-        _, ax = plt.subplots(figsize=(14, 3))
+    """Plot whole-body movement synchrony per 20 s window with chance levels."""
+    ax = _ensure_ax(ax)
     _shade_blocks(ax, blocks)
     if not sync_df.empty:
         mid = (sync_df["window_start_s"] + sync_df["window_end_s"]) / 2
@@ -145,21 +98,18 @@ def plot_movement_sync(
             va="center",
             transform=ax.transAxes,
         )
-    for block in blocks:
-        level = (chance or {}).get(block.name)
-        if level is not None and not pd.isna(level):
+    for b in blocks:
+        lvl = (chance or {}).get(b.name)
+        if lvl is not None and not pd.isna(lvl):
             ax.hlines(
-                level,
-                block.start_s,
-                block.end_s,
-                color="black",
-                linestyle="--",
-                linewidth=1.2,
+                lvl, b.start_s, b.end_s, color="black", linestyle="--", linewidth=1.2
             )
     ax.axhline(0, color="gray", linewidth=0.5)
-    ax.set_ylim(-1, 1)
-    ax.set_ylabel("r")
-    ax.set_title("Movement synchrony (whole body, 20 s windows; dashed = chance)")
+    ax.set(
+        ylim=(-1, 1),
+        ylabel="r",
+        title="Movement synchrony (whole body, 20 s windows; dashed = chance)",
+    )
     return ax
 
 
@@ -169,64 +119,53 @@ def plot_gaze_categories(
     window_s: float = 10.0,
     ax: Optional[plt.Axes] = None,
 ) -> plt.Axes:
-    """Plot gaze category proportions as a stacked area chart.
-
-    Args:
-        gaze_cat_df: DataFrame with timestamp_s, gaze_category.
-        blocks: Session blocks for background shading.
-        window_s: Sliding window duration for proportion computation.
-        ax: Axes to plot on (creates one if None).
-
-    Returns:
-        The axes with the plot.
-    """
-    if ax is None:
-        _, ax = plt.subplots(1, 1, figsize=(14, 3))
-
+    """Plot rolling gaze category proportions as a gap-aware stacked area chart."""
     from gaze_analysis.gaze_categories import CATEGORIES, CATEGORY_COLORS
 
-    category_order = CATEGORIES
-    category_colors = CATEGORY_COLORS
-
+    ax = _ensure_ax(ax)
+    _shade_blocks(ax, blocks)
     df = gaze_cat_df.sort_values("timestamp_s").reset_index(drop=True)
-    timestamps = df["timestamp_s"].values
-
-    if len(timestamps) == 0:
+    ts = df["timestamp_s"].to_numpy(float)
+    if len(ts) == 0:
+        ax.set(
+            ylabel="Proportion", title="Gaze Categories", xlabel="Time (s)", ylim=(0, 1)
+        )
         return ax
 
-    # Compute rolling proportions
-    t_min, t_max = timestamps[0], timestamps[-1]
-    step = window_s / 2
-    window_centers = np.arange(t_min + window_s / 2, t_max - window_s / 2 + step, step)
+    t0, t1 = float(ts[0]), float(ts[-1])
+    if t1 - t0 < window_s:
+        centers = np.array([t0, max(t1, t0 + 1e-3)])
+        counts = df["gaze_category"].value_counts()
+        props = {c: np.full(2, counts.get(c, 0) / len(df)) for c in CATEGORIES}
+        has_data = np.ones(2, dtype=bool)
+    else:
+        step = window_s / 2
+        centers = np.arange(t0 + step, t1 - step + step, step)
+        props = {c: np.full(len(centers), np.nan) for c in CATEGORIES}
+        has_data = np.zeros(len(centers), dtype=bool)
+        for i, tc in enumerate(centers):
+            m = (ts >= tc - step) & (ts < tc + step)
+            n_in = int(m.sum())
+            if n_in == 0:
+                continue
+            has_data[i] = True
+            counts = df.loc[m, "gaze_category"].value_counts()
+            for c in CATEGORIES:
+                props[c][i] = counts.get(c, 0) / n_in
 
-    proportions = {cat: [] for cat in category_order}
-    for tc in window_centers:
-        mask = (timestamps >= tc - window_s / 2) & (timestamps < tc + window_s / 2)
-        window_cats = df.loc[mask, "gaze_category"]
-        total = len(window_cats) if len(window_cats) > 0 else 1
-        counts = window_cats.value_counts()
-        for cat in category_order:
-            proportions[cat].append(counts.get(cat, 0) / total)
-
-    # Stack
-    bottom = np.zeros(len(window_centers))
-    _shade_blocks(ax, blocks)
-    for cat in category_order:
-        vals = np.array(proportions[cat])
+    bottom = np.zeros(len(centers))
+    for c in CATEGORIES:
+        top = bottom + np.where(has_data, props[c], 0.0)
         ax.fill_between(
-            window_centers,
-            bottom,
-            bottom + vals,
+            centers,
+            np.where(has_data, bottom, np.nan),
+            np.where(has_data, top, np.nan),
             alpha=0.8,
-            color=category_colors[cat],
-            label=cat.replace("_", " "),
+            color=CATEGORY_COLORS[c],
+            label=c.replace("_", " "),
         )
-        bottom += vals
-
-    ax.set_ylabel("Proportion")
-    ax.set_title("Gaze Categories")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylim(0, 1)
+        bottom = top
+    ax.set(ylabel="Proportion", title="Gaze Categories", xlabel="Time (s)", ylim=(0, 1))
     ax.legend(loc="upper right", fontsize=7)
     return ax
 
@@ -236,19 +175,8 @@ def plot_gaze_convergence(
     blocks: List[SessionBlock],
     ax: Optional[plt.Axes] = None,
 ) -> plt.Axes:
-    """Plot gaze convergence score over time.
-
-    Args:
-        convergence_df: DataFrame with timestamp_s, gaze_convergence_score.
-        blocks: Session blocks for background shading.
-        ax: Axes to plot on (creates one if None).
-
-    Returns:
-        The axes with the plot.
-    """
-    if ax is None:
-        _, ax = plt.subplots(1, 1, figsize=(14, 3))
-
+    """Plot gaze convergence (heatmap overlap) over time."""
+    ax = _ensure_ax(ax)
     _shade_blocks(ax, blocks)
     ax.plot(
         convergence_df["timestamp_s"],
@@ -257,10 +185,12 @@ def plot_gaze_convergence(
         color="purple",
         alpha=0.7,
     )
-    ax.set_ylabel("Cosine Similarity")
-    ax.set_title("Gaze Convergence")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylim(0, 1)
+    ax.set(
+        ylabel="Heatmap Overlap",
+        title="Gaze Convergence",
+        xlabel="Time (s)",
+        ylim=(0, 1),
+    )
     return ax
 
 
@@ -274,27 +204,9 @@ def plot_dashboard(
     sync_df: Optional[pd.DataFrame] = None,
     sync_chance: Optional[Dict[str, float]] = None,
 ) -> plt.Figure:
-    """Create the synchrony dashboard.
+    """Create the multi-panel parent-child synchrony dashboard."""
+    from matplotlib.patches import Patch
 
-    Runs with ``pose_metrics_sync.csv`` show the whole-body synchrony windows
-    (the reported measure) in one panel; older runs without it fall back to
-    the earlier cross-correlation and lag panels.
-
-    Args:
-        proximity_df: Torso proximity data.
-        xcorr_df: Cross-correlation data (used only without ``sync_df``).
-        gaze_cat_df: Gaze category data.
-        convergence_df: Gaze convergence data.
-        blocks: Session blocks for background shading.
-        title: Figure title.
-        sync_df: Whole-body synchrony windows, if available.
-        sync_chance: Chance level per block for ``sync_df``.
-
-    Returns:
-        Matplotlib Figure.
-    """
-    # A run with pose_metrics_sync.csv always shows the reported measure, even
-    # when the selected time range holds no windows.
     use_sync = sync_df is not None
     n_rows = 4 if use_sync else 5
     fig, axes = plt.subplots(n_rows, 1, figsize=(16, 3.6 * n_rows), sharex=True)
@@ -321,123 +233,94 @@ def plot_dashboard(
         )
         last.set_title("Gaze Convergence")
 
-    # Add block legend to bottom
-    from matplotlib.patches import Patch
-
-    legend_elements = [
-        Patch(facecolor=b.color, alpha=0.3, label=b.name.replace("_", " "))
-        for b in blocks
-    ]
-    fig.legend(
-        handles=legend_elements,
-        loc="lower center",
-        ncol=len(blocks),
-        fontsize=9,
-    )
-
+    if blocks:
+        handles = [
+            Patch(facecolor=b.color, alpha=0.3, label=b.name.replace("_", " "))
+            for b in blocks
+        ]
+        fig.legend(
+            handles=handles, loc="lower center", ncol=max(1, len(handles)), fontsize=9
+        )
     fig.tight_layout(rect=[0, 0.03, 1, 0.96])
     return fig
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for gaze-plot."""
-    parser = argparse.ArgumentParser(
-        prog="gaze-plot",
-        description="Plot parent-child synchrony metrics.",
+    p = argparse.ArgumentParser(
+        prog="gaze-plot", description="Plot parent-child synchrony metrics."
     )
-    parser.add_argument("--camera-dir", required=True, type=str)
-    parser.add_argument("--session-config", required=True, type=str)
-    parser.add_argument("--camera-id", default="camera_a", type=str)
-    parser.add_argument("--metrics-csv", default="synchrony_metrics.csv", type=str)
-    parser.add_argument(
-        "--xcorr-csv",
-        default="",
-        type=str,
-        help="Cross-correlation CSV (auto-detected if empty).",
-    )
-    parser.add_argument("--output", default="synchrony_dashboard.png", type=str)
-    add_time_range_args(parser)
-    return parser
+    p.add_argument("--camera-dir", required=True, type=str)
+    p.add_argument("--session-config", required=True, type=str)
+    p.add_argument("--camera-id", default="camera_a", type=str)
+    p.add_argument("--metrics-csv", default="synchrony_metrics.csv", type=str)
+    p.add_argument("--xcorr-csv", default="", type=str)
+    p.add_argument("--output", default="synchrony_dashboard.png", type=str)
+    add_time_range_args(p)
+    return p
 
 
 def main() -> None:
     """CLI entry point for gaze-plot."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
-
-    camera_dir = Path(args.camera_dir)
-    session_config = load_session_config(args.session_config)
-
-    metrics_df = pd.read_csv(camera_dir / args.metrics_csv)
-    blocks = session_config.blocks_for_camera(args.camera_id)
-
-    # Apply time-range filter
-    t_start, t_end = resolve_time_range(
-        session_config, args.start_s, args.end_s, args.time_block
+    args = build_arg_parser().parse_args()
+    cam_dir = Path(args.camera_dir)
+    cfg = load_session_config(args.session_config)
+    blocks = cfg.blocks_for_camera(args.camera_id)
+    t0, t1 = resolve_time_range(
+        cfg, args.start_s, args.end_s, args.time_block, camera_id=args.camera_id
     )
-    metrics_df = filter_by_time_range(metrics_df, t_start, t_end)
 
-    # Build individual metric DataFrames from the combined CSV
-    proximity_df = metrics_df[["frame_idx", "timestamp_s", "torso_distance_px"]].dropna(
+    df = filter_by_time_range(pd.read_csv(cam_dir / args.metrics_csv), t0, t1)
+    prox = df[["frame_idx", "timestamp_s", "torso_distance_px"]].dropna(
         subset=["torso_distance_px"]
     )
-
-    # Load xcorr if available
-    xcorr_csv = camera_dir / (args.xcorr_csv or "movement_xcorr.csv")
-    if xcorr_csv.exists():
-        xcorr_df = pd.read_csv(xcorr_csv)
-        xcorr_df = filter_by_time_range(
-            xcorr_df, t_start, t_end, time_column="window_start_s"
-        )
-    else:
-        xcorr_df = pd.DataFrame(
+    xcorr_p = cam_dir / (args.xcorr_csv or "movement_xcorr.csv")
+    xcorr = (
+        filter_by_time_range(pd.read_csv(xcorr_p), t0, t1, "window_start_s")
+        if xcorr_p.exists()
+        else pd.DataFrame(
             columns=["window_start_s", "window_end_s", "peak_xcorr", "peak_lag_s"]
         )
-
-    # Whole-body synchrony from the pose-metrics step, when it has run.
-    sync_df = None
-    sync_chance: Dict[str, float] = {}
-    sync_csv = camera_dir / "pose_metrics_sync.csv"
-    if sync_csv.exists():
+    )
+    sync_df, sync_chance = None, {}
+    if (cam_dir / "pose_metrics_sync.csv").exists():
         sync_df = filter_by_time_range(
-            pd.read_csv(sync_csv), t_start, t_end, time_column="window_start_s"
+            pd.read_csv(cam_dir / "pose_metrics_sync.csv"), t0, t1, "window_start_s"
         )
-        summary = camera_dir / "pose_metrics_summary.json"
-        if summary.exists():
+        if (cam_dir / "pose_metrics_summary.json").exists():
             sync_chance = {
                 s["block"]: s["sync_chance_mean"]
-                for s in json.loads(summary.read_text(encoding="utf-8"))
+                for s in json.loads(
+                    (cam_dir / "pose_metrics_summary.json").read_text(encoding="utf-8")
+                )
                 if s.get("sync_chance_mean") is not None
             }
-
-    gaze_cat_df = metrics_df[["frame_idx", "timestamp_s", "gaze_category"]].dropna(
+    gaze_cat = df[["frame_idx", "timestamp_s", "gaze_category"]].dropna(
         subset=["gaze_category"]
     )
-
-    if "gaze_convergence_score" in metrics_df.columns:
-        convergence_df = metrics_df[
-            ["frame_idx", "timestamp_s", "gaze_convergence_score"]
-        ].dropna(subset=["gaze_convergence_score"])
-    else:
-        convergence_df = pd.DataFrame(
+    conv = (
+        df[["frame_idx", "timestamp_s", "gaze_convergence_score"]].dropna(
+            subset=["gaze_convergence_score"]
+        )
+        if "gaze_convergence_score" in df.columns
+        else pd.DataFrame(
             columns=["frame_idx", "timestamp_s", "gaze_convergence_score"]
         )
-
+    )
     fig = plot_dashboard(
-        proximity_df,
-        xcorr_df,
-        gaze_cat_df,
-        convergence_df,
+        prox,
+        xcorr,
+        gaze_cat,
+        conv,
         blocks,
-        title=f"Synchrony: {session_config.session_id} / {args.camera_id}",
+        title=f"Synchrony: {cfg.session_id} / {args.camera_id}",
         sync_df=sync_df,
         sync_chance=sync_chance,
     )
-
-    output_path = camera_dir / args.output
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    out = cam_dir / args.output
+    fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"Dashboard saved to {output_path}")
+    print(f"Dashboard saved to {out}")
 
 
 if __name__ == "__main__":

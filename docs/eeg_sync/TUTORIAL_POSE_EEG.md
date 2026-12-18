@@ -362,15 +362,21 @@ eeg_b_data = pd.read_csv('EEG_A_OpenBCI-RAW-YYYY-MM-DD_HH-MM-SS.txt',
                          skiprows=5, comment='%')
 eeg_b_data['time'] = np.arange(len(eeg_b_data)) / 250.0
 
-# Apply EEG A ↔ EEG B offset
+# Apply EEG A ↔ EEG B offset (time_a = time_b + offset)
 eeg_b_to_a_offset = sync['eeg_a_to_eeg_b']['offset']  # -0.776
-eeg_b_data['time_aligned'] = eeg_b_data['time'] - eeg_b_to_a_offset
+eeg_b_data['time_aligned'] = eeg_b_data['time'] + eeg_b_to_a_offset
 
-# Now both EEGs are on same timeline - compare them!
+# Now both EEGs are on EEG A's timeline - compare them using aligned timestamps!
 def compare_eeg_headbands(behavior_row, eeg_a, eeg_b, channel=0):
     """Compare same channel from both headbands during behavior"""
-    eeg_a_seg = extract_eeg_for_behavior(behavior_row, eeg_a)
-    eeg_b_seg = extract_eeg_for_behavior(behavior_row, eeg_b)
+    eeg_a_seg = eeg_a[
+        (eeg_a['time'] >= behavior_row['eeg_start'])
+        & (eeg_a['time'] < behavior_row['eeg_end'])
+    ]
+    eeg_b_seg = eeg_b[
+        (eeg_b['time_aligned'] >= behavior_row['eeg_start'])
+        & (eeg_b['time_aligned'] < behavior_row['eeg_end'])
+    ]
 
     power_a, _, _ = calculate_frequency_bands(eeg_a_seg, channel)
     power_b, _, _ = calculate_frequency_bands(eeg_b_seg, channel)

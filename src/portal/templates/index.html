@@ -1,5 +1,14 @@
 {% extends "base.html" %}
 {% from "_macros.html" import chip %}
+{% set CSV_LINKS = [
+  ("/metrics/all_sessions.csv", "Download all sessions table", "One row per session, camera, and block, for every processed session (CSV)."),
+  ("/metrics/all_sessions_task_metrics.csv", "Download study task table", "One row per session, camera, and task, with pieces of a task joined (CSV)."),
+] %}
+{% set EXPLAINER = [
+  ("Proximity", "Parent-child torso distance inside each analysis block.", ["Figure: proximity over time and block comparison", "Table: per-frame torso distance and per-block summary"]),
+  ("Movement synchrony", "How closely parent and child movements follow each other over time.", ["Figure: synchrony strength and who leads", "Table: peak correlation and lag per window"]),
+  ("Gaze", "Optional. Where each person is looking, by category.", ["Figure: gaze categories and snapshots when enabled", "Table: share of time in each gaze category"]),
+] %}
 {% block body %}<div class="page-head">
   <h1>Sessions</h1>
   <a class="button" href="/new">New session</a>
@@ -8,7 +17,7 @@
 <section class="section" aria-labelledby="jobs-heading">
   <div class="section__head">
     <h2 id="jobs-heading">Jobs</h2>
-    <span class="muted">Jobs started since the portal was last restarted</span>
+    <span class="muted">Recent processing jobs</span>
   </div>
   <div class="card card--flush">
     {% if jobs %}<ul class="job-list">
@@ -41,43 +50,18 @@
         </tr>{% endfor %}
       </tbody>
     </table></div>{% else %}<p class="empty">No processed sessions yet.</p>{% endif %}
-    <div class="table-footer">
-      <a href="/metrics/all_sessions.csv">Download all sessions table</a>
-      <span class="muted">One row per session, camera, and block, for every processed session (CSV).</span>
-    </div>
-    <div class="table-footer">
-      <a href="/metrics/all_sessions_task_metrics.csv">Download study task table</a>
-      <span class="muted">One row per session, camera, and task, with pieces of a task joined (CSV).</span>
-    </div>
+    {% for href, label, desc in CSV_LINKS %}<div class="table-footer">
+      <a href="{{ href }}">{{ label }}</a><span class="muted">{{ desc }}</span>
+    </div>{% endfor %}
   </div>
 </section>
 
 <details class="explainer">
   <summary>What the results contain</summary>
-  <div class="output-grid">
+  <div class="output-grid">{% for heading, desc, bullets in EXPLAINER %}
     <div class="output-card">
-      <h3>Proximity</h3>
-      <p class="muted">Parent-child torso distance inside each analysis block.</p>
-      <ul>
-        <li>Figure: proximity over time and block comparison</li>
-        <li>Table: per-frame torso distance and per-block summary</li>
-      </ul>
-    </div>
-    <div class="output-card">
-      <h3>Movement synchrony</h3>
-      <p class="muted">How closely parent and child movements follow each other over time.</p>
-      <ul>
-        <li>Figure: synchrony strength and who leads</li>
-        <li>Table: peak correlation and lag per window</li>
-      </ul>
-    </div>
-    <div class="output-card">
-      <h3>Gaze</h3>
-      <p class="muted">Optional. Where each person is looking, by category.</p>
-      <ul>
-        <li>Figure: gaze categories and snapshots when enabled</li>
-        <li>Table: share of time in each gaze category</li>
-      </ul>
-    </div>
+      <h3>{{ heading }}</h3><p class="muted">{{ desc }}</p>
+      <ul>{% for b in bullets %}<li>{{ b }}</li>{% endfor %}</ul>
+    </div>{% endfor %}
   </div>
 </details>{% endblock %}

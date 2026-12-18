@@ -1,23 +1,24 @@
-"""Interpolate low-FPS video inference outputs to a higher target FPS."""
+"""Interpolate low-FPS video inference outputs to a target timeline."""
 
 from __future__ import annotations
 
 import argparse
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-TRACK_NUMERIC_COLUMNS = [
-    "bbox_x1",
-    "bbox_y1",
-    "bbox_x2",
-    "bbox_y2",
-    "track_confidence",
-]
+from video_analysis._common import (
+    build_cli_parser,
+    read_achieved_fps,
+    read_frame_index,
+    validate_required_columns,
+    write_json,
+)
+
+TRACK_NUMERIC_COLUMNS = ["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2", "track_confidence"]
 POSE_NUMERIC_COLUMNS = ["x_m", "y_m", "z_m", "keypoint_confidence"]
 
 
@@ -27,11 +28,6 @@ class InterpolationConfig:
 
     camera_dir: str
     target_fps: float = 8.0
-    # Maximum gap to bridge, in seconds. Missing spans longer than this are
-    # left empty rather than straight-line guessed. Time-based (not a frame
-    # count) so it is independent of the sampling rate. Filled rows are flagged
-    # in the ``interpolated`` column. This value feeds the downstream metrics,
-    # so it is kept conservative to limit fabricated motion.
     max_gap_seconds: float = 1.0
     tracks_input: str = "tracks_2d.csv"
     pose_input: str = "pose_3d.csv"
@@ -40,55 +36,27 @@ class InterpolationConfig:
     summary_output: str = "interpolation_summary.json"
 
 
-def _validate_required_columns(
-    df: pd.DataFrame, required: Iterable[str], name: str
-) -> None:
-    missing = [column for column in required if column not in df.columns]
-    if missing:
-        raise ValueError(f"{name} is missing required columns: {missing}")
-
-
 def _build_target_timestamps(
-    tracks_df: pd.DataFrame,
-    pose_df: pd.DataFrame,
-    target_fps: float,
+    tracks_df: pd.DataFrame, pose_df: pd.DataFrame, target_fps: float
 ) -> np.ndarray:
     if target_fps <= 0:
         raise ValueError("target_fps must be > 0")
-
-    times: List[float] = []
-    if not tracks_df.empty:
-        times.extend(tracks_df["timestamp_s"].astype(float).tolist())
-    if not pose_df.empty:
-        times.extend(pose_df["timestamp_s"].astype(float).tolist())
-
+    times = [
+        *(tracks_df["timestamp_s"].astype(float) if not tracks_df.empty else ()),
+        *(pose_df["timestamp_s"].astype(float) if not pose_df.empty else ()),
+    ]
     if not times:
         return np.asarray([], dtype=float)
-
-    start = float(min(times))
-    end = float(max(times))
     step = 1.0 / target_fps
-    return np.arange(start, end + (step * 0.5), step, dtype=float)
+    return np.arange(min(times), max(times) + step * 0.5, step, dtype=float)
 
 
 def _infer_source_fps(df: pd.DataFrame) -> float:
     if df.empty or "timestamp_s" not in df.columns:
         return 0.0
-    unique_ts = np.sort(df["timestamp_s"].astype(float).unique())
-    if unique_ts.size < 2:
-        return 0.0
-    diffs = np.diff(unique_ts)
+    diffs = np.diff(np.sort(df["timestamp_s"].astype(float).unique()))
     diffs = diffs[diffs > 1e-9]
-    if diffs.size == 0:
-        return 0.0
-    return float(1.0 / np.median(diffs))
-
-
-def _mode_or_default(series: pd.Series, default: str) -> str:
-    mode = series.mode(dropna=True)
-    if mode.empty:
-        return default
-    return str(mode.iloc[0])
+    return float(1.0 / np.median(diffs)) if diffs.size else 0.0
 
 
 def _interpolate_group(
@@ -98,39 +66,17 @@ def _interpolate_group(
     max_gap_seconds: float = 0.0,
     window_by_time: Optional[Dict[float, str]] = None,
 ) -> pd.DataFrame:
-    """Fill one track (or one keypoint) at the target times.
-
-    A target time with no observation is filled by straight-line
-    interpolation only when there is an observation before and after it, the
-    missing stretch between those two observations is at most
-    ``max_gap_seconds``, and (when blocks are known) both observations and the
-    target are in the same block. Longer gaps stay empty: nothing is filled
-    partway into them. Observed rows are always kept.
-
-    Args:
-        group_df: Rows for one track or one track/keypoint.
-        target_timestamps: Times at which a row may exist (extracted frames).
-        numeric_columns: Columns to interpolate.
-        max_gap_seconds: Longest missing stretch to bridge, in seconds.
-        window_by_time: Optional map from rounded time to block name.
-
-    Returns:
-        One row per observed or filled time, with an ``interpolated`` flag.
-    """
     indexed = (
         group_df.sort_values("timestamp_s")
         .drop_duplicates(subset=["timestamp_s"], keep="last")
         .set_index("timestamp_s")
     )
-    # Round to the microsecond so float noise in timestamps never prevents an
-    # observation from matching its frame time.
     indexed.index = np.round(indexed.index.to_numpy(dtype=float), 6)
     indexed = indexed[~indexed.index.duplicated(keep="last")]
     obs_t = indexed.index.to_numpy(dtype=float)
     obs_v = indexed[numeric_columns].to_numpy(dtype=float)
 
-    target = np.round(np.asarray(target_timestamps, dtype=float), 6)
-    target = np.union1d(target, obs_t)  # observed rows are never dropped
+    target = np.union1d(np.round(np.asarray(target_timestamps, dtype=float), 6), obs_t)
     diffs = np.diff(target)
     diffs = diffs[diffs > 1e-9]
     step = float(np.median(diffs)) if diffs.size else 0.0
@@ -145,18 +91,17 @@ def _interpolate_group(
         has_both = (~observed) & (pos > 0) & (pos < len(obs_t))
         prev_t = np.where(has_both, obs_t[np.clip(pos - 1, 0, None)], np.nan)
         next_t = np.where(has_both, obs_t[np.clip(pos, None, len(obs_t) - 1)], np.nan)
-        missing_span = next_t - prev_t - step
-        fill = has_both & (missing_span <= max_gap_seconds + 1e-6)
+        fill = has_both & ((next_t - prev_t - step) <= max_gap_seconds + 1e-6)
         if window_by_time:
             for i in np.flatnonzero(fill):
-                here = window_by_time.get(float(target[i]))
-                before = window_by_time.get(float(prev_t[i]))
-                after = window_by_time.get(float(next_t[i]))
-                known = [w for w in (here, before, after) if w is not None]
-                if len(set(known)) > 1:
+                ts3 = (target[i], prev_t[i], next_t[i])
+                known = {
+                    window_by_time[float(t)] for t in ts3 if float(t) in window_by_time
+                }
+                if len(known) > 1:
                     fill[i] = False
-        for col in range(len(numeric_columns)):
-            values[fill, col] = np.interp(target[fill], obs_t, obs_v[:, col])
+        for c in range(len(numeric_columns)):
+            values[fill, c] = np.interp(target[fill], obs_t, obs_v[:, c])
 
     keep = observed | fill
     expanded = indexed.reindex(target[keep])
@@ -166,58 +111,76 @@ def _interpolate_group(
     return expanded.reset_index(drop=True)
 
 
+def _interpolate_table(
+    df: pd.DataFrame,
+    name: str,
+    group_cols: List[str],
+    num_cols: List[str],
+    out_cols: List[str],
+    target_ts: np.ndarray,
+    target_fps: float,
+    max_gap_s: float,
+    win_map: Optional[Dict[float, str]],
+    fidx_map: Optional[Dict[float, int]],
+) -> pd.DataFrame:
+    validate_required_columns(df, [c for c in out_cols if c != "interpolated"], name)
+    if df.empty or target_ts.size == 0:
+        empty = df.copy()
+        if "interpolated" not in empty.columns:
+            empty["interpolated"] = pd.Series(dtype=bool)
+        return empty
+
+    rows: List[pd.DataFrame] = []
+    by = group_cols[0] if len(group_cols) == 1 else group_cols
+    for key, grp in df.groupby(by, dropna=False):
+        keys = (key,) if len(group_cols) == 1 else key
+        out = _interpolate_group(grp.copy(), target_ts, num_cols, max_gap_s, win_map)
+        out["track_id"] = int(keys[0])
+        if len(group_cols) > 1:
+            out["keypoint_name"] = str(keys[1])
+        mode = grp["track_label"].mode(dropna=True)
+        out["track_label"] = "unknown" if mode.empty else str(mode.iloc[0])
+        ts_r = np.round(out["timestamp_s"].to_numpy(dtype=float), 6)
+        fb = np.rint(ts_r * target_fps).astype(int)
+        if fidx_map:
+            ex = out["frame_idx"].to_numpy()
+            out["frame_idx"] = [
+                fidx_map.get(float(t), int(e) if pd.notna(e) else int(f))
+                for t, e, f in zip(ts_r, ex, fb)
+            ]
+        else:
+            out["frame_idx"] = fb
+        rows.append(out.dropna(subset=num_cols))
+
+    if not rows:
+        return pd.DataFrame(columns=out_cols)
+    merged = pd.concat(rows, ignore_index=True)[out_cols]
+    return merged.sort_values(["frame_idx", *group_cols], ignore_index=True)
+
+
 def interpolate_tracks_2d(
     tracks_df: pd.DataFrame,
     target_timestamps: np.ndarray,
     target_fps: float,
     max_gap_seconds: float = 1.0,
     window_by_time: Optional[Dict[float, str]] = None,
+    frame_idx_by_time: Optional[Dict[float, int]] = None,
 ) -> pd.DataFrame:
-    _validate_required_columns(
+    """Interpolate 2D tracks to target timestamps."""
+    cols = ["frame_idx", "timestamp_s", "track_id", "track_label"]
+    cols += [*TRACK_NUMERIC_COLUMNS, "interpolated"]
+    return _interpolate_table(
         tracks_df,
-        [
-            "frame_idx",
-            "timestamp_s",
-            "track_id",
-            "track_label",
-            *TRACK_NUMERIC_COLUMNS,
-        ],
         "tracks_2d",
+        ["track_id"],
+        TRACK_NUMERIC_COLUMNS,
+        cols,
+        target_timestamps,
+        target_fps,
+        max_gap_seconds,
+        window_by_time,
+        frame_idx_by_time,
     )
-    if tracks_df.empty or target_timestamps.size == 0:
-        return tracks_df.copy()
-
-    rows: List[pd.DataFrame] = []
-    for track_id, group in tracks_df.groupby("track_id", dropna=False):
-        group = group.copy()
-        out = _interpolate_group(
-            group,
-            target_timestamps,
-            TRACK_NUMERIC_COLUMNS,
-            max_gap_seconds,
-            window_by_time,
-        )
-        out["track_id"] = int(track_id)
-        out["track_label"] = _mode_or_default(group["track_label"], "unknown")
-        out["frame_idx"] = np.rint(out["timestamp_s"] * target_fps).astype(int)
-        out = out.dropna(subset=TRACK_NUMERIC_COLUMNS)
-        rows.append(out)
-
-    if not rows:
-        return pd.DataFrame(columns=tracks_df.columns)
-
-    merged = pd.concat(rows, ignore_index=True)
-    merged = merged[
-        [
-            "frame_idx",
-            "timestamp_s",
-            "track_id",
-            "track_label",
-            *TRACK_NUMERIC_COLUMNS,
-            "interpolated",
-        ]
-    ].sort_values(["frame_idx", "track_id"], ignore_index=True)
-    return merged
 
 
 def interpolate_pose_3d(
@@ -226,190 +189,109 @@ def interpolate_pose_3d(
     target_fps: float,
     max_gap_seconds: float = 1.0,
     window_by_time: Optional[Dict[float, str]] = None,
+    frame_idx_by_time: Optional[Dict[float, int]] = None,
 ) -> pd.DataFrame:
-    _validate_required_columns(
+    """Interpolate 3D pose keypoints to target timestamps."""
+    cols = ["frame_idx", "timestamp_s", "track_id", "track_label", "keypoint_name"]
+    cols += [*POSE_NUMERIC_COLUMNS, "interpolated"]
+    return _interpolate_table(
         pose_df,
-        [
-            "frame_idx",
-            "timestamp_s",
-            "track_id",
-            "track_label",
-            "keypoint_name",
-            *POSE_NUMERIC_COLUMNS,
-        ],
         "pose_3d",
+        ["track_id", "keypoint_name"],
+        POSE_NUMERIC_COLUMNS,
+        cols,
+        target_timestamps,
+        target_fps,
+        max_gap_seconds,
+        window_by_time,
+        frame_idx_by_time,
     )
-    if pose_df.empty or target_timestamps.size == 0:
-        return pose_df.copy()
-
-    rows: List[pd.DataFrame] = []
-    grouped = pose_df.groupby(["track_id", "keypoint_name"], dropna=False)
-    for (track_id, keypoint_name), group in grouped:
-        group = group.copy()
-        out = _interpolate_group(
-            group,
-            target_timestamps,
-            POSE_NUMERIC_COLUMNS,
-            max_gap_seconds,
-            window_by_time,
-        )
-        out["track_id"] = int(track_id)
-        out["track_label"] = _mode_or_default(group["track_label"], "unknown")
-        out["keypoint_name"] = str(keypoint_name)
-        out["frame_idx"] = np.rint(out["timestamp_s"] * target_fps).astype(int)
-        out = out.dropna(subset=POSE_NUMERIC_COLUMNS)
-        rows.append(out)
-
-    if not rows:
-        return pd.DataFrame(columns=pose_df.columns)
-
-    merged = pd.concat(rows, ignore_index=True)
-    merged = merged[
-        [
-            "frame_idx",
-            "timestamp_s",
-            "track_id",
-            "track_label",
-            "keypoint_name",
-            *POSE_NUMERIC_COLUMNS,
-            "interpolated",
-        ]
-    ].sort_values(["frame_idx", "track_id", "keypoint_name"], ignore_index=True)
-    return merged
 
 
 def _frame_index_targets(
     camera_dir: Path,
-) -> Tuple[Optional[np.ndarray], Optional[Dict[float, str]]]:
-    """Read the extracted frame times and their blocks from frames/frame_index.csv.
-
-    Args:
-        camera_dir: Camera output directory.
-
-    Returns:
-        ``(times, window_by_time)``, or ``(None, None)`` when no index exists
-        (older outputs), in which case a regular grid is used instead.
-    """
-    index_path = camera_dir / "frames" / "frame_index.csv"
-    if not index_path.exists():
-        return None, None
-    index = pd.read_csv(index_path)
-    if index.empty:
-        return None, None
-    times = np.round(index["timestamp_s"].to_numpy(dtype=float), 6)
-    windows = None
-    if "window_name" in index.columns:
-        windows = {
-            float(t): str(w) for t, w in zip(times, index["window_name"].astype(str))
-        }
-    return np.unique(times), windows
+) -> Tuple[
+    Optional[np.ndarray], Optional[Dict[float, str]], Optional[Dict[float, int]]
+]:
+    idx = read_frame_index(camera_dir / "frames")
+    if idx is None:
+        return None, None, None
+    ts = np.round(idx["timestamp_s"].to_numpy(dtype=float), 6)
+    wins = (
+        dict(zip(ts.tolist(), idx["window_name"].astype(str)))
+        if "window_name" in idx.columns
+        else None
+    )
+    fmap = (
+        dict(zip(ts.tolist(), idx["frame_idx"].to_numpy(dtype=int).tolist()))
+        if "frame_idx" in idx.columns
+        else None
+    )
+    return np.unique(ts), wins, fmap
 
 
 def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]:
-    camera_dir = Path(config.camera_dir)
-    if not camera_dir.exists():
-        raise FileNotFoundError(f"camera_dir does not exist: {camera_dir}")
+    """Run gap-bounded interpolation for one camera directory."""
+    cdir = Path(config.camera_dir)
+    if not cdir.exists():
+        raise FileNotFoundError(f"camera_dir does not exist: {cdir}")
+    t_path, p_path = cdir / config.tracks_input, cdir / config.pose_input
+    for lbl, path in (("tracks", t_path), ("pose", p_path)):
+        if not path.exists():
+            raise FileNotFoundError(f"{lbl} input not found: {path}")
 
-    tracks_path = camera_dir / config.tracks_input
-    pose_path = camera_dir / config.pose_input
-    if not tracks_path.exists():
-        raise FileNotFoundError(f"tracks input not found: {tracks_path}")
-    if not pose_path.exists():
-        raise FileNotFoundError(f"pose input not found: {pose_path}")
+    tracks_df, pose_df = pd.read_csv(t_path), pd.read_csv(p_path)
+    src_fps = max(_infer_source_fps(tracks_df), _infer_source_fps(pose_df))
+    target_ts, win_map, fidx_map = _frame_index_targets(cdir)
+    if target_ts is None:
+        eff_fps = config.target_fps
+        target_ts = _build_target_timestamps(tracks_df, pose_df, config.target_fps)
+    else:
+        eff_fps = read_achieved_fps(cdir / "frames", default=config.target_fps)
 
-    tracks_df = pd.read_csv(tracks_path)
-    pose_df = pd.read_csv(pose_path)
-    source_fps = max(_infer_source_fps(tracks_df), _infer_source_fps(pose_df))
-    target_timestamps, window_by_time = _frame_index_targets(camera_dir)
-    if target_timestamps is None:
-        target_timestamps = _build_target_timestamps(
-            tracks_df=tracks_df,
-            pose_df=pose_df,
-            target_fps=config.target_fps,
-        )
-
-    tracks_interp = interpolate_tracks_2d(
-        tracks_df=tracks_df,
-        target_timestamps=target_timestamps,
-        target_fps=config.target_fps,
-        max_gap_seconds=config.max_gap_seconds,
-        window_by_time=window_by_time,
+    t_out = interpolate_tracks_2d(
+        tracks_df, target_ts, eff_fps, config.max_gap_seconds, win_map, fidx_map
     )
-    pose_interp = interpolate_pose_3d(
-        pose_df=pose_df,
-        target_timestamps=target_timestamps,
-        target_fps=config.target_fps,
-        max_gap_seconds=config.max_gap_seconds,
-        window_by_time=window_by_time,
+    p_out = interpolate_pose_3d(
+        pose_df, target_ts, eff_fps, config.max_gap_seconds, win_map, fidx_map
     )
+    t_out.to_csv(cdir / config.tracks_output, index=False)
+    p_out.to_csv(cdir / config.pose_output, index=False)
 
-    tracks_out = camera_dir / config.tracks_output
-    pose_out = camera_dir / config.pose_output
-    summary_out = camera_dir / config.summary_output
-    tracks_interp.to_csv(tracks_out, index=False)
-    pose_interp.to_csv(pose_out, index=False)
-
-    summary = {
+    summary: Dict[str, object] = {
         "config": asdict(config),
-        "source_fps_estimate": source_fps,
-        "target_fps": config.target_fps,
-        "tracks_rows_input": int(len(tracks_df)),
-        "tracks_rows_output": int(len(tracks_interp)),
-        "pose_rows_input": int(len(pose_df)),
-        "pose_rows_output": int(len(pose_interp)),
-        "timestamps_output_count": int(target_timestamps.size),
+        "source_fps_estimate": src_fps,
+        "target_fps": eff_fps,
+        "tracks_rows_input": len(tracks_df),
+        "tracks_rows_output": len(t_out),
+        "pose_rows_input": len(pose_df),
+        "pose_rows_output": len(p_out),
+        "timestamps_output_count": int(target_ts.size),
     }
-    summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_json(cdir / config.summary_output, summary)
     return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="video-interpolate",
-        description="Interpolate low-FPS inference outputs to a higher FPS timeline.",
-    )
-    parser.add_argument("--camera-dir", required=True, type=str)
-    parser.add_argument("--target-fps", default=8.0, type=float)
-    parser.add_argument(
-        "--max-gap-seconds",
-        default=1.0,
-        type=float,
-        help="Maximum gap to bridge, in seconds. Longer gaps are left empty.",
-    )
-    parser.add_argument("--tracks-input", default="tracks_2d.csv", type=str)
-    parser.add_argument("--pose-input", default="pose_3d.csv", type=str)
-    parser.add_argument(
-        "--tracks-output",
-        default="tracks_2d_interpolated.csv",
-        type=str,
-    )
-    parser.add_argument(
-        "--pose-output",
-        default="pose_3d_interpolated.csv",
-        type=str,
-    )
-    parser.add_argument(
-        "--summary-output",
-        default="interpolation_summary.json",
-        type=str,
-    )
-    return parser
+    """Build CLI argument parser for video-interpolate."""
+    specs = [
+        ("--camera-dir", str),
+        ("--target-fps", 8.0, float),
+        ("--max-gap-seconds", 1.0, float),
+        ("--tracks-input", "tracks_2d.csv", str),
+        ("--pose-input", "pose_3d.csv", str),
+        ("--tracks-output", "tracks_2d_interpolated.csv", str),
+        ("--pose-output", "pose_3d_interpolated.csv", str),
+        ("--summary-output", "interpolation_summary.json", str),
+    ]
+    return build_cli_parser("video-interpolate", "Interpolate low-FPS outputs.", specs)
 
 
 def main() -> None:
-    parser = build_arg_parser()
-    args = parser.parse_args()
-    cfg = InterpolationConfig(
-        camera_dir=args.camera_dir,
-        target_fps=args.target_fps,
-        max_gap_seconds=args.max_gap_seconds,
-        tracks_input=args.tracks_input,
-        pose_input=args.pose_input,
-        tracks_output=args.tracks_output,
-        pose_output=args.pose_output,
-        summary_output=args.summary_output,
+    """CLI entry point for video-interpolate."""
+    interpolate_camera_outputs(
+        InterpolationConfig(**vars(build_arg_parser().parse_args()))
     )
-    interpolate_camera_outputs(cfg)
 
 
 if __name__ == "__main__":

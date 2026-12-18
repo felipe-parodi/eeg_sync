@@ -1,15 +1,4 @@
-"""3-way teacher fusion: box-to-box matching + per-keypoint majority vote.
-
-Each physical person is matched across the three teachers (yolo11x-pose,
-ViTPose, RTMPose) by box IoU, then every keypoint is decided by a vote: where
->=2 independent teachers agree (within a fraction of body size) the consensus
-is kept with boosted confidence; a lone or disagreeing keypoint is kept only at
-reduced confidence so the downstream filters can drop it. Because the vote does
-the denoising, the fragile geometry cleaning becomes a light final pass.
-
-Output uses the shared ``pseudo_labels_raw.json`` schema, so ``dataset.py``
-consumes it unchanged.
-"""
+"""N-way teacher fusion: optimal box clustering + calibrated per-keypoint vote."""
 
 from __future__ import annotations
 
@@ -20,8 +9,13 @@ from math import hypot
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
 from video_inference.paths import TRAINING_DATA_DIR
 
+from ._teachers import norm_frame_path
+from .boxes import box_iou
 from .pose_sanity import CleanConfig, clean_frame
 
 DATA = TRAINING_DATA_DIR
@@ -41,117 +35,109 @@ class FuseMultiConfig:
     conf_floor: float = 0.3
     agree_frac: float = 0.07
     agree_boost: float = 1.1
-    single_vote_conf: float = 0.6
-    disagree_conf: float = 0.5
+    single_vote_conf: float = 0.25
+    disagree_conf: float = 0.25
     clean: bool = True
 
 
-def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
-    """IoU between two xyxy boxes."""
-    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
-    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
-    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
-    union = area_a + area_b - inter
-    return inter / union if union > 0.0 else 0.0
+def _clip01(v: float) -> float:
+    return max(0.0, min(1.0, float(v)))
 
 
 def cluster_persons(
     persons_by_teacher: List[List[Dict[str, Any]]], match_iou: float
 ) -> List[List[Optional[Dict[str, Any]]]]:
-    """Group persons that refer to the same physical body across teachers.
-
-    Returns a list of clusters; each cluster is a list with one slot per
-    teacher holding that teacher's person (or None if it did not detect them).
-    Greedy by box confidence; at most one person per teacher per cluster.
-    """
+    """Group same-person detections across teachers via optimal max-IoU assignment."""
     n = len(persons_by_teacher)
-    items = [
-        (t, person) for t, plist in enumerate(persons_by_teacher) for person in plist
-    ]
-    items.sort(key=lambda it: it[1]["box_conf"], reverse=True)
     clusters: List[Dict[str, Any]] = []
-    for teacher, person in items:
-        placed = False
-        for cluster in clusters:
-            if teacher in cluster["members"]:
-                continue
-            if box_iou(person["bbox_xyxy"], cluster["rep_box"]) >= match_iou:
-                cluster["members"][teacher] = person
-                placed = True
-                break
-        if not placed:
-            clusters.append(
-                {"rep_box": person["bbox_xyxy"], "members": {teacher: person}}
+    for t, plist in enumerate(persons_by_teacher):
+        ordered = sorted(plist, key=lambda p: p["box_conf"], reverse=True)
+        matched: set[int] = set()
+        if clusters and ordered:
+            mat = np.array(
+                [
+                    [box_iou(p["bbox_xyxy"], c["rep_box"]) for c in clusters]
+                    for p in ordered
+                ],
+                dtype=float,
             )
-    return [[cluster["members"].get(t) for t in range(n)] for cluster in clusters]
+            for r, c in zip(*linear_sum_assignment(-mat)):
+                if mat[r, c] >= match_iou:
+                    clusters[c]["members"][t] = ordered[r]
+                    matched.add(int(r))
+        for i, p in enumerate(ordered):
+            if i not in matched:
+                clusters.append({"rep_box": p["bbox_xyxy"], "members": {t: p}})
+    return [[c["members"].get(t) for t in range(n)] for c in clusters]
 
 
 def vote_keypoint(
     candidates: List[List[float]], agree_dist: float, cfg: FuseMultiConfig
 ) -> List[float]:
-    """Decide one keypoint by majority vote across teacher candidates.
-
-    Args:
-        candidates: List of [x, y, conf] from teachers that are confident here.
-        agree_dist: Distance (px) within which two candidates "agree".
-        cfg: Fusion config.
-
-    Returns:
-        Fused [x, y, conf]. Consensus of an agreeing majority is boosted; a lone
-        or fully-disagreeing keypoint is kept at reduced confidence.
-    """
+    """Decide one keypoint by majority vote with calibrated [0, 1] confidences."""
     if not candidates:
         return [0.0, 0.0, 0.0]
-    if len(candidates) == 1:
-        x, y, conf = candidates[0]
-        return [x, y, conf * cfg.single_vote_conf]
-    best: List[List[float]] = []
-    for anchor in candidates:
-        agreeing = [
-            c
-            for c in candidates
-            if hypot(c[0] - anchor[0], c[1] - anchor[1]) <= agree_dist
-        ]
-        if len(agreeing) > len(best):
-            best = agreeing
+    clipped = [[c[0], c[1], _clip01(c[2])] for c in candidates]
+    if len(clipped) == 1:
+        x, y, c = clipped[0]
+        return [x, y, c * cfg.single_vote_conf]
+    groups = [
+        [c for c in clipped if hypot(c[0] - a[0], c[1] - a[1]) <= agree_dist]
+        for a in clipped
+    ]
+    best = max(groups, key=lambda g: (len(g), sum(c[2] for c in g)))
     if len(best) >= 2:
-        weight = sum(c[2] for c in best)
-        x = sum(c[0] * c[2] for c in best) / weight
-        y = sum(c[1] * c[2] for c in best) / weight
-        conf = min(1.0, (weight / len(best)) * cfg.agree_boost)
-        return [x, y, conf]
-    strongest = max(candidates, key=lambda c: c[2])
-    return [strongest[0], strongest[1], strongest[2] * cfg.disagree_conf]
+        bids = {id(c) for c in best}
+        tie = any(
+            len(g) == len(best) and bids.isdisjoint(id(c) for c in g) for g in groups
+        )
+        w = sum(c[2] for c in best)
+        x = sum(c[0] * c[2] for c in best) / max(w, 1e-9)
+        y = sum(c[1] * c[2] for c in best) / max(w, 1e-9)
+        mc = w / len(best)
+        return [x, y, mc * cfg.disagree_conf if tie else min(1.0, mc * cfg.agree_boost)]
+    top = max(clipped, key=lambda c: c[2])
+    return [top[0], top[1], top[2] * cfg.disagree_conf]
 
 
 def fuse_cluster(
-    cluster: List[Optional[Dict[str, Any]]], cfg: FuseMultiConfig
+    cluster: List[Optional[Dict[str, Any]]],
+    cfg: FuseMultiConfig,
+    det_teacher_mask: Optional[Sequence[bool]] = None,
 ) -> Dict[str, Any]:
     """Fuse one matched cluster into a single person via per-keypoint voting."""
-    present = [person for person in cluster if person is not None]
-    box = [
-        sum(person["bbox_xyxy"][i] for person in present) / len(present)
-        for i in range(4)
+    present = [(i, p) for i, p in enumerate(cluster) if p is not None]
+    people = [p for _, p in present]
+    box = [sum(p["bbox_xyxy"][i] for p in people) / len(people) for i in range(4)]
+    dist = cfg.agree_frac * (hypot(box[2] - box[0], box[3] - box[1]) + 1e-6)
+    kpts = [
+        vote_keypoint(
+            [
+                [
+                    p["keypoints"][k][0],
+                    p["keypoints"][k][1],
+                    _clip01(p["keypoints"][k][2]),
+                ]
+                for p in people
+                if _clip01(p["keypoints"][k][2]) >= cfg.conf_floor
+            ],
+            dist,
+            cfg,
+        )
+        for k in range(17)
     ]
-    box_diag = hypot(box[2] - box[0], box[3] - box[1]) + 1e-6
-    agree_dist = cfg.agree_frac * box_diag
-    keypoints: List[List[float]] = []
-    for k in range(17):
-        candidates = [
-            person["keypoints"][k]
-            for person in present
-            if person["keypoints"][k][2] >= cfg.conf_floor
-        ]
-        keypoints.append(vote_keypoint(candidates, agree_dist, cfg))
+    det_c = [
+        _clip01(p["box_conf"])
+        for i, p in present
+        if p.get("box_conf_source") != "kpt_mean"
+        and (det_teacher_mask is None or det_teacher_mask[i])
+    ]
+    confs = det_c or [_clip01(p["box_conf"]) for p in people]
     return {
         "bbox_xyxy": box,
-        "box_conf": sum(person["box_conf"] for person in present) / len(present),
-        "keypoints": keypoints,
-        "n_teachers": len(present),
+        "box_conf": sum(confs) / len(confs),
+        "keypoints": kpts,
+        "n_teachers": len(people),
     }
 
 
@@ -160,34 +146,42 @@ def fuse_frame(
     width: int,
     height: int,
     cfg: FuseMultiConfig,
+    det_teacher_mask: Optional[Sequence[bool]] = None,
 ) -> List[Dict[str, Any]]:
     """Cluster, vote-fuse, cap, and lightly clean one frame's persons."""
     clusters = cluster_persons(persons_by_teacher, cfg.match_iou)
-    fused = [fuse_cluster(cluster, cfg) for cluster in clusters]
-    # Prefer people more teachers agreed on, then higher confidence.
+    fused = [fuse_cluster(c, cfg, det_teacher_mask) for c in clusters]
     fused.sort(key=lambda p: (p["n_teachers"], p["box_conf"]), reverse=True)
     fused = fused[: cfg.max_persons]
-    if cfg.clean:
-        fused = clean_frame(fused, width, height, CleanConfig())
-    return fused
+    return clean_frame(fused, width, height, CleanConfig()) if cfg.clean else fused
+
+
+def index_frames_by_path(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Index a payload's frames by normalized resolved path."""
+    return {norm_frame_path(f["frame_path"]): f for f in payload["frames"]}
+
+
+def write_fused_payload(out_path: Path, payload: Dict[str, Any]) -> None:
+    """Write fused label payload JSON, creating parent directories if needed."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def fuse_label_files(
     payloads: List[Dict[str, Any]], cfg: FuseMultiConfig
 ) -> Dict[str, Any]:
-    """Fuse the per-teacher payloads (keyed by frame path) into one set."""
-    by_path = [{f["frame_path"]: f for f in payload["frames"]} for payload in payloads]
-    base = payloads[0]["frames"]
+    """Fuse per-teacher payloads (keyed by resolved frame path) into one set."""
+    if not payloads:
+        raise ValueError("No teacher label payloads provided.")
+    by_path = [index_frames_by_path(p) for p in payloads]
+    det_mask = ["rtmpose" not in str(p.get("teacher", "")).lower() for p in payloads]
     frames: List[Dict[str, Any]] = []
-    for frame in base:
-        path = frame["frame_path"]
-        persons_by_teacher = [
-            indexed.get(path, {"persons": []})["persons"] for indexed in by_path
-        ]
-        fused = fuse_frame(
-            persons_by_teacher, int(frame["width"]), int(frame["height"]), cfg
-        )
-        frames.append({**frame, "persons": fused})
+    for f in payloads[0]["frames"]:
+        key = norm_frame_path(f["frame_path"])
+        pbt = [idx.get(key, {"persons": []})["persons"] for idx in by_path]
+        w, h = f.get("width"), f.get("height")
+        ps = fuse_frame(pbt, int(w), int(h), cfg, det_mask) if w and h else []
+        frames.append({**f, "persons": ps})
     return {
         "teacher": f"fused{len(payloads)}",
         "fuse_config": vars(cfg),
@@ -196,47 +190,46 @@ def fuse_label_files(
 
 
 def summarize(payload: Dict[str, Any]) -> str:
+    """Summarize fused frame counts and per-vote-count instance breakdown."""
     frames = payload["frames"]
-    instances = sum(len(f["persons"]) for f in frames)
-    by_votes: Dict[int, int] = {}
+    votes: Dict[int, int] = {}
     for f in frames:
         for p in f["persons"]:
-            by_votes[p.get("n_teachers", 0)] = (
-                by_votes.get(p.get("n_teachers", 0), 0) + 1
-            )
+            v = p.get("n_teachers", 0)
+            votes[v] = votes.get(v, 0) + 1
     return (
-        f"Frames: {len(frames)}; instances: {instances}; "
-        f"instances by #teachers-agreeing: {dict(sorted(by_votes.items()))}"
+        f"Frames: {len(frames)}; instances: {sum(votes.values())}; "
+        f"instances by #teachers-agreeing: {dict(sorted(votes.items()))}"
     )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="N-way teacher fusion (any teacher file that exists is used)."
-    )
-    parser.add_argument("--xpose", default=str(DEFAULT_XPOSE), type=str)
-    parser.add_argument("--vitpose", default=str(DEFAULT_VITPOSE), type=str)
-    parser.add_argument("--rtmpose", default=str(DEFAULT_RTMPOSE), type=str)
-    parser.add_argument("--sapiens", default=str(DEFAULT_SAPIENS), type=str)
-    parser.add_argument("--output", default=str(DEFAULT_OUTPUT), type=str)
-    parser.add_argument("--match-iou", default=0.4, type=float)
-    parser.add_argument("--max-persons", default=4, type=int)
-    return parser
+    p = argparse.ArgumentParser(description="N-way teacher fusion.")
+    for name, default in (
+        ("--xpose", DEFAULT_XPOSE),
+        ("--vitpose", DEFAULT_VITPOSE),
+        ("--rtmpose", DEFAULT_RTMPOSE),
+        ("--sapiens", DEFAULT_SAPIENS),
+        ("--output", DEFAULT_OUTPUT),
+    ):
+        p.add_argument(name, default=str(default), type=str)
+    p.add_argument("--match-iou", default=0.4, type=float)
+    p.add_argument("--max-persons", default=4, type=int)
+    return p
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    cfg = FuseMultiConfig(match_iou=args.match_iou, max_persons=args.max_persons)
-    teacher_paths = [
-        p
-        for p in (args.xpose, args.vitpose, args.rtmpose, args.sapiens)
-        if Path(p).exists()
-    ]
-    payloads = [json.loads(Path(p).read_text(encoding="utf-8")) for p in teacher_paths]
+    a = build_arg_parser().parse_args()
+    cfg = FuseMultiConfig(match_iou=a.match_iou, max_persons=a.max_persons)
+    paths = [p for p in (a.xpose, a.vitpose, a.rtmpose, a.sapiens) if Path(p).exists()]
+    if not paths:
+        raise FileNotFoundError("No teacher label JSON files found to fuse.")
+    payloads = [json.loads(Path(p).read_text(encoding="utf-8")) for p in paths]
     fused = fuse_label_files(payloads, cfg)
-    Path(args.output).write_text(json.dumps(fused, indent=2), encoding="utf-8")
-    print(f"Wrote fused labels ({len(payloads)} teachers): {args.output}")
-    print(summarize(fused))
+    write_fused_payload(Path(a.output), fused)
+    print(
+        f"Wrote fused labels ({len(payloads)} teachers): {a.output}\n{summarize(fused)}"
+    )
 
 
 if __name__ == "__main__":

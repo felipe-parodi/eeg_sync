@@ -1,86 +1,52 @@
-"""Per-block pose metrics: torso proximity and movement synchrony.
-
-Computes torso-centroid distance and movement cross-correlation for
-parent-child dyads, then generates per-block comparison plots.
-"""
+"""Per-block pose metrics: torso proximity and movement synchrony."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
 from gaze_analysis.config import SessionBlock, load_session_config
 from gaze_analysis.synchrony import (
+    SYNC_COLUMNS,
+    SYNC_CONF_MIN,
+    SYNC_SHIFT_STEP_S,
+    SYNC_WINDOW_S,
     XCORR_COLUMNS,
+    _body_energy,
+    _chance_shifts,
+    _frame_interval,
+    _keypoint_arrays,
+    _lag0_windows,
     chance_summary,
-    compute_movement_sync,
     compute_movement_xcorr,
     compute_movement_xcorr_chance,
     compute_torso_proximity,
+    contiguous_runs,
+)
+from video_analysis._common import (
+    BLOCK_COLORS,
+    JOURNAL_STYLE,
+    block_color,
+    build_cli_parser,
+    plot_block_boxplot_and_timeseries,
+    save_figure,
+    slice_time,
+    write_csv_or_empty,
+    write_json,
 )
 
-# ---------------------------------------------------------------------------
-# Nature journal style
-# ---------------------------------------------------------------------------
-
-plt.rcParams.update(
-    {
-        "font.size": 12,
-        "axes.labelsize": 14,
-        "axes.titlesize": 14,
-        "xtick.labelsize": 11,
-        "ytick.labelsize": 11,
-        "legend.fontsize": 11,
-        "figure.dpi": 300,
-        "savefig.dpi": 300,
-        "savefig.bbox": "tight",
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-    }
-)
-
-# Colorblind-safe block colors
-BLOCK_COLORS = {
-    "grocery": "#2196F3",
-    "synchrony": "#4CAF50",
-    "storybook": "#FF9800",
-}
-
-
-# Blocks where both people are tracked in fewer than this share of frames are
-# flagged: their metrics describe only part of the block.
 LOW_COVERAGE_THRESHOLD = 0.5
-
-# Thresholds behind ``quality_verdict``; "usable" is the recommended inclusion
-# rule for a task (pieces joined). Basis (2026-11-16, 1011v3-1020v3): across
-# dyads, distance from a 2 min sample correlates r = 0.85 with the full-task
-# value, and synchrony from 10 windows r ~ 0.87 (3 windows only r = 0.66).
-# Need at least this much time with both people tracked.
 MIN_VALID_SECONDS = 120.0
-# Movement synchrony needs at least this many 20 s windows (about 2 minutes of
-# unbroken tracking); with fewer it is not reported.
 MIN_SYNC_WINDOWS = 10
-# Torso ruler needs at least this many confident frames per person (10 s).
 MIN_RULER_FRAMES = 50
-# Bump when metric definitions change; stored with every block's metrics so
-# tables never silently mix definitions. 2026-11-16: 5 fps even frame timing,
-# short-gap-only filling, whole-body synchrony, task table, verdict.
-# 2026-11-25: torso-normalized distance, one chance-shift rule for all block
-# lengths (>= 3 shifts, at the real windows), flat windows left out, verdict
-# fails closed.
-# 2026-12-17: a split task's synchrony chance level is computed once over the
-# whole task (child shifted across all pieces), not averaged from the pieces,
-# so a piece too short for its own no longer leaves the task without one.
 METRICS_VERSION = "2026-12-17"
 
-# Per camera: one synchrony chance level per task (pieces joined).
 TASK_SYNC_CHANCE_CSV = "pose_metrics_task_sync_chance.csv"
 TASK_SYNC_CHANCE_COLUMNS = [
     "task",
@@ -90,17 +56,21 @@ TASK_SYNC_CHANCE_COLUMNS = [
     "sync_chance_sd",
     "sync_chance_n_shifts",
 ]
+PROXIMITY_TABLE_COLUMNS = [
+    "frame_idx",
+    "timestamp_s",
+    "torso_distance_px",
+    "parent_torso_px",
+    "child_torso_px",
+    "block",
+]
+SYNC_TABLE_COLUMNS = ["segment_id", "window_start_s", "window_end_s", "sync_r", "block"]
 _PART_SUFFIX = re.compile(r"_part\d+$")
 
 
 def task_name(block: str) -> str:
     """Task a block belongs to: the block name without a ``_partN`` suffix."""
     return _PART_SUFFIX.sub("", str(block))
-
-
-# ---------------------------------------------------------------------------
-# Metric computation
-# ---------------------------------------------------------------------------
 
 
 def block_coverage(
@@ -110,93 +80,57 @@ def block_coverage(
     parent_id: int = 0,
     child_id: int = 1,
 ) -> Dict[str, Any]:
-    """Count how many frames of a block have the parent, the child, and both.
-
-    Args:
-        block_pose: Pose rows inside the block.
-        block: The block.
-        frame_rate: Analysis frame rate (frames per second).
-        parent_id: Parent track ID.
-        child_id: Child track ID.
-
-    Returns:
-        Coverage counts, the share of block frames with both people, and a
-        ``low_coverage`` flag.
-    """
-    block_frames = int(round((block.end_s - block.start_s) * frame_rate)) + 1
+    """Count frames in a block with parent, child, and both tracked."""
+    n_blk = int(round((block.end_s - block.start_s) * frame_rate)) + 1
     times = block_pose.groupby("track_id")["timestamp_s"].apply(
         lambda t: set(np.round(t.to_numpy(float) * frame_rate).astype(int))
     )
-    parent = times.get(parent_id, set())
-    child = times.get(child_id, set())
-    both_frames = np.array(sorted(parent & child))
-    both = len(both_frames)
-    coverage = min(1.0, both / block_frames) if block_frames > 0 else 0.0
+    p_set, c_set = times.get(parent_id, set()), times.get(child_id, set())
+    both_f = np.array(sorted(p_set & c_set))
+    both = len(both_f)
+    cov = min(1.0, both / n_blk) if n_blk > 0 else 0.0
     if both:
-        run_lengths = np.diff(
-            np.flatnonzero(np.diff(np.r_[-10, both_frames, both_frames[-1] + 10]) > 1)
-        )
-        n_segments = int(len(run_lengths))
-        longest = float(run_lengths.max()) / frame_rate
+        runs = np.diff(np.flatnonzero(np.diff(np.r_[-10, both_f, both_f[-1] + 10]) > 1))
+        n_seg, longest = int(len(runs)), float(runs.max()) / frame_rate
     else:
-        n_segments, longest = 0, 0.0
+        n_seg, longest = 0, 0.0
     return {
         "block_start_s": block.start_s,
         "block_end_s": block.end_s,
-        "block_frames": block_frames,
-        "frames_with_parent": len(parent),
-        "frames_with_child": len(child),
+        "block_frames": n_blk,
+        "frames_with_parent": len(p_set),
+        "frames_with_child": len(c_set),
         "frames_with_both": both,
-        "coverage_both": round(coverage, 4),
-        "low_coverage": bool(coverage < LOW_COVERAGE_THRESHOLD),
+        "coverage_both": round(cov, 4),
+        "low_coverage": bool(cov < LOW_COVERAGE_THRESHOLD),
         "valid_seconds_both": round(both / frame_rate, 2),
-        "n_segments": n_segments,
+        "n_segments": n_seg,
         "longest_segment_s": round(longest, 2),
     }
 
 
 def _finite_or_none(value: Any) -> Optional[float]:
-    """``float(value)`` when it is a finite number, else None."""
     try:
-        number = float(value)
+        n = float(value)
     except (TypeError, ValueError):
         return None
-    return number if np.isfinite(number) else None
+    return n if np.isfinite(n) else None
 
 
-def quality_verdict(stats: Dict[str, Any]) -> tuple[str, str]:
-    """Data check for one block or task: is there enough data behind the numbers?
-
-    ``insufficient`` when both people are tracked for less than
-    ``MIN_VALID_SECONDS``; ``check`` when coverage is below
-    ``LOW_COVERAGE_THRESHOLD`` or there are fewer than ``MIN_SYNC_WINDOWS``
-    synchrony windows; otherwise ``usable``. ``usable`` is the recommended
-    inclusion rule, together with a check of the overlay clips.
-
-    Args:
-        stats: Row with ``valid_seconds_both``, ``coverage_both`` and
-            (optionally) ``sync_n_windows``.
-
-    Returns:
-        ``(verdict, reasons)``; reasons are plain sentences joined by "; ".
-    """
-    seconds = _finite_or_none(stats.get("valid_seconds_both"))
-    coverage = _finite_or_none(stats.get("coverage_both"))
-    windows = _finite_or_none(stats.get("sync_n_windows"))
-    windows = 0 if windows is None else int(windows)
-    reasons = []
-    if seconds is None or coverage is None:
-        # Fail closed: unknown tracking time is not enough tracking time.
+def quality_verdict(stats: Dict[str, Any]) -> Tuple[str, str]:
+    """Return ``(verdict, reasons)`` for one block or task."""
+    secs = _finite_or_none(stats.get("valid_seconds_both"))
+    cov = _finite_or_none(stats.get("coverage_both"))
+    wins = int(_finite_or_none(stats.get("sync_n_windows")) or 0)
+    if secs is None or cov is None:
         return "insufficient", "how long both people were tracked is unknown"
-    if seconds < MIN_VALID_SECONDS:
-        reasons.append(
-            f"both people tracked for only {seconds:.0f} s "
-            f"(less than {MIN_VALID_SECONDS:.0f} s)"
-        )
-        return "insufficient", "; ".join(reasons)
-    if coverage < LOW_COVERAGE_THRESHOLD:
-        reasons.append(f"both people tracked in only {coverage:.0%} of the time")
-    if windows < MIN_SYNC_WINDOWS:
+    if secs < MIN_VALID_SECONDS:
+        msg = f"both people tracked for only {secs:.0f} s (less than {MIN_VALID_SECONDS:.0f} s)"
+        return "insufficient", msg
+    reasons = []
+    if cov < LOW_COVERAGE_THRESHOLD:
+        reasons.append(f"both people tracked in only {cov:.0%} of the time")
+    if wins < MIN_SYNC_WINDOWS:
         reasons.append(
             "too few unbroken 20-second stretches to measure movement synchrony"
         )
@@ -206,180 +140,112 @@ def quality_verdict(stats: Dict[str, Any]) -> tuple[str, str]:
 def body_scaled_proximity(
     prox: pd.DataFrame, ruler_frames: Optional[pd.DataFrame] = None
 ) -> Dict[str, float]:
-    """Torso-normalized distance: torso distance divided by a torso ruler.
-
-    The ruler is the average of the parent's and the child's median torso
-    length (medians, so brief bends and mis-detections do not move it).
-    Callers pass all of a camera's frames as ``ruler_frames``, so one camera
-    has one ruler: a per-task ruler would leak posture into task contrasts
-    (sitting in storybook shortens the torso on screen), whereas a single
-    ruler keeps the contrast between tasks the same as in pixels. It reduces
-    the overall scale difference between camera views; it is not a physical
-    distance and does not correct viewing angle, people moving nearer or
-    farther, or lens distortion (a 2D camera cannot see distance toward or
-    away from itself). Torso lengths come only from frames where all four
-    torso joints are confident (see ``_torso_length``).
-
-    Args:
-        prox: Per-frame proximity rows to summarise, with torso_distance_px
-            and, from runs after 2026-11-25, parent_torso_px and
-            child_torso_px.
-        ruler_frames: Frames to measure the ruler on (default: ``prox``).
-
-    Returns:
-        ``body_scale_px``, ``proximity_scaled_mean`` and
-        ``proximity_scaled_median``, or an empty dict when torso lengths are
-        not available.
-    """
+    """Torso-normalized distance: torso distance divided by camera-wide torso ruler."""
     ruler = prox if ruler_frames is None else ruler_frames
     if not {"parent_torso_px", "child_torso_px"} <= set(ruler.columns):
         return {}
-    support = int(
+    sup = int(
         min(
             ruler["parent_torso_px"].notna().sum(),
             ruler["child_torso_px"].notna().sum(),
         )
     )
-    if support < MIN_RULER_FRAMES:
+    if sup < MIN_RULER_FRAMES:
         return {}
-    parent = ruler["parent_torso_px"].median()
-    child = ruler["child_torso_px"].median()
-    if not (np.isfinite(parent) and np.isfinite(child)) or parent <= 0 or child <= 0:
+    p_med, c_med = ruler["parent_torso_px"].median(), ruler["child_torso_px"].median()
+    if not (np.isfinite(p_med) and np.isfinite(c_med)) or p_med <= 0 or c_med <= 0:
         return {}
-    scale = float((parent + child) / 2)
+    scale = float((p_med + c_med) / 2)
     dist = prox["torso_distance_px"]
     return {
         "body_scale_px": scale,
-        "body_scale_n_frames": support,
+        "body_scale_n_frames": sup,
         "proximity_scaled_mean": float(dist.mean()) / scale,
         "proximity_scaled_median": float(dist.median()) / scale,
     }
 
 
-def compute_per_block_metrics(
-    pose_df: pd.DataFrame,
-    blocks: List[SessionBlock],
-    parent_id: int = 0,
-    child_id: int = 1,
-    xcorr_window_s: float = 5.0,
-    xcorr_max_lag_s: float = 2.0,
-    frame_rate: float = 6.0,
-) -> Dict[str, Any]:
-    """Compute torso proximity and movement xcorr per block.
+@dataclass
+class _PieceSyncRuns:
+    times: List[np.ndarray]
+    parent: List[np.ndarray]
+    child: List[np.ndarray]
+    dt: float
+    window_frames: int
 
-    Args:
-        pose_df: Smoothed pose DataFrame.
-        blocks: Session block definitions.
-        parent_id: Parent track ID.
-        child_id: Child track ID.
-        xcorr_window_s: Cross-correlation window size in seconds.
-        xcorr_max_lag_s: Maximum lag to search in seconds.
-        frame_rate: Analysis frame rate, used for tracking coverage.
 
-    Returns:
-        Dict with keys: proximity_frames, xcorr_windows, block_stats.
-    """
-    all_proximity: List[pd.DataFrame] = []
-    all_xcorr: List[pd.DataFrame] = []
-    all_sync: List[pd.DataFrame] = []
-    block_stats: List[Dict[str, Any]] = []
+def _extract_piece_sync_runs(
+    block_pose: pd.DataFrame,
+    parent_id: int,
+    child_id: int,
+    window_s: float = SYNC_WINDOW_S,
+    conf_min: float = SYNC_CONF_MIN,
+) -> Optional[_PieceSyncRuns]:
+    if block_pose.empty:
+        return None
+    tracked = block_pose.groupby("track_id")["frame_idx"].apply(set)
+    if parent_id not in tracked or child_id not in tracked:
+        return None
+    frames = np.array(sorted(tracked[parent_id] & tracked[child_id]))
+    if len(frames) == 0:
+        return None
+    t_ser = block_pose.groupby("frame_idx")["timestamp_s"].first()
+    t_all = t_ser.reindex(frames).to_numpy(float)
+    order = np.argsort(t_all)
+    frames, t_all = frames[order], t_all[order]
 
-    for block in blocks:
-        block_pose = pose_df[
-            (pose_df["timestamp_s"] >= block.start_s)
-            & (pose_df["timestamp_s"] <= block.end_s)
-        ].copy()
+    dt = _frame_interval(block_pose)
+    win_f = max(3, int(round(window_s / dt)))
+    px, py, pc = _keypoint_arrays(block_pose, parent_id, frames)
+    cx, cy, cc = _keypoint_arrays(block_pose, child_id, frames)
 
-        coverage = block_coverage(block_pose, block, frame_rate, parent_id, child_id)
-        if block_pose.empty:
-            empty_stats: Dict[str, Any] = {"block": block.name, **coverage}
-            empty_stats["quality_verdict"], empty_stats["quality_reasons"] = (
-                quality_verdict(empty_stats)
-            )
-            empty_stats["metrics_version"] = METRICS_VERSION
-            block_stats.append(empty_stats)
+    times, parent, child = [], [], []
+    labels = contiguous_runs(t_all, dt)
+    for rid in np.unique(labels):
+        sel = labels == rid
+        if sel.sum() < win_f:
             continue
+        ts = t_all[sel]
+        times.append(ts)
+        parent.append(_body_energy(px[sel], py[sel], pc[sel], ts, conf_min))
+        child.append(_body_energy(cx[sel], cy[sel], cc[sel], ts, conf_min))
+    return _PieceSyncRuns(times, parent, child, dt, win_f) if times else None
 
-        # Torso proximity
-        prox = compute_torso_proximity(block_pose, parent_id, child_id)
-        if not prox.empty:
-            prox["block"] = block.name
-            all_proximity.append(prox)
 
-        # Movement cross-correlation
-        xcorr = compute_movement_xcorr(
-            block_pose, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
-        )
-        if not xcorr.empty:
-            xcorr["block"] = block.name
-            all_xcorr.append(xcorr)
+def _sync_from_runs(
+    pieces: Sequence[Optional[_PieceSyncRuns]],
+    shift_step_s: float = SYNC_SHIFT_STEP_S,
+    max_shifts: int = 10,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    empty = pd.DataFrame(columns=SYNC_COLUMNS)
+    valid = [p for p in pieces if p is not None and p.times]
+    if not valid:
+        return empty, empty.copy()
+    times = [t for p in valid for t in p.times]
+    parent = [a for p in valid for a in p.parent]
+    child = [a for p in valid for a in p.child]
+    run_ids = list(range(len(times)))
+    dt, win_f = float(np.median([p.dt for p in valid])), valid[0].window_frames
 
-        # Per-block summary
-        stats: Dict[str, Any] = {"block": block.name, **coverage}
-        if not prox.empty:
-            dist = prox["torso_distance_px"]
-            stats["proximity_mean"] = float(dist.mean())
-            stats["proximity_std"] = float(dist.std())
-            stats["proximity_median"] = float(dist.median())
-            stats["proximity_n_frames"] = len(dist)
-        if not xcorr.empty:
-            stats["xcorr_mean"] = float(xcorr["peak_xcorr"].mean())
-            stats["xcorr_std"] = float(xcorr["peak_xcorr"].std())
-            stats["lag_mean_s"] = float(xcorr["peak_lag_s"].mean())
-            stats["lag_std_s"] = float(xcorr["peak_lag_s"].std())
-            stats["xcorr_n_windows"] = len(xcorr)
-            chance = compute_movement_xcorr_chance(
-                block_pose, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
-            )
-            if not chance.empty:
-                stats["xcorr_chance_mean"] = float(chance["peak_xcorr"].mean())
-                stats["xcorr_minus_chance"] = (
-                    stats["xcorr_mean"] - stats["xcorr_chance_mean"]
-                )
-        # Whole-body movement synchrony (the reported measure).
-        sync, sync_chance = compute_movement_sync(block_pose, parent_id, child_id)
-        if not sync.empty:
-            sync["block"] = block.name
-            all_sync.append(sync)
-            stats["sync_mean"] = float(sync["sync_r"].mean())
-            stats["sync_std"] = float(sync["sync_r"].std())
-            stats["sync_n_windows"] = len(sync)
-            reference = chance_summary(sync_chance)
-            if reference:
-                stats.update(reference)
-                stats["sync_minus_chance"] = (
-                    stats["sync_mean"] - stats["sync_chance_mean"]
-                )
-        stats["quality_verdict"], stats["quality_reasons"] = quality_verdict(stats)
-        stats["metrics_version"] = METRICS_VERSION
-        block_stats.append(stats)
-
-    proximity_df = (
-        pd.concat(all_proximity, ignore_index=True) if all_proximity else pd.DataFrame()
-    )
-    # Body-size distance: one ruler from all of this camera's frames.
-    for stats in block_stats:
-        if "proximity_n_frames" in stats:
-            frames = proximity_df[proximity_df["block"] == stats["block"]]
-            stats.update(body_scaled_proximity(frames, ruler_frames=proximity_df))
-    xcorr_df = pd.concat(all_xcorr, ignore_index=True) if all_xcorr else pd.DataFrame()
-
-    sync_df = pd.concat(all_sync, ignore_index=True) if all_sync else pd.DataFrame()
-    task_chance = compute_task_sync_chance(
-        pose_df, blocks, sync_df, parent_id, child_id
+    real = _lag0_windows(run_ids, times, parent, child, win_f)
+    if real.empty:
+        return real, empty.copy()
+    keys = real[["segment_id", "window_start_s"]]
+    child_all = np.concatenate(child)
+    bounds = np.cumsum([len(c) for c in child])[:-1]
+    tables = []
+    for sh in _chance_shifts(len(child_all), dt, shift_step_s, max_shifts):
+        shifted = np.split(np.roll(child_all, -sh), bounds)
+        tbl = _lag0_windows(run_ids, times, parent, shifted, win_f)
+        tbl = tbl.merge(keys, on=["segment_id", "window_start_s"])
+        if len(tbl) == len(keys):
+            tables.append(tbl.assign(shift_s=round(sh * dt, 6)))
+    return (
+        (real, pd.concat(tables, ignore_index=True)) if tables else (real, empty.copy())
     )
 
-    return {
-        "proximity_df": proximity_df,
-        "xcorr_df": xcorr_df,
-        "sync_df": sync_df,
-        "block_stats": block_stats,
-        "task_sync_chance": task_chance,
-    }
 
-
-def _window_keys(windows: pd.DataFrame) -> list[float]:
-    """Sorted window start times, rounded, to compare two sets of windows."""
+def _window_keys(windows: pd.DataFrame) -> List[float]:
     if windows.empty or "window_start_s" not in windows:
         return []
     return sorted(round(float(t), 6) for t in windows["window_start_s"])
@@ -391,163 +257,154 @@ def compute_task_sync_chance(
     sync_df: pd.DataFrame,
     parent_id: int = 0,
     child_id: int = 1,
+    piece_runs: Optional[Dict[str, Optional[_PieceSyncRuns]]] = None,
+    piece_chances: Optional[Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]] = None,
 ) -> pd.DataFrame:
-    """Synchrony chance level per task, over all of the task's pieces at once.
-
-    A task split by extra-person windows (``<task>_part1``, ``_part2``, ...)
-    pools the synchrony windows of every piece, so its chance level is
-    computed the same way: ``compute_movement_sync`` on the frames of all the
-    pieces together. The gaps between pieces keep the windows inside each
-    piece, and the child's movement is shifted across the whole task, so
-    every real window has a reference, including windows of a piece too short
-    for a chance level of its own. For a task with one piece this is the
-    piece's own chance level.
-
-    The task's real windows must be exactly the pieces' windows; when they
-    are not (pieces that touch would merge into one run), the chance level is
-    left missing rather than paired with different windows.
-
-    Args:
-        pose_df: Pose DataFrame for the whole camera.
-        blocks: Session blocks (pieces) for this camera.
-        sync_df: Per-piece synchrony windows (``block`` column), as returned
-            by ``compute_per_block_metrics``.
-        parent_id: Track ID for the parent.
-        child_id: Track ID for the child.
-
-    Returns:
-        One row per task with windows: ``TASK_SYNC_CHANCE_COLUMNS``.
-    """
+    """Compute synchrony chance per task over all pieces without merging across boundaries."""
     tasks: Dict[str, List[SessionBlock]] = {}
-    for block in blocks:
-        tasks.setdefault(task_name(block.name), []).append(block)
+    for blk in blocks:
+        tasks.setdefault(task_name(blk.name), []).append(blk)
     rows: List[Dict[str, Any]] = []
     for task, parts in tasks.items():
         names = [b.name for b in parts]
         if sync_df.empty or "block" not in sync_df:
             continue
-        piece_windows = sync_df[sync_df["block"].isin(names)]
-        if piece_windows.empty:
+        p_win = sync_df[sync_df["block"].isin(names)]
+        if p_win.empty:
             continue
-        in_task = pd.Series(False, index=pose_df.index)
-        for block in parts:
-            in_task |= (pose_df["timestamp_s"] >= block.start_s) & (
-                pose_df["timestamp_s"] <= block.end_s
-            )
-        real, chance = compute_movement_sync(pose_df[in_task], parent_id, child_id)
+        if len(parts) == 1 and piece_chances is not None and names[0] in piece_chances:
+            real, chance = piece_chances[names[0]]
+        else:
+            runs_list = [
+                (
+                    piece_runs[b.name]
+                    if piece_runs is not None and b.name in piece_runs
+                    else _extract_piece_sync_runs(
+                        slice_time(pose_df, b.start_s, b.end_s), parent_id, child_id
+                    )
+                )
+                for b in parts
+            ]
+            real, chance = _sync_from_runs(runs_list)
         row: Dict[str, Any] = {
             "task": task,
             "parts": ";".join(names),
-            "sync_n_windows": int(len(piece_windows)),
+            "sync_n_windows": len(p_win),
             "sync_chance_mean": float("nan"),
             "sync_chance_sd": float("nan"),
             "sync_chance_n_shifts": 0,
         }
-        if _window_keys(real) == _window_keys(piece_windows):
+        if _window_keys(real) == _window_keys(p_win):
             row.update(chance_summary(chance))
         rows.append(row)
     return pd.DataFrame(rows, columns=TASK_SYNC_CHANCE_COLUMNS)
 
 
+def compute_per_block_metrics(
+    pose_df: pd.DataFrame,
+    blocks: List[SessionBlock],
+    parent_id: int = 0,
+    child_id: int = 1,
+    xcorr_window_s: float = 5.0,
+    xcorr_max_lag_s: float = 2.0,
+    frame_rate: float = 6.0,
+) -> Dict[str, Any]:
+    """Compute torso proximity, movement xcorr, and whole-body synchrony per block."""
+    all_prox, all_xc, all_sync, stats_list = [], [], [], []
+    p_runs: Dict[str, Optional[_PieceSyncRuns]] = {}
+    p_ch: Dict[str, Tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+    for blk in blocks:
+        bp = slice_time(pose_df, blk.start_s, blk.end_s).copy()
+        st: Dict[str, Any] = {
+            "block": blk.name,
+            **block_coverage(bp, blk, frame_rate, parent_id, child_id),
+        }
+        if not bp.empty:
+            prox = compute_torso_proximity(bp, parent_id, child_id)
+            if not prox.empty:
+                all_prox.append(prox.assign(block=blk.name))
+                d = prox["torso_distance_px"]
+                st["proximity_mean"] = float(d.mean())
+                st["proximity_std"] = _finite_or_none(d.std())
+                st["proximity_median"] = float(d.median())
+                st["proximity_n_frames"] = len(d)
+            xc = compute_movement_xcorr(
+                bp, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
+            )
+            if not xc.empty:
+                all_xc.append(xc.assign(block=blk.name))
+                st["xcorr_mean"] = float(xc["peak_xcorr"].mean())
+                st["xcorr_std"] = _finite_or_none(xc["peak_xcorr"].std())
+                st["lag_mean_s"] = float(xc["peak_lag_s"].mean())
+                st["lag_std_s"] = _finite_or_none(xc["peak_lag_s"].std())
+                st["xcorr_n_windows"] = len(xc)
+                c_xc = compute_movement_xcorr_chance(
+                    bp, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
+                )
+                if not c_xc.empty:
+                    st["xcorr_chance_mean"] = float(c_xc["peak_xcorr"].mean())
+                    st["xcorr_minus_chance"] = (
+                        st["xcorr_mean"] - st["xcorr_chance_mean"]
+                    )
+            runs = _extract_piece_sync_runs(bp, parent_id, child_id)
+            p_runs[blk.name] = runs
+            sync, s_ch = _sync_from_runs([runs])
+            p_ch[blk.name] = (sync, s_ch)
+            if not sync.empty:
+                all_sync.append(sync.assign(block=blk.name))
+                st["sync_mean"] = float(sync["sync_r"].mean())
+                st["sync_std"] = _finite_or_none(sync["sync_r"].std())
+                st["sync_n_windows"] = len(sync)
+                if ref := chance_summary(s_ch):
+                    st.update(ref)
+                    st["sync_minus_chance"] = st["sync_mean"] - st["sync_chance_mean"]
+        else:
+            p_runs[blk.name] = None
+        st["quality_verdict"], st["quality_reasons"] = quality_verdict(st)
+        st["metrics_version"] = METRICS_VERSION
+        stats_list.append(st)
+
+    prox_df = pd.concat(all_prox, ignore_index=True) if all_prox else pd.DataFrame()
+    for st in stats_list:
+        if "proximity_n_frames" in st:
+            sub = prox_df[prox_df["block"] == st["block"]]
+            st.update(body_scaled_proximity(sub, ruler_frames=prox_df))
+    xc_df = pd.concat(all_xc, ignore_index=True) if all_xc else pd.DataFrame()
+    sync_df = pd.concat(all_sync, ignore_index=True) if all_sync else pd.DataFrame()
+    t_ch = compute_task_sync_chance(
+        pose_df, blocks, sync_df, parent_id, child_id, p_runs, p_ch
+    )
+    return {
+        "proximity_df": prox_df,
+        "xcorr_df": xc_df,
+        "sync_df": sync_df,
+        "block_stats": stats_list,
+        "task_sync_chance": t_ch,
+    }
+
+
 def save_task_sync_chance(camera_dir: Path, table: pd.DataFrame) -> Path:
-    """Write ``pose_metrics_task_sync_chance.csv`` (header only when empty).
-
-    Args:
-        camera_dir: Camera output folder.
-        table: Output of ``compute_task_sync_chance``.
-
-    Returns:
-        The written path.
-    """
+    """Write ``pose_metrics_task_sync_chance.csv`` (header only when empty)."""
     path = Path(camera_dir) / TASK_SYNC_CHANCE_CSV
-    out = table if not table.empty else pd.DataFrame(columns=TASK_SYNC_CHANCE_COLUMNS)
-    out.to_csv(path, index=False)
-    print(f"[pose-metrics] wrote {path} ({len(out)} rows)")
+    write_csv_or_empty(table, path, TASK_SYNC_CHANCE_COLUMNS)
     return path
 
 
-# ---------------------------------------------------------------------------
-# Plotting
-# ---------------------------------------------------------------------------
-
-
 def plot_proximity(
-    proximity_df: pd.DataFrame,
-    blocks: List[SessionBlock],
-    output_path: Path,
+    proximity_df: pd.DataFrame, blocks: List[SessionBlock], output_path: Path
 ) -> None:
-    """Figure 1: Torso proximity — boxplot comparison + per-block time series.
-
-    Args:
-        proximity_df: Per-frame proximity with 'block' column.
-        blocks: Session block definitions.
-        output_path: Base path for output (without extension).
-    """
-    block_names = [b.name for b in blocks if b.name in proximity_df["block"].unique()]
-    n_blocks = len(block_names)
-    if n_blocks == 0:
-        return
-
-    fig, axes = plt.subplots(
-        1,
-        n_blocks + 1,
-        figsize=(4 + 3.5 * n_blocks, 4),
-        gridspec_kw={"width_ratios": [1.2] + [1] * n_blocks},
+    """Figure 1: Torso proximity — boxplot comparison + per-block time series."""
+    plot_block_boxplot_and_timeseries(
+        proximity_df,
+        blocks,
+        "torso_distance_px",
+        "Torso distance (px)",
+        "Parent-Child Torso Proximity",
+        output_path,
+        "pose-metrics",
+        rolling_s=3.0,
     )
-
-    # Left panel: boxplot comparison
-    ax_box = axes[0]
-    box_data = [
-        proximity_df[proximity_df["block"] == name]["torso_distance_px"].values
-        for name in block_names
-    ]
-    colors = [BLOCK_COLORS.get(name, "#999") for name in block_names]
-    bp = ax_box.boxplot(box_data, labels=block_names, patch_artist=True, widths=0.6)
-    for patch, color in zip(bp["boxes"], colors):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.6)
-    ax_box.set_ylabel("Torso distance (px)")
-    ax_box.set_title("Per-block comparison")
-
-    # Right panels: per-block time series
-    y_max = proximity_df["torso_distance_px"].quantile(0.99)
-    for i, name in enumerate(block_names):
-        ax = axes[i + 1]
-        block_data = proximity_df[proximity_df["block"] == name].sort_values(
-            "timestamp_s"
-        )
-        color = BLOCK_COLORS.get(name, "#999")
-
-        # Plot relative time (seconds into block)
-        block_start = blocks[[b.name for b in blocks].index(name)].start_s
-        t_rel = block_data["timestamp_s"] - block_start
-
-        ax.plot(
-            t_rel,
-            block_data["torso_distance_px"],
-            color=color,
-            alpha=0.3,
-            linewidth=0.5,
-        )
-        # Rolling mean for readability
-        window = min(90, len(block_data) // 4) if len(block_data) > 10 else 1
-        if window > 1:
-            rolling = (
-                block_data["torso_distance_px"].rolling(window, center=True).mean()
-            )
-            ax.plot(t_rel, rolling, color=color, linewidth=1.5)
-        ax.set_ylim(0, y_max * 1.05)
-        ax.set_xlabel("Time in block (s)")
-        ax.set_title(name.capitalize())
-        if i > 0:
-            ax.set_yticklabels([])
-
-    fig.suptitle("Parent-Child Torso Proximity", fontsize=14, fontweight="bold", y=1.02)
-    fig.tight_layout()
-    fig.savefig(str(output_path) + ".png", dpi=300, bbox_inches="tight")
-    fig.savefig(str(output_path) + ".svg", bbox_inches="tight")
-    plt.close(fig)
-    print(f"[pose-metrics] saved {output_path}.png/.svg")
 
 
 def plot_synchrony(
@@ -556,131 +413,96 @@ def plot_synchrony(
     blocks: List[SessionBlock],
     output_path: Path,
 ) -> None:
-    """Figure 2: whole-body movement synchrony per block, against chance.
-
-    Left: each block's mean synchrony (bar) next to its chance level (black
-    line), with every 20 s window as a dot (windows overlap by half, so no
-    error bars are drawn). Blocks
-    with fewer than ``MIN_SYNC_WINDOWS`` windows are drawn faded and labelled,
-    matching the report. Right: every window over session time, so gaps and
-    drifts are visible.
-
-    Args:
-        sync_df: Per-window synchrony (``pose_metrics_sync.csv``): block,
-            window_start_s, window_end_s, sync_r.
-        block_stats: Per-block summaries with sync_mean, sync_chance_mean and
-            sync_n_windows.
-        blocks: Session block definitions (sets the order).
-        output_path: Base path for output (without extension).
-    """
+    """Figure 2: whole-body movement synchrony per block, against chance."""
     if sync_df.empty:
         return
     present = set(sync_df["block"].unique())
     shown = [b for b in blocks if b.name in present]
     if not shown:
         return
-    stats_by_block = {s["block"]: s for s in block_stats}
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    by_blk = {s["block"]: s for s in block_stats}
     rng = np.random.default_rng(0)
-
-    fig, (ax_bar, ax_time) = plt.subplots(
-        1, 2, figsize=(11, 4.2), gridspec_kw={"width_ratios": [1, 1.6]}
-    )
-    for i, block in enumerate(shown):
-        color = BLOCK_COLORS.get(block.name, block.color or "#999")
-        r = sync_df.loc[sync_df["block"] == block.name, "sync_r"].to_numpy()
-        enough = len(r) >= MIN_SYNC_WINDOWS
-        alpha = 0.75 if enough else 0.25
-        mean = float(np.mean(r))
-        # No error bars: windows overlap by half and are autocorrelated, so
-        # SD / sqrt(n) would overstate the precision. The dots show the spread.
-        ax_bar.bar(
-            i,
-            mean,
-            color=color,
-            alpha=alpha,
-            edgecolor="black",
-            linewidth=0.5,
-            width=0.6,
-        )
-        ax_bar.scatter(
-            i + rng.uniform(-0.18, 0.18, len(r)),
-            r,
-            s=9,
-            color="black",
-            alpha=0.35 if enough else 0.15,
-            zorder=3,
-            linewidths=0,
-        )
-        chance = stats_by_block.get(block.name, {}).get("sync_chance_mean")
-        if chance is not None and not pd.isna(chance):
-            ax_bar.hlines(
-                chance, i - 0.36, i + 0.36, color="black", linewidth=2.2, zorder=4
+    with plt.rc_context(JOURNAL_STYLE):
+        kw = {"width_ratios": [1, 1.6]}
+        fig, (ax_b, ax_t) = plt.subplots(1, 2, figsize=(11, 4.2), gridspec_kw=kw)
+        for i, blk in enumerate(shown):
+            col = block_color(blk)
+            r = sync_df.loc[sync_df["block"] == blk.name, "sync_r"].to_numpy()
+            ok = len(r) >= MIN_SYNC_WINDOWS
+            al = 0.75 if ok else 0.25
+            ax_b.bar(
+                i,
+                float(np.mean(r)),
+                color=col,
+                alpha=al,
+                edgecolor="black",
+                linewidth=0.5,
+                width=0.6,
             )
-        label = f"n={len(r)}" if enough else f"n={len(r)}\ntoo few"
-        ax_bar.text(
-            i,
-            1.02,
-            label,
-            ha="center",
-            va="bottom",
-            fontsize=9,
-            transform=ax_bar.get_xaxis_transform(),
-        )
-        windows = sync_df[sync_df["block"] == block.name]
-        mid_min = (windows["window_start_s"] + windows["window_end_s"]) / 2 / 60
-        ax_time.scatter(
-            mid_min,
-            windows["sync_r"],
-            s=14,
-            color=color,
-            alpha=alpha,
-            label=block.name.replace("_", " "),
-            linewidths=0,
-        )
-    ax_bar.axhline(0, color="black", linewidth=0.5)
-    ax_bar.set_xticks(range(len(shown)))
-    ax_bar.set_xticklabels(
-        [b.name.replace("_", " ").capitalize() for b in shown],
-        rotation=20 if len(shown) > 3 else 0,
-    )
-    ax_bar.set_ylabel("Movement synchrony (r)")
-    ax_bar.set_ylim(-1, 1)
-    ax_bar.set_title(
-        "Per block: bar = mean, line = chance,\ndots = 20 s windows (overlapping)",
-        pad=26,
-        fontsize=11,
-    )
-    ax_time.axhline(0, color="black", linewidth=0.5)
-    ax_time.set_ylim(-1, 1)
-    ax_time.set_xlabel("Time in video (min)")
-    ax_time.set_ylabel("Synchrony per 20 s window (r)")
-    ax_time.set_title("Every window over time", pad=26, fontsize=11)
-    ax_time.legend(fontsize=8, frameon=False, loc="lower right", ncol=2)
-    for ax in (ax_bar, ax_time):
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-    fig.suptitle(
-        "Parent-child movement synchrony (whole-body movement, 20 s windows)",
-        fontsize=13,
-        fontweight="bold",
-        y=1.03,
-    )
-    fig.tight_layout()
-    fig.savefig(str(output_path) + ".png", dpi=300, bbox_inches="tight")
-    fig.savefig(str(output_path) + ".svg", bbox_inches="tight")
-    plt.close(fig)
-    print(f"[pose-metrics] saved {output_path}.png/.svg")
+            jit = i + rng.uniform(-0.18, 0.18, len(r))
+            ax_b.scatter(
+                jit,
+                r,
+                s=9,
+                color="black",
+                alpha=0.35 if ok else 0.15,
+                zorder=3,
+                linewidths=0,
+            )
+            ch = by_blk.get(blk.name, {}).get("sync_chance_mean")
+            if ch is not None and not pd.isna(ch):
+                ax_b.hlines(
+                    ch, i - 0.36, i + 0.36, color="black", linewidth=2.2, zorder=4
+                )
+            lbl = f"n={len(r)}" if ok else f"n={len(r)}\ntoo few"
+            ax_b.text(
+                i,
+                1.02,
+                lbl,
+                ha="center",
+                va="bottom",
+                fontsize=9,
+                transform=ax_b.get_xaxis_transform(),
+            )
+            win = sync_df[sync_df["block"] == blk.name]
+            mid = (win["window_start_s"] + win["window_end_s"]) / 120.0
+            ax_t.scatter(
+                mid,
+                win["sync_r"],
+                s=14,
+                color=col,
+                alpha=al,
+                label=blk.name.replace("_", " "),
+                linewidths=0,
+            )
 
-
-PROXIMITY_TABLE_COLUMNS = [
-    "frame_idx",
-    "timestamp_s",
-    "torso_distance_px",
-    "parent_torso_px",
-    "child_torso_px",
-    "block",
-]
-SYNC_TABLE_COLUMNS = ["segment_id", "window_start_s", "window_end_s", "sync_r", "block"]
+        ax_b.axhline(0, color="black", linewidth=0.5)
+        ax_b.set_xticks(range(len(shown)))
+        xlabels = [b.name.replace("_", " ").capitalize() for b in shown]
+        ax_b.set_xticklabels(xlabels, rotation=20 if len(shown) > 3 else 0)
+        ax_b.set(ylabel="Movement synchrony (r)", ylim=(-1, 1))
+        ax_b.set_title(
+            "Per block: bar = mean, line = chance,\ndots = 20 s windows (overlapping)",
+            pad=26,
+            fontsize=11,
+        )
+        ax_t.axhline(0, color="black", linewidth=0.5)
+        ax_t.set(
+            ylim=(-1, 1),
+            xlabel="Time in video (min)",
+            ylabel="Synchrony per 20 s window (r)",
+        )
+        ax_t.set_title("Every window over time", pad=26, fontsize=11)
+        ax_t.legend(fontsize=8, frameon=False, loc="lower right", ncol=2)
+        title = "Parent-child movement synchrony (whole-body movement, 20 s windows)"
+        fig.suptitle(title, fontsize=13, fontweight="bold", y=1.03)
+        fig.tight_layout()
+        save_figure(fig, output_path, "pose-metrics")
 
 
 def save_sync_outputs(
@@ -689,126 +511,87 @@ def save_sync_outputs(
     block_stats: List[Dict[str, Any]],
     blocks: List[SessionBlock],
 ) -> None:
-    """Write ``pose_metrics_sync.csv`` and ``pose_synchrony.png/.svg``.
-
-    The table is always written (header only when there are no windows), so
-    a rerun never leaves an earlier run's windows behind and the dashboard
-    can tell a current run from an old one by the file being there. With no
-    windows, an earlier synchrony figure is removed rather than left stale.
-
-    Args:
-        camera_dir: Camera output folder.
-        sync_df: Per-window synchrony (may be empty).
-        block_stats: Per-block summaries.
-        blocks: Session blocks.
-    """
-    camera_dir = Path(camera_dir)
-    table = sync_df if not sync_df.empty else pd.DataFrame(columns=SYNC_TABLE_COLUMNS)
-    sync_path = camera_dir / "pose_metrics_sync.csv"
-    table.to_csv(sync_path, index=False)
-    print(f"[pose-metrics] wrote {sync_path} ({len(table)} rows)")
+    """Write ``pose_metrics_sync.csv`` and ``pose_synchrony.png/.svg`` (cleaning stale files)."""
+    cdir = Path(camera_dir)
+    write_csv_or_empty(sync_df, cdir / "pose_metrics_sync.csv", SYNC_TABLE_COLUMNS)
     if sync_df.empty:
-        for suffix in (".png", ".svg"):
-            (camera_dir / f"pose_synchrony{suffix}").unlink(missing_ok=True)
-        return
-    plot_synchrony(sync_df, block_stats, blocks, camera_dir / "pose_synchrony")
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
+        for suf in (".png", ".svg"):
+            (cdir / f"pose_synchrony{suf}").unlink(missing_ok=True)
+    else:
+        plot_synchrony(sync_df, block_stats, blocks, cdir / "pose_synchrony")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="video-pose-metrics",
-        description="Compute per-block torso proximity and movement synchrony.",
+    specs = [
+        ("--camera-dir", str),
+        ("--session-config", str),
+        ("--camera-id", "camera_a", str),
+        ("--pose-input", "pose_3d_smooth.csv", str),
+        ("--xcorr-window", 5.0, float),
+        ("--xcorr-max-lag", 2.0, float),
+    ]
+    return build_cli_parser(
+        "video-pose-metrics", "Compute per-block pose metrics.", specs
     )
-    parser.add_argument("--camera-dir", required=True, type=str)
-    parser.add_argument("--session-config", required=True, type=str)
-    parser.add_argument("--camera-id", default="camera_a", type=str)
-    parser.add_argument("--pose-input", default="pose_3d_smooth.csv", type=str)
-    parser.add_argument(
-        "--xcorr-window",
-        default=5.0,
-        type=float,
-        help="Cross-correlation window size in seconds.",
-    )
-    parser.add_argument(
-        "--xcorr-max-lag", default=2.0, type=float, help="Max lag to search in seconds."
-    )
-    return parser
 
 
 def main() -> None:
     """CLI entry point."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
-
-    camera_dir = Path(args.camera_dir)
-    config = load_session_config(args.session_config)
-    mapping = config.get_camera_mapping(args.camera_id)
-    blocks = config.blocks_for_camera(args.camera_id)
-
-    pose_df = pd.read_csv(camera_dir / args.pose_input)
-    print(f"[pose-metrics] loaded {len(pose_df)} pose rows from {args.pose_input}")
-
-    results = compute_per_block_metrics(
-        pose_df,
+    a = build_arg_parser().parse_args()
+    cdir = Path(a.camera_dir)
+    cfg = load_session_config(a.session_config)
+    mp, blocks = cfg.get_camera_mapping(a.camera_id), cfg.blocks_for_camera(a.camera_id)
+    res = compute_per_block_metrics(
+        pd.read_csv(cdir / a.pose_input),
         blocks,
-        parent_id=mapping.parent_track_id,
-        child_id=mapping.child_track_id,
-        xcorr_window_s=args.xcorr_window,
-        xcorr_max_lag_s=args.xcorr_max_lag,
-        frame_rate=config.frame_rate,
+        mp.parent_track_id,
+        mp.child_track_id,
+        a.xcorr_window,
+        a.xcorr_max_lag,
+        cfg.frame_rate,
     )
-
-    # Save CSVs (always, header-only when empty, so reruns leave nothing stale)
-    prox_path = camera_dir / "pose_metrics_proximity.csv"
-    prox_out = results["proximity_df"]
-    if prox_out.empty:
-        prox_out = pd.DataFrame(columns=PROXIMITY_TABLE_COLUMNS)
-    prox_out.to_csv(prox_path, index=False)
-    print(f"[pose-metrics] wrote {prox_path} ({len(prox_out)} rows)")
-
-    xcorr_path = camera_dir / "pose_metrics_xcorr.csv"
-    xcorr_out = results["xcorr_df"]
-    if xcorr_out.empty:
-        xcorr_out = pd.DataFrame(columns=[*XCORR_COLUMNS, "block"])
-    xcorr_out.to_csv(xcorr_path, index=False)
-
-    # Save summary JSON
-    summary_path = camera_dir / "pose_metrics_summary.json"
-    summary_path.write_text(
-        json.dumps(results["block_stats"], indent=2), encoding="utf-8"
+    prox = res["proximity_df"]
+    write_csv_or_empty(
+        prox, cdir / "pose_metrics_proximity.csv", PROXIMITY_TABLE_COLUMNS
     )
-    print(f"[pose-metrics] wrote {summary_path}")
-
-    # Print summary table
-    for stats in results["block_stats"]:
-        block = stats["block"]
-        prox_mean = stats.get("proximity_mean", 0)
-        prox_std = stats.get("proximity_std", 0)
-        sync_mean = stats.get("sync_mean", float("nan"))
-        sync_chance = stats.get("sync_chance_mean", float("nan"))
-        print(
-            f"  {block:12s}: proximity={prox_mean:.1f} +/- {prox_std:.1f} px, "
-            f"movement synchrony={sync_mean:.2f} (chance {sync_chance:.2f}), "
-            f"both people tracked in {stats['coverage_both']:.0%} of the block"
-            + (" (LOW: interpret with care)" if stats["low_coverage"] else "")
-        )
-
-    # Generate plots
-    if not results["proximity_df"].empty:
-        plot_proximity(results["proximity_df"], blocks, camera_dir / "pose_proximity")
+    write_csv_or_empty(
+        res["xcorr_df"], cdir / "pose_metrics_xcorr.csv", [*XCORR_COLUMNS, "block"]
+    )
+    write_json(cdir / "pose_metrics_summary.json", res["block_stats"])
+    if not prox.empty:
+        plot_proximity(prox, blocks, cdir / "pose_proximity")
     else:
-        for suffix in (".png", ".svg"):
-            (camera_dir / f"pose_proximity{suffix}").unlink(missing_ok=True)
+        for suf in (".png", ".svg"):
+            (cdir / f"pose_proximity{suf}").unlink(missing_ok=True)
+    save_sync_outputs(cdir, res["sync_df"], res["block_stats"], blocks)
+    save_task_sync_chance(cdir, res["task_sync_chance"])
 
-    save_sync_outputs(camera_dir, results["sync_df"], results["block_stats"], blocks)
-    save_task_sync_chance(camera_dir, results["task_sync_chance"])
 
+__all__ = [
+    "BLOCK_COLORS",
+    "LOW_COVERAGE_THRESHOLD",
+    "METRICS_VERSION",
+    "MIN_RULER_FRAMES",
+    "MIN_SYNC_WINDOWS",
+    "MIN_VALID_SECONDS",
+    "PROXIMITY_TABLE_COLUMNS",
+    "SYNC_TABLE_COLUMNS",
+    "TASK_SYNC_CHANCE_COLUMNS",
+    "TASK_SYNC_CHANCE_CSV",
+    "block_coverage",
+    "body_scaled_proximity",
+    "build_arg_parser",
+    "compute_per_block_metrics",
+    "compute_task_sync_chance",
+    "main",
+    "plot_proximity",
+    "plot_synchrony",
+    "quality_verdict",
+    "save_sync_outputs",
+    "save_task_sync_chance",
+    "task_name",
+]
 
 if __name__ == "__main__":
     main()

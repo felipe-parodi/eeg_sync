@@ -1,16 +1,4 @@
-"""Per-session metrics table and one-page HTML report.
-
-Gathers the per-camera summaries written by the metrics steps
-(``pose_metrics_summary.json``, ``gaze_metrics_summary.json``,
-``two_person_summary.json``) into one tidy table with one row per camera and
-analysis block, and renders a self-contained ``report.html`` next to it.
-``build_all_sessions_table`` stacks every session's table so a whole study can
-be loaded into stats software as a single file.
-
-CLI:
-    python -m video_analysis.session_report --session-dir data/output/1010 \\
-        --all-sessions-root data/output
-"""
+"""Per-session metrics table and one-page HTML report."""
 
 from __future__ import annotations
 
@@ -19,11 +7,14 @@ import html
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
+import numpy as np
 import pandas as pd
 
-from video_analysis.pose_metrics import (  # noqa: F401 (re-exported names)
+from video_analysis._common import write_csv_or_empty
+from video_analysis.pose_metrics import (  # noqa: F401
     METRICS_VERSION,
     MIN_SYNC_WINDOWS,
     TASK_SYNC_CHANCE_CSV,
@@ -36,13 +27,10 @@ SESSION_METRICS_CSV = "session_metrics.csv"
 ALL_SESSIONS_CSV = "all_sessions_metrics.csv"
 REPORT_HTML = "report.html"
 TASK_METRICS_CSV = "task_metrics.csv"
-# The version is defined in pose_metrics and stored with each block's metrics;
-# summaries written before it was stored carry UNSTAMPED_METRICS_VERSION.
 UNSTAMPED_METRICS_VERSION = "2026-11-16 or earlier"
 LEGACY_METRICS_VERSION = "before-2026-11-16"
 ALL_SESSIONS_TASK_CSV = "all_sessions_task_metrics.csv"
 
-# Leading columns, in order; any other metric columns follow.
 LEAD_COLUMNS = [
     "session_id",
     "camera_id",
@@ -53,7 +41,7 @@ LEAD_COLUMNS = [
     "coverage_both",
     "low_coverage",
 ]
-
+TASK_LEAD_COLUMNS = ["session_id", "camera_id", "task"]
 FIGURES = [
     ("pose_proximity.png", "Distance between parent and child over time"),
     ("pose_synchrony.png", "Movement synchrony over time"),
@@ -61,15 +49,70 @@ FIGURES = [
     ("gaze_categories.png", "Gaze categories per block"),
     ("gaze_convergence.png", "Gaze convergence per block"),
 ]
+VERDICT_CHIPS = {
+    "usable": ("ok", "✓", "Usable"),
+    "check": ("check", "!", "Check"),
+    "insufficient": ("insufficient", "–", "Not enough data"),
+}
+GAZE_COLUMNS = [
+    ("gaze_mutual_gaze_pct", "Looking at each other"),
+    ("gaze_joint_attention_pct", "Joint attention"),
+    ("gaze_parent_watching_pct", "Parent watching child"),
+    ("gaze_child_watching_pct", "Child watching parent"),
+    ("gaze_unknown_pct", "Gaze unknown"),
+]
+
+# Portal tokens inlined so report.html works offline from the results zip.
+REPORT_CSS = """
+:root{color-scheme:light;--color-bg:#f7f7f5;--color-surface:#ffffff;--color-surface-muted:#fafaf8;--color-border:#e2e4e8;--color-border-strong:#c6cad1;--color-text:#1b2430;--color-text-muted:#5a6472;--color-accent:#0072b2;--color-accent-strong:#005a8c;--color-ok-text:#00704f;--color-ok-bg:#e6f4ef;--color-ok-edge:#009e73;--color-warn-text:#8a5a00;--color-warn-bg:#fdf3da;--color-warn-edge:#e69f00;--color-bad-text:#a63f00;--color-bad-bg:#fbeae0;--color-bad-edge:#d55e00;--color-neutral-text:#4b5563;--color-neutral-bg:#f0f1f3;--color-neutral-edge:#9aa1ab;--good:var(--color-ok-edge);--bad:var(--color-bad-edge);--space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:24px;--space-6:32px;--radius-sm:4px;--radius-md:8px;--radius-lg:12px;--font-sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--text-xs:0.75rem;--text-sm:0.875rem;--text-lg:1.25rem;--text-xl:1.5rem;--text-2xl:1.875rem;}
+*,*::before,*::after{box-sizing:border-box;}
+body{margin:0 auto;max-width:1040px;padding:var(--space-6) var(--space-5);font-family:var(--font-sans);line-height:1.5;color:var(--color-text);background:var(--color-bg);-webkit-font-smoothing:antialiased;}
+h1,h2,h3,h4{line-height:1.25;margin:0 0 var(--space-3);}h1{font-size:var(--text-2xl);letter-spacing:-0.01em;}h2{font-size:var(--text-lg);}h4{font-size:var(--text-sm);margin:var(--space-4) 0 var(--space-2);}p{margin:0 0 var(--space-3);}a{color:var(--color-accent-strong);text-underline-offset:2px;}code{font-size:0.9em;}
+.card{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-lg);box-shadow:0 1px 2px rgba(27,36,48,.06);padding:var(--space-5);margin-bottom:var(--space-5);}
+.muted,figcaption{color:var(--color-text-muted);font-size:var(--text-sm);}
+.camera-tag{display:inline-block;padding:0 6px;border-radius:var(--radius-sm);background:var(--color-neutral-bg);color:var(--color-neutral-text);font-size:var(--text-xs);font-weight:700;margin-right:var(--space-1);}
+.table-wrap{overflow-x:auto;margin-bottom:var(--space-3);}table{width:100%;border-collapse:collapse;font-size:var(--text-sm);background:var(--color-surface);}th,td{border-bottom:1px solid var(--color-border);padding:var(--space-2) var(--space-3);text-align:left;vertical-align:top;}th{font-size:var(--text-xs);font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--color-text-muted);background:var(--color-surface-muted);}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:2px 10px 2px 6px;border-radius:999px;border:1px solid;font-size:var(--text-xs);font-weight:600;line-height:1.6;white-space:nowrap;}.chip__icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;font-size:10px;line-height:1;font-weight:800;color:#fff;}
+.chip--ok{color:var(--color-ok-text);background:var(--color-ok-bg);border-color:var(--color-ok-edge);}.chip--ok .chip__icon{background:var(--color-ok-text);}
+.chip--check{color:var(--color-warn-text);background:var(--color-warn-bg);border-color:var(--color-warn-edge);}.chip--check .chip__icon{background:var(--color-warn-text);}
+.chip--insufficient,.chip--unknown{color:var(--color-neutral-text);background:var(--color-neutral-bg);border-color:var(--color-neutral-edge);}.chip--insufficient .chip__icon,.chip--unknown .chip__icon{background:var(--color-neutral-text);}
+.reasons{margin-top:var(--space-1);color:var(--color-text-muted);font-size:var(--text-xs);max-width:28em;}
+.task-table td[data-label="Data check"]{min-width:14em;}.task-table td[data-label="Movement synchrony"]{min-width:11em;}.task-table td[data-label="Task"],.task-table td[data-label="Usable time"]{white-space:nowrap;}
+.bar{display:inline-block;width:64px;height:8px;background:var(--color-border);border-radius:4px;margin-right:6px;vertical-align:middle;}.bar span{display:block;height:100%;border-radius:4px;}.flag{color:var(--color-bad-text);font-weight:600;}
+details.pieces>summary{cursor:pointer;font-weight:600;padding:var(--space-2) 0;}details.pieces[open]>summary{margin-bottom:var(--space-3);}.notes{padding-left:1.2em;}.notes li{margin-bottom:var(--space-2);}
+.clips{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:var(--space-3);}figure{margin:0;}.clip video{display:block;width:100%;aspect-ratio:16/9;background:#1b2430;border-radius:var(--radius-md);}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:var(--space-3);margin-top:var(--space-4);}.figs img{width:100%;height:auto;border:1px solid var(--color-border);border-radius:var(--radius-md);}
+@media(max-width:640px){body{padding:var(--space-5) var(--space-4);}h1{font-size:var(--text-xl);}.card{padding:var(--space-4);}.task-table thead{display:none;}.task-table tr{display:block;padding:var(--space-3) 0;border-bottom:1px solid var(--color-border-strong);}.task-table td[data-label]{min-width:0;white-space:normal;}.task-table td{display:grid;grid-template-columns:8.5em minmax(0,1fr);gap:var(--space-2);border:0;padding:2px 0;}.task-table td::before{content:attr(data-label);font-size:var(--text-xs);color:var(--color-text-muted);font-weight:600;}}
+""".strip()
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        if bool(pd.isna(value)):
+            return True
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (int, float, np.number)) and not isinstance(value, bool):
+        return not bool(np.isfinite(float(value)))
+    return False
 
 
 def _read_json(path: Path) -> Any:
-    if not path.exists():
-        return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
-def _camera_dirs(session_dir: Path) -> list[Path]:
+def _read_csv(path: Path, dtype: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path, dtype=dtype or {"block": str})
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+
+
+def _camera_dirs(session_dir: Path) -> List[Path]:
     return sorted(
         p
         for p in session_dir.glob("camera_*")
@@ -78,38 +121,28 @@ def _camera_dirs(session_dir: Path) -> list[Path]:
 
 
 def collect_session_rows(session_dir: Path) -> pd.DataFrame:
-    """Build the tidy metrics table for one session.
-
-    Args:
-        session_dir: ``data/output/<session_id>``.
-
-    Returns:
-        One row per camera and analysis block. Pose metrics keep their names,
-        gaze metrics are prefixed ``gaze_`` and whole-camera tracking stats
-        ``tracking_``.
-    """
-    session_dir = Path(session_dir)
-    rows: list[dict[str, Any]] = []
-    for camera_dir in _camera_dirs(session_dir):
-        pose_blocks = _read_json(camera_dir / "pose_metrics_summary.json") or []
-        gaze_blocks = {
-            item["block"]: item
-            for item in _read_json(camera_dir / "gaze_metrics_summary.json") or []
+    """Build the tidy metrics table for one session (one row per camera x block)."""
+    sdir = Path(session_dir)
+    rows: List[Dict[str, Any]] = []
+    for cam in _camera_dirs(sdir):
+        pose_blocks = _read_json(cam / "pose_metrics_summary.json") or []
+        gaze_raw = _read_json(cam / "gaze_metrics_summary.json") or []
+        gaze_map = {item["block"]: item for item in gaze_raw}
+        trk = _read_json(cam / "two_person_summary.json") or {}
+        trk_num = {
+            f"tracking_{k}": v
+            for k, v in trk.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
         }
-        tracking = _read_json(camera_dir / "two_person_summary.json") or {}
-        for block_stats in pose_blocks:
-            row: dict[str, Any] = {
-                "session_id": session_dir.name,
-                "camera_id": camera_dir.name,
+        for bs in pose_blocks:
+            g = {
+                f"gaze_{k}": v
+                for k, v in gaze_map.get(bs["block"], {}).items()
+                if k != "block"
             }
-            row.update(block_stats)
-            for key, value in gaze_blocks.get(block_stats["block"], {}).items():
-                if key != "block":
-                    row[f"gaze_{key}"] = value
-            for key, value in tracking.items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    row[f"tracking_{key}"] = value
-            rows.append(row)
+            rows.append(
+                {"session_id": sdir.name, "camera_id": cam.name, **bs, **g, **trk_num}
+            )
     table = pd.DataFrame(rows)
     if table.empty:
         return table
@@ -118,91 +151,72 @@ def collect_session_rows(session_dir: Path) -> pd.DataFrame:
 
 
 def _task_chance(
-    table: pd.DataFrame, task: str, names: list[str], n_windows: int
-) -> dict[str, Any] | None:
-    """The task's own chance level from ``pose_metrics_task_sync_chance.csv``.
-
-    Used only when the row was made from exactly these pieces and windows
-    (a file from an earlier run with other pieces is ignored).
-
-    Args:
-        table: The camera's task chance table (may be empty).
-        task: Task name.
-        names: The task's pieces, in order.
-        n_windows: The task's pooled window count.
-
-    Returns:
-        ``sync_chance_mean``, ``sync_chance_sd`` and ``sync_chance_n_shifts``,
-        or None when there is no matching, finite chance level.
-    """
+    table: pd.DataFrame, task: str, names: List[str], n_windows: int
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
     if table.empty or not {"task", "parts", "sync_chance_mean"} <= set(table):
-        return None
-    match = table[(table["task"].astype(str) == task)]
-    match = match[match["parts"].astype(str) == ";".join(names)]
+        return False, None
+    m = (table["task"].astype(str) == task) & (
+        table["parts"].astype(str) == ";".join(names)
+    )
+    match = table[m]
     if "sync_n_windows" in match:
-        n_win = pd.to_numeric(match["sync_n_windows"], errors="coerce")
-        match = match[n_win == n_windows]
+        match = match[
+            pd.to_numeric(match["sync_n_windows"], errors="coerce") == n_windows
+        ]
     if len(match) != 1:
-        return None
+        return False, None
     row = match.iloc[0]
-    chance = pd.to_numeric(pd.Series([row["sync_chance_mean"]]), errors="coerce")[0]
-    if pd.isna(chance):
-        return None
-    found: dict[str, Any] = {"sync_chance_mean": float(chance)}
-    if "sync_chance_sd" in row and pd.notna(row["sync_chance_sd"]):
-        found["sync_chance_sd"] = float(row["sync_chance_sd"])
-    if "sync_chance_n_shifts" in row and pd.notna(row["sync_chance_n_shifts"]):
-        found["sync_chance_n_shifts"] = int(row["sync_chance_n_shifts"])
-    return found
+    ch = pd.to_numeric(pd.Series([row["sync_chance_mean"]]), errors="coerce").iloc[0]
+    if pd.isna(ch) or not np.isfinite(float(ch)):
+        return True, None
+    found: Dict[str, Any] = {"sync_chance_mean": float(ch)}
+    for col, cast in (("sync_chance_sd", float), ("sync_chance_n_shifts", int)):
+        if col in row and not _is_missing(row[col]):
+            found[col] = cast(row[col])
+    return True, found
 
 
-def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
-    keep = values.notna() & weights.notna() & (weights > 0)
-    if not keep.any():
+def _weighted_mean(
+    values: pd.Series, weights: pd.Series, require_all_supported: bool = False
+) -> float:
+    w, v = pd.to_numeric(weights, errors="coerce"), pd.to_numeric(
+        values, errors="coerce"
+    )
+    sup = w.notna() & (w > 0)
+    if not sup.any():
         return float("nan")
-    return float((values[keep] * weights[keep]).sum() / weights[keep].sum())
+    fin = v.notna() & np.isfinite(v.to_numpy(dtype=float))
+    if require_all_supported and not fin[sup].all():
+        return float("nan")
+    keep = sup & fin
+    return (
+        float((v[keep] * w[keep]).sum() / w[keep].sum()) if keep.any() else float("nan")
+    )
 
 
-def _read_csv(path: Path) -> pd.DataFrame:
-    return pd.read_csv(path, dtype={"block": str}) if path.exists() else pd.DataFrame()
-
-
-def collect_task_rows(session_dir: Path) -> pd.DataFrame:
-    """One row per camera and task, rejoining blocks split by extra-person windows.
-
-    Parts ``<task>_part1``, ``<task>_part2``, ... are pooled, not averaged:
-
-    - distance: mean, median and sd recomputed from the per-frame file
-      (``pose_metrics_proximity.csv``), so a median is never an average of
-      part medians;
-    - movement synchrony: the 20 s windows of all parts pooled
-      (``pose_metrics_sync.csv``); windows never cross the gaps between
-      parts. The chance level is the task's own, computed over all parts at
-      once (``pose_metrics_task_sync_chance.csv``). Outputs made before that
-      file existed fall back to the parts' chance levels weighted by their
-      window counts, left missing when a part with windows has none;
-    - gaze shares, their chance levels and convergence: weighted by each
-      part's gaze frame count;
-    - coverage: frame counts summed.
-
-    Args:
-        session_dir: ``data/output/<session_id>``.
-
-    Returns:
-        Task table (empty if the session has no metrics).
-    """
-    session_dir = Path(session_dir)
-    blocks = collect_session_rows(session_dir)
+def collect_task_rows(
+    session_dir: Path, blocks: Optional[pd.DataFrame] = None
+) -> pd.DataFrame:
+    """One row per camera and task, pooling split ``<task>_partN`` blocks."""
+    sdir = Path(session_dir)
+    blocks = collect_session_rows(sdir) if blocks is None else blocks
     if blocks.empty:
         return pd.DataFrame()
     blocks = blocks.assign(task=blocks["block"].map(task_name))
-    rows: list[dict[str, Any]] = []
-    for (camera_id, task), parts in blocks.groupby(["camera_id", "task"], sort=False):
-        camera_dir = session_dir / str(camera_id)
-        names = list(parts["block"])
-        row: dict[str, Any] = {
-            "session_id": session_dir.name,
-            "camera_id": camera_id,
+    cache: Dict[Tuple[Path, str], pd.DataFrame] = {}
+
+    def _csv(cdir: Path, name: str) -> pd.DataFrame:
+        key = (cdir, name)
+        if key not in cache:
+            cache[key] = _read_csv(cdir / name)
+        return cache[key]
+
+    rows: List[Dict[str, Any]] = []
+    for (cam_id, task), parts in blocks.groupby(["camera_id", "task"], sort=False):
+        cdir, names = sdir / str(cam_id), list(parts["block"])
+        row: Dict[str, Any] = {
+            "session_id": sdir.name,
+            "camera_id": cam_id,
             "task": task,
             "n_parts": len(names),
             "parts": ";".join(names),
@@ -214,7 +228,9 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
             if col in parts:
                 row[col] = int(parts[col].fillna(0).sum())
         if row.get("block_frames"):
-            row["coverage_both"] = row.get("frames_with_both", 0) / row["block_frames"]
+            row["coverage_both"] = min(
+                1.0, row.get("frames_with_both", 0) / row["block_frames"]
+            )
         if "valid_seconds_both" in parts:
             row["valid_seconds_both"] = float(
                 parts["valid_seconds_both"].fillna(0).sum()
@@ -222,368 +238,221 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
         if "longest_segment_s" in parts:
             row["longest_segment_s"] = float(parts["longest_segment_s"].max())
 
-        prox = _read_csv(camera_dir / "pose_metrics_proximity.csv")
+        prox = _csv(cdir, "pose_metrics_proximity.csv")
         if not prox.empty and "block" in prox:
-            task_prox = prox.loc[prox["block"].isin(names)]
-            dist = task_prox["torso_distance_px"]
-            if len(dist):
-                row["proximity_mean"] = float(dist.mean())
-                row["proximity_median"] = float(dist.median())
-                row["proximity_std"] = float(dist.std())
-                row["proximity_n_frames"] = int(len(dist))
-                # One ruler per camera (all its frames), as in pose_metrics.
-                row.update(body_scaled_proximity(task_prox, ruler_frames=prox))
+            tp = prox.loc[prox["block"].isin(names)]
+            if len(d := tp["torso_distance_px"]):
+                row["proximity_mean"] = float(d.mean())
+                row["proximity_median"] = float(d.median())
+                row["proximity_std"] = float(d.std())
+                row["proximity_n_frames"] = len(d)
+                row.update(body_scaled_proximity(tp, ruler_frames=prox))
 
-        sync = _read_csv(camera_dir / "pose_metrics_sync.csv")
+        sync = _csv(cdir, "pose_metrics_sync.csv")
         if not sync.empty and "block" in sync:
-            windows = sync.loc[sync["block"].isin(names), "sync_r"]
-            if len(windows):
-                row["sync_mean"] = float(windows.mean())
-                row["sync_std"] = float(windows.std())
-                row["sync_n_windows"] = int(len(windows))
+            if len(win := sync.loc[sync["block"].isin(names), "sync_r"]):
+                row["sync_mean"] = float(win.mean())
+                row["sync_std"] = float(win.std())
+                row["sync_n_windows"] = len(win)
                 row["sync_chance_mean"] = float("nan")
                 row["sync_minus_chance"] = float("nan")
-                own = _task_chance(
-                    _read_csv(camera_dir / TASK_SYNC_CHANCE_CSV),
-                    str(task),
-                    names,
-                    row["sync_n_windows"],
-                )
-                if own is not None:
-                    row.update(own)
-                    row["sync_minus_chance"] = (
-                        row["sync_mean"] - own["sync_chance_mean"]
-                    )
-                # Older outputs: chance weighted by each part's windows, only
-                # when every part with windows has one; otherwise the
-                # subtraction would mix supports, so leave it missing.
-                elif {"sync_chance_mean", "sync_n_windows"} <= set(parts.columns):
-                    n_win = pd.to_numeric(parts["sync_n_windows"], errors="coerce")
-                    with_windows = parts[n_win.fillna(0) > 0]
-                    if with_windows["sync_chance_mean"].notna().all():
-                        chance = _weighted_mean(
-                            with_windows["sync_chance_mean"],
-                            with_windows["sync_n_windows"],
+                tc_df = _csv(cdir, TASK_SYNC_CHANCE_CSV)
+                matched, own = _task_chance(tc_df, str(task), names, len(win))
+                if matched:
+                    if own is not None:
+                        row.update(own)
+                        row["sync_minus_chance"] = (
+                            row["sync_mean"] - own["sync_chance_mean"]
                         )
-                        row["sync_chance_mean"] = chance
-                        row["sync_minus_chance"] = row["sync_mean"] - chance
+                elif {"sync_chance_mean", "sync_n_windows"} <= set(parts.columns):
+                    ch = _weighted_mean(
+                        parts["sync_chance_mean"], parts["sync_n_windows"], True
+                    )
+                    if np.isfinite(ch):
+                        row["sync_chance_mean"] = ch
+                        row["sync_minus_chance"] = row["sync_mean"] - ch
 
         if "gaze_n_frames" in parts:
-            weight = parts["gaze_n_frames"]
-            row["gaze_n_frames"] = int(weight.fillna(0).sum())
+            w = parts["gaze_n_frames"]
+            row["gaze_n_frames"] = int(w.fillna(0).sum())
             for col in parts.columns:
                 if col.startswith("gaze_") and col.endswith("_pct"):
-                    row[col] = _weighted_mean(parts[col], weight)
+                    row[col] = _weighted_mean(
+                        parts[col], w, col.endswith("_chance_pct")
+                    )
         if "gaze_convergence_n_frames" in parts:
-            weight = parts["gaze_convergence_n_frames"]
-            row["gaze_convergence_n_frames"] = int(weight.fillna(0).sum())
+            w = parts["gaze_convergence_n_frames"]
+            row["gaze_convergence_n_frames"] = int(w.fillna(0).sum())
             for col in ("gaze_convergence_mean", "gaze_convergence_chance"):
                 if col in parts:
-                    row[col] = _weighted_mean(parts[col], weight)
+                    row[col] = _weighted_mean(
+                        parts[col], w, col == "gaze_convergence_chance"
+                    )
         row["quality_verdict"], row["quality_reasons"] = quality_verdict(row)
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def _mark_legacy(table: pd.DataFrame) -> pd.DataFrame:
-    """Label rows written before metrics versions existed."""
-    if "metrics_version" not in table.columns:
-        table["metrics_version"] = LEGACY_METRICS_VERSION
-    table["metrics_version"] = table["metrics_version"].fillna(LEGACY_METRICS_VERSION)
-    return table
+def _stack_session_csvs(
+    output_root: Path, filename: str, dtype: Dict[str, Any], empty_cols: Sequence[str]
+) -> pd.DataFrame:
+    tables = []
+    for p in sorted(Path(output_root).glob(f"*/{filename}")):
+        if not p.parent.name.startswith("_") and not (df := _read_csv(p, dtype)).empty:
+            tables.append(df)
+    if not tables:
+        return pd.DataFrame(columns=list(empty_cols))
+    comb = pd.concat(tables, ignore_index=True, sort=False)
+    if "metrics_version" not in comb.columns:
+        comb["metrics_version"] = LEGACY_METRICS_VERSION
+    comb["metrics_version"] = comb["metrics_version"].fillna(LEGACY_METRICS_VERSION)
+    return comb
 
 
 def build_all_sessions_task_table(output_root: Path) -> pd.DataFrame:
-    """Stack every session's ``task_metrics.csv`` under ``output_root``.
-
-    Args:
-        output_root: Directory holding one folder per session.
-
-    Returns:
-        Combined task table (empty if no session has one yet).
-    """
-    tables = [
-        pd.read_csv(path, dtype={"session_id": str, "camera_id": str, "task": str})
-        for path in sorted(Path(output_root).glob(f"*/{TASK_METRICS_CSV}"))
-        if not path.parent.name.startswith("_")
-    ]
-    if not tables:
-        return pd.DataFrame(columns=["session_id", "camera_id", "task"])
-    return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    """Stack every session's ``task_metrics.csv`` under ``output_root``."""
+    dt = {"session_id": str, "camera_id": str, "task": str}
+    return _stack_session_csvs(output_root, TASK_METRICS_CSV, dt, TASK_LEAD_COLUMNS)
 
 
 def build_all_sessions_table(output_root: Path) -> pd.DataFrame:
-    """Stack every session's ``session_metrics.csv`` under ``output_root``.
-
-    Args:
-        output_root: Directory holding one folder per session. Folders whose
-            name starts with ``_`` (such as ``_archive``) are skipped.
-
-    Returns:
-        Combined table (empty if no session has metrics yet).
-    """
-    # Folders starting with "_" (the portal's ``_archive`` of replaced runs)
-    # are not sessions.
-    tables = [
-        pd.read_csv(path, dtype={"session_id": str, "camera_id": str, "block": str})
-        for path in sorted(Path(output_root).glob(f"*/{SESSION_METRICS_CSV}"))
-        if not path.parent.name.startswith("_")
-    ]
-    if not tables:
-        return pd.DataFrame(columns=LEAD_COLUMNS)
-    return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    """Stack every session's ``session_metrics.csv`` under ``output_root``."""
+    dt = {"session_id": str, "camera_id": str, "block": str}
+    return _stack_session_csvs(output_root, SESSION_METRICS_CSV, dt, LEAD_COLUMNS)
 
 
-def _fmt_time(seconds: float) -> str:
-    seconds = float(seconds)
-    return f"{int(seconds // 60)}:{int(round(seconds % 60)):02d}"
+def _fmt_time(seconds: Any) -> str:
+    if _is_missing(seconds):
+        return "–"
+    m, s = divmod(int(round(float(seconds))), 60)
+    return f"{m}:{s:02d}"
 
 
 def _fmt(value: Any, digits: int = 1, suffix: str = "") -> str:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return "–"
-    return f"{float(value):.{digits}f}{suffix}"
-
-
-def _chance(row: pd.Series, column: str) -> str:
-    chance = row.get(column.replace("_pct", "_chance_pct"))
-    if chance is None or (isinstance(chance, float) and pd.isna(chance)):
-        return ""
-    if column.endswith("unknown_pct"):
-        return ""
-    return f' <span class="muted">(chance {float(chance):.0f})</span>'
-
-
-def _sync_cell(row: pd.Series) -> str:
-    windows = row.get("sync_n_windows")
-    if windows is None or pd.isna(windows) or int(windows) < MIN_SYNC_WINDOWS:
-        return (
-            '<span class="muted">too few unbroken 20-second stretches '
-            "to measure</span>"
-        )
-    return f"{_fmt(row.get('sync_mean'), 2)}{_sync_chance(row)}"
-
-
-def _sync_chance(row: pd.Series) -> str:
-    chance = row.get("sync_chance_mean")
-    if chance is None or (isinstance(chance, float) and pd.isna(chance)):
-        return ""
-    return f' <span class="muted">(chance {float(chance):.2f})</span>'
-
-
-def _distance_cell(row: pd.Series) -> str:
-    """Body-scaled distance, falling back to pixels for older runs."""
-    scaled = row.get("proximity_scaled_median")
-    if not _is_missing(scaled):
-        return _fmt(scaled, 2)
-    pixels = row.get("proximity_median")
-    if _is_missing(pixels):
-        return "–"
-    return f'{_fmt(pixels)} <span class="muted">px</span>'
-
-
-def _coverage_cell(row: pd.Series) -> str:
-    share = float(row.get("coverage_both", 0) or 0)
-    low = bool(row.get("low_coverage", share < 0.5))
-    color = "var(--bad)" if low else "var(--good)"
-    flag = ' <span class="flag">Low coverage</span>' if low else ""
-    return (
-        f'<div class="bar"><span style="width:{share * 100:.0f}%;background:{color}">'
-        f"</span></div>{share:.0%}{flag}"
-    )
-
-
-# Styling copied from portal/static/portal.css (same tokens), inlined because
-# report.html must work offline from the results zip.
-REPORT_CSS = """
-:root { color-scheme: light;
-  --color-bg:#f7f7f5; --color-surface:#ffffff; --color-surface-muted:#fafaf8;
-  --color-border:#e2e4e8; --color-border-strong:#c6cad1;
-  --color-text:#1b2430; --color-text-muted:#5a6472;
-  --color-accent:#0072b2; --color-accent-strong:#005a8c;
-  --color-ok-text:#00704f; --color-ok-bg:#e6f4ef; --color-ok-edge:#009e73;
-  --color-warn-text:#8a5a00; --color-warn-bg:#fdf3da; --color-warn-edge:#e69f00;
-  --color-bad-text:#a63f00; --color-bad-bg:#fbeae0; --color-bad-edge:#d55e00;
-  --color-neutral-text:#4b5563; --color-neutral-bg:#f0f1f3; --color-neutral-edge:#9aa1ab;
-  --good:var(--color-ok-edge); --bad:var(--color-bad-edge);
-  --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px; --space-5:24px;
-  --space-6:32px; --radius-sm:4px; --radius-md:8px; --radius-lg:12px;
-  --font-sans:system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --text-xs:0.75rem; --text-sm:0.875rem; --text-lg:1.25rem; --text-xl:1.5rem;
-  --text-2xl:1.875rem; }
-*, *::before, *::after { box-sizing:border-box; }
-body { margin:0 auto; max-width:1040px; padding:var(--space-6) var(--space-5);
-  font-family:var(--font-sans); line-height:1.5; color:var(--color-text);
-  background:var(--color-bg); -webkit-font-smoothing:antialiased; }
-h1, h2, h3, h4 { line-height:1.25; margin:0 0 var(--space-3); }
-h1 { font-size:var(--text-2xl); letter-spacing:-0.01em; }
-h2 { font-size:var(--text-lg); }
-h4 { font-size:var(--text-sm); margin:var(--space-4) 0 var(--space-2); }
-p { margin:0 0 var(--space-3); }
-a { color:var(--color-accent-strong); text-underline-offset:2px; }
-code { font-size:0.9em; }
-.card { background:var(--color-surface); border:1px solid var(--color-border);
-  border-radius:var(--radius-lg); box-shadow:0 1px 2px rgba(27,36,48,.06);
-  padding:var(--space-5); margin-bottom:var(--space-5); }
-.muted, figcaption { color:var(--color-text-muted); font-size:var(--text-sm); }
-.camera-tag { display:inline-block; padding:0 6px; border-radius:var(--radius-sm);
-  background:var(--color-neutral-bg); color:var(--color-neutral-text);
-  font-size:var(--text-xs); font-weight:700; margin-right:var(--space-1); }
-.table-wrap { overflow-x:auto; margin-bottom:var(--space-3); }
-table { width:100%; border-collapse:collapse; font-size:var(--text-sm);
-  background:var(--color-surface); }
-th, td { border-bottom:1px solid var(--color-border); padding:var(--space-2) var(--space-3);
-  text-align:left; vertical-align:top; }
-th { font-size:var(--text-xs); font-weight:600; text-transform:uppercase;
-  letter-spacing:0.04em; color:var(--color-text-muted);
-  background:var(--color-surface-muted); }
-.chip { display:inline-flex; align-items:center; gap:6px; padding:2px 10px 2px 6px;
-  border-radius:999px; border:1px solid; font-size:var(--text-xs); font-weight:600;
-  line-height:1.6; white-space:nowrap; }
-.chip__icon { display:inline-flex; align-items:center; justify-content:center;
-  width:15px; height:15px; border-radius:50%; font-size:10px; line-height:1;
-  font-weight:800; color:#fff; }
-.chip--ok { color:var(--color-ok-text); background:var(--color-ok-bg); border-color:var(--color-ok-edge); }
-.chip--ok .chip__icon { background:var(--color-ok-text); }
-.chip--check { color:var(--color-warn-text); background:var(--color-warn-bg); border-color:var(--color-warn-edge); }
-.chip--check .chip__icon { background:var(--color-warn-text); }
-.chip--insufficient, .chip--unknown { color:var(--color-neutral-text);
-  background:var(--color-neutral-bg); border-color:var(--color-neutral-edge); }
-.chip--insufficient .chip__icon, .chip--unknown .chip__icon { background:var(--color-neutral-text); }
-.reasons { margin-top:var(--space-1); color:var(--color-text-muted);
-  font-size:var(--text-xs); max-width:28em; }
-.task-table td[data-label="Data check"] { min-width:14em; }
-.task-table td[data-label="Movement synchrony"] { min-width:11em; }
-.task-table td[data-label="Task"], .task-table td[data-label="Usable time"] {
-  white-space:nowrap; }
-.bar { display:inline-block; width:64px; height:8px; background:var(--color-border);
-  border-radius:4px; margin-right:6px; vertical-align:middle; }
-.bar span { display:block; height:100%; border-radius:4px; }
-.flag { color:var(--color-bad-text); font-weight:600; }
-details.pieces > summary { cursor:pointer; font-weight:600; padding:var(--space-2) 0; }
-details.pieces[open] > summary { margin-bottom:var(--space-3); }
-.notes { padding-left:1.2em; }
-.notes li { margin-bottom:var(--space-2); }
-.clips { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 260px), 1fr));
-  gap:var(--space-3); }
-figure { margin:0; }
-.clip video { display:block; width:100%; aspect-ratio:16/9; background:#1b2430;
-  border-radius:var(--radius-md); }
-.figs { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 300px), 1fr));
-  gap:var(--space-3); margin-top:var(--space-4); }
-.figs img { width:100%; height:auto; border:1px solid var(--color-border);
-  border-radius:var(--radius-md); }
-@media (max-width:640px) {
-  body { padding:var(--space-5) var(--space-4); }
-  h1 { font-size:var(--text-xl); }
-  .card { padding:var(--space-4); }
-  /* The task table becomes one stacked card per row. */
-  .task-table thead { display:none; }
-  .task-table tr { display:block; padding:var(--space-3) 0;
-    border-bottom:1px solid var(--color-border-strong); }
-  .task-table td[data-label] { min-width:0; white-space:normal; }
-  .task-table td { display:grid; grid-template-columns:8.5em minmax(0, 1fr);
-    gap:var(--space-2); border:0; padding:2px 0; }
-  .task-table td::before { content:attr(data-label); font-size:var(--text-xs);
-    color:var(--color-text-muted); font-weight:600; }
-}
-"""
-
-# quality_verdict value -> (chip kind, glyph, label). The glyphs match the
-# portal's chips, so the verdict never relies on color alone.
-VERDICT_CHIPS = {
-    "usable": ("ok", "✓", "Usable"),
-    "check": ("check", "!", "Check"),
-    "insufficient": ("insufficient", "–", "Not enough data"),
-}
-
-GAZE_COLUMNS = [
-    ("gaze_mutual_gaze_pct", "Looking at each other"),
-    ("gaze_joint_attention_pct", "Joint attention"),
-    ("gaze_parent_watching_pct", "Parent watching child"),
-    ("gaze_child_watching_pct", "Child watching parent"),
-    ("gaze_unknown_pct", "Gaze unknown"),
-]
-
-
-def _is_missing(value: Any) -> bool:
-    return value is None or (isinstance(value, float) and pd.isna(value))
+    return "–" if _is_missing(value) else f"{float(value):.{digits}f}{suffix}"
 
 
 def _fmt_duration(seconds: Any) -> str:
-    """Format seconds as "3 min 12 s" ("45 s" under a minute)."""
     if _is_missing(seconds):
         return "–"
-    total = int(round(float(seconds)))
-    minutes, secs = divmod(total, 60)
-    if not minutes:
-        return f"{secs} s"
-    return f"{minutes} min {secs} s" if secs else f"{minutes} min"
+    m, s = divmod(int(round(float(seconds))), 60)
+    return f"{s} s" if not m else (f"{m} min {s} s" if s else f"{m} min")
+
+
+def _chance(row: pd.Series, column: str) -> str:
+    val = (
+        None
+        if column.endswith("unknown_pct")
+        else row.get(column.replace("_pct", "_chance_pct"))
+    )
+    return (
+        ""
+        if _is_missing(val)
+        else f' <span class="muted">(chance {float(val):.0f})</span>'
+    )
+
+
+def _sync_cell(row: pd.Series) -> str:
+    win = row.get("sync_n_windows")
+    if _is_missing(win) or int(win) < MIN_SYNC_WINDOWS:
+        return (
+            '<span class="muted">too few unbroken 20-second stretches to measure</span>'
+        )
+    ch = row.get("sync_chance_mean")
+    c_html = (
+        ""
+        if _is_missing(ch)
+        else f' <span class="muted">(chance {float(ch):.2f})</span>'
+    )
+    return f"{_fmt(row.get('sync_mean'), 2)}{c_html}"
+
+
+def _distance_cell(row: pd.Series) -> str:
+    if not _is_missing(scaled := row.get("proximity_scaled_median")):
+        return _fmt(scaled, 2)
+    px = row.get("proximity_median")
+    return "–" if _is_missing(px) else f'{_fmt(px)} <span class="muted">px</span>'
+
+
+def _coverage_cell(row: pd.Series) -> str:
+    if _is_missing(raw := row.get("coverage_both")):
+        return "–"
+    share = max(0.0, min(1.0, float(raw)))
+    low_v = row.get("low_coverage")
+    low = share < 0.5 if _is_missing(low_v) else bool(low_v)
+    col = "var(--bad)" if low else "var(--good)"
+    flag = ' <span class="flag">Low coverage</span>' if low else ""
+    bar = f'<div class="bar"><span style="width:{share * 100:.0f}%;background:{col}"></span></div>'
+    return f"{bar}{share:.0%}{flag}"
 
 
 def _verdict_cell(row: pd.Series) -> str:
-    """Verdict chip (text and symbol) with its reasons as plain sentences."""
-    verdict = row.get("quality_verdict")
-    kind, glyph, label = VERDICT_CHIPS.get(
-        "" if _is_missing(verdict) else str(verdict), ("unknown", "?", "Not checked")
-    )
-    chip = (
-        f'<span class="chip chip--{kind}"><span class="chip__icon" '
-        f'aria-hidden="true">{glyph}</span>{label}</span>'
-    )
+    v = row.get("quality_verdict")
+    key = "" if _is_missing(v) else str(v)
+    kind, glyph, lbl = VERDICT_CHIPS.get(key, ("unknown", "?", "Not checked"))
+    icon = f'<span class="chip__icon" aria-hidden="true">{glyph}</span>'
+    chip = f'<span class="chip chip--{kind}">{icon}{lbl}</span>'
     reasons = row.get("quality_reasons")
     if _is_missing(reasons) or not str(reasons).strip():
         return chip
-    sentences = [r.strip() for r in str(reasons).split(";") if r.strip()]
-    text = " ".join(f"{s[0].upper()}{s[1:]}." for s in sentences)
-    return f'{chip}<div class="reasons">{html.escape(text)}</div>'
-
-
-def _clip_groups(camera_dir: Path, blocks: list[str]) -> list[tuple[str, list[Path]]]:
-    """Group a camera's overlay clips by block, in table order.
-
-    ``overlay_<block>.mp4`` is the start of the block and
-    ``overlay_<block>_end.mp4`` its end.
-    """
-    groups: dict[str, list[Path]] = {}
-    for path in sorted(camera_dir.glob("overlay_*.mp4")):
-        block = path.stem[len("overlay_") :]
-        if block.endswith("_end"):
-            block = block[: -len("_end")]
-        groups.setdefault(block, []).append(path)
-    order = [b for b in blocks if b in groups] + [b for b in groups if b not in blocks]
-    return [
-        (b, sorted(groups[b], key=lambda p: p.stem.endswith("_end"))) for b in order
+    sents = [
+        f"{s[0].upper()}{s[1:]}." for r in str(reasons).split(";") if (s := r.strip())
     ]
+    return f'{chip}<div class="reasons">{html.escape(" ".join(sents))}</div>'
 
 
-def _clips_html(camera_dir: Path, blocks: list[str]) -> str:
-    """Playable overlay clips for one camera, one group per block."""
-    cam = html.escape(camera_dir.name)
-    groups = []
-    for block, paths in _clip_groups(camera_dir, blocks):
-        figures = []
-        for path in paths:
-            src = f"{cam}/{html.escape(path.name)}"
-            which = "End" if path.stem.endswith("_end") else "Start"
-            figures.append(
-                f'<figure class="clip"><video controls preload="none" src="{src}">'
-                f"</video><figcaption>{which} · "
-                f'<a href="{src}" download>Download</a></figcaption></figure>'
+def _media_url(*parts: str) -> str:
+    return html.escape("/".join(quote(p, safe="") for p in parts))
+
+
+def _clips_html(camera_dir: Path, blocks: List[str]) -> str:
+    groups: Dict[str, List[Path]] = {}
+    for p in sorted(camera_dir.glob("overlay_*.mp4")):
+        blk = p.stem[len("overlay_") :]
+        groups.setdefault(blk[:-4] if blk.endswith("_end") else blk, []).append(p)
+    order = [b for b in blocks if b in groups] + [b for b in groups if b not in blocks]
+    out = []
+    for blk in order:
+        figs = []
+        for p in sorted(groups[blk], key=lambda x: x.stem.endswith("_end")):
+            src = _media_url(camera_dir.name, p.name)
+            which = "End" if p.stem.endswith("_end") else "Start"
+            figs.append(
+                f'<figure class="clip"><video controls preload="none" src="{src}"></video>'
+                f'<figcaption>{which} · <a href="{src}" download>Download</a></figcaption></figure>'
             )
-        groups.append(
-            f'<div class="clip-group" data-block="{html.escape(block)}">'
-            f"<h4>{html.escape(block)}</h4>"
-            f'<div class="clips">{"".join(figures)}</div></div>'
+        eb = html.escape(blk)
+        out.append(
+            f'<div class="clip-group" data-block="{eb}"><h4>{eb}</h4><div class="clips">{"".join(figs)}</div></div>'
         )
-    return "".join(groups) or '<p class="muted">No overlay clips.</p>'
+    return "".join(out) or '<p class="muted">No overlay clips.</p>'
+
+
+def _render_html_table(
+    labels: List[str],
+    row_cells: List[List[str]],
+    table_class: str = "",
+    data_labels: bool = False,
+) -> str:
+    head = "".join(f'<th scope="col">{lbl}</th>' for lbl in labels)
+    rows_html = []
+    for cells in row_cells:
+        if data_labels:
+            tds = "".join(
+                f'<td data-label="{html.escape(lbl)}"><div>{c}</div></td>'
+                for lbl, c in zip(labels, cells)
+            )
+        else:
+            tds = "".join(f"<td>{c}</td>" for c in cells)
+        rows_html.append(f"<tr>{tds}</tr>")
+    cls = f' class="{table_class}"' if table_class else ""
+    return f'<div class="table-wrap"><table{cls}><thead><tr>{head}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>'
 
 
 def _task_table_html(tasks: pd.DataFrame) -> str:
-    """One row per camera and task, with verdict, usable time and key numbers."""
     if tasks.empty:
         return '<p class="muted">No tasks were measured in this session.</p>'
-    gaze_cols = [(c, label) for c, label in GAZE_COLUMNS if c in tasks.columns]
+    gcols = [(c, lbl) for c, lbl in GAZE_COLUMNS if c in tasks.columns]
     labels = [
         "Camera",
         "Task",
@@ -592,257 +461,175 @@ def _task_table_html(tasks: pd.DataFrame) -> str:
         "Both people tracked",
         "Distance (median, body sizes)",
         "Movement synchrony",
-    ] + [f"{label} (%)" for _, label in gaze_cols]
-    head = "".join(f'<th scope="col">{label}</th>' for label in labels)
-    body = []
-    for _, row in tasks.iterrows():
-        n_parts = row.get("n_parts")
-        pieces = (
-            f'<div class="muted">{int(n_parts)} pieces joined</div>'
-            if not _is_missing(n_parts) and int(n_parts) > 1
+        *[f"{lbl} (%)" for _, lbl in gcols],
+    ]
+    row_cells = []
+    for _, r in tasks.iterrows():
+        n_p = r.get("n_parts")
+        pcs = (
+            f'<div class="muted">{int(n_p)} pieces joined</div>'
+            if not _is_missing(n_p) and int(n_p) > 1
             else ""
         )
-        span = ""
-        if not _is_missing(row.get("task_start_s")):
-            span = (
-                f'<div class="muted">{_fmt_time(row["task_start_s"])}–'
-                f"{_fmt_time(row['task_end_s'])}</div>"
-            )
-        cells = [
-            html.escape(str(row["camera_id"])),
-            f"<strong>{html.escape(str(row['task']))}</strong>{span}{pieces}",
-            _verdict_cell(row),
-            _fmt_duration(row.get("valid_seconds_both")),
-            _coverage_cell(row),
-            _distance_cell(row),
-            _sync_cell(row),
-        ] + [f"{_fmt(row.get(c))}{_chance(row, c)}" for c, _ in gaze_cols]
-        body.append(
-            "<tr>"
-            + "".join(
-                f'<td data-label="{html.escape(label)}"><div>{cell}</div></td>'
-                for label, cell in zip(labels, cells)
-            )
-            + "</tr>"
+        t0, t1 = r.get("task_start_s"), r.get("task_end_s")
+        span = (
+            ""
+            if _is_missing(t0)
+            else f'<div class="muted">{_fmt_time(t0)}–{_fmt_time(t1)}</div>'
         )
-    return (
-        '<div class="table-wrap"><table class="task-table">'
-        f"<thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
+        row_cells.append(
+            [
+                html.escape(str(r["camera_id"])),
+                f"<strong>{html.escape(str(r['task']))}</strong>{span}{pcs}",
+                _verdict_cell(r),
+                _fmt_duration(r.get("valid_seconds_both")),
+                _coverage_cell(r),
+                _distance_cell(r),
+                _sync_cell(r),
+                *[f"{_fmt(r.get(c))}{_chance(r, c)}" for c, _ in gcols],
+            ]
+        )
+    return _render_html_table(
+        labels, row_cells, table_class="task-table", data_labels=True
     )
 
 
 def render_report_html(
-    session_dir: Path, rows: pd.DataFrame, tasks: pd.DataFrame | None = None
+    session_dir: Path, rows: pd.DataFrame, tasks: Optional[pd.DataFrame] = None
 ) -> str:
-    """Render the one-page session report (the portal's results page).
-
-    The task table (one row per camera and task, pieces joined) comes first,
-    then the per-piece table collapsed, then the overlay clips playable in the
-    page and the figures. Links (figures, clips) are relative to the session
-    folder and the styling is inlined, so the report works offline after the
-    results zip is extracted.
-
-    Args:
-        session_dir: Session output folder.
-        rows: Table from :func:`collect_session_rows`.
-        tasks: Table from :func:`collect_task_rows`; built from
-            ``session_dir`` when omitted.
-
-    Returns:
-        HTML document text.
-    """
-    session_dir = Path(session_dir)
-    if tasks is None:
-        tasks = collect_task_rows(session_dir)
-    sid = html.escape(session_dir.name)
+    """Render the self-contained one-page HTML report."""
+    sdir = Path(session_dir)
+    tasks = collect_task_rows(sdir, blocks=rows) if tasks is None else tasks
+    sid = html.escape(sdir.name)
     has_gaze = any(c.startswith("gaze_") for c in rows.columns)
-    gaze_cols = [(c, label) for c, label in GAZE_COLUMNS if c in rows.columns]
-    camera_dirs = _camera_dirs(session_dir)
-    cameras = (
+    gcols = [(c, lbl) for c, lbl in GAZE_COLUMNS if c in rows.columns]
+    cam_dirs = _camera_dirs(sdir)
+    cams = (
         "".join(
-            f'<span class="camera-tag">{html.escape(p.name)}</span>'
-            for p in camera_dirs
+            f'<span class="camera-tag">{html.escape(p.name)}</span>' for p in cam_dirs
         )
         or '<span class="muted">none</span>'
     )
 
-    head = (
-        "<tr><th>Camera</th><th>Piece</th><th>Time in video</th>"
-        "<th>Both people tracked</th><th>Mean distance (px)</th>"
-        "<th>Movement synchrony</th>"
-        + "".join(f"<th>{label} (%)</th>" for _, label in gaze_cols)
-        + "</tr>"
-    )
-    body = []
-    for _, row in rows.iterrows():
-        body.append(
-            "<tr>"
-            f"<td>{html.escape(str(row['camera_id']))}</td>"
-            f"<td>{html.escape(str(row['block']))}</td>"
-            f"<td>{_fmt_time(row.get('block_start_s', 0))}–"
-            f"{_fmt_time(row.get('block_end_s', 0))}</td>"
-            f"<td>{_coverage_cell(row)}</td>"
-            f"<td>{_fmt(row.get('proximity_mean'))}</td>"
-            f"<td>{_sync_cell(row)}</td>"
-            + "".join(
-                f"<td>{_fmt(row.get(c))}{_chance(row, c)}</td>" for c, _ in gaze_cols
-            )
-            + "</tr>"
-        )
-
+    p_labels = [
+        "Camera",
+        "Piece",
+        "Time in video",
+        "Both people tracked",
+        "Mean distance (px)",
+        "Movement synchrony",
+        *[f"{lbl} (%)" for _, lbl in gcols],
+    ]
+    p_cells = [
+        [
+            html.escape(str(r["camera_id"])),
+            html.escape(str(r["block"])),
+            f"{_fmt_time(r.get('block_start_s'))}–{_fmt_time(r.get('block_end_s'))}",
+            _coverage_cell(r),
+            _fmt(r.get("proximity_mean")),
+            _sync_cell(r),
+            *[f"{_fmt(r.get(c))}{_chance(r, c)}" for c, _ in gcols],
+        ]
+        for _, r in rows.iterrows()
+    ]
     media = []
-    for camera_dir in camera_dirs:
-        cam = html.escape(camera_dir.name)
-        blocks = (
-            [str(b) for b in rows.loc[rows["camera_id"] == camera_dir.name, "block"]]
-            if {"camera_id", "block"} <= set(rows.columns)
+    for cdir in cam_dirs:
+        has_cb = {"camera_id", "block"} <= set(rows.columns)
+        cblks = (
+            [str(b) for b in rows.loc[rows["camera_id"] == cdir.name, "block"]]
+            if has_cb
             else []
         )
-        figures = "".join(
-            f'<figure><img src="{cam}/{name}" alt="{html.escape(caption)}">'
-            f"<figcaption>{html.escape(caption)}</figcaption></figure>"
-            for name, caption in FIGURES
-            if (camera_dir / name).exists()
+        figs = "".join(
+            f'<figure><img src="{_media_url(cdir.name, n)}" alt="{html.escape(cap)}">'
+            f"<figcaption>{html.escape(cap)}</figcaption></figure>"
+            for n, cap in FIGURES
+            if (cdir / n).exists()
         )
         media.append(
-            f'<section class="card"><h2>{cam}: clips and figures</h2>'
+            f'<section class="card"><h2>{html.escape(cdir.name)}: clips and figures</h2>'
             '<p class="muted">Overlay clips show the video with skeletons drawn. '
-            "Check that the boxes follow the parent and the child, not someone "
-            "else or an object.</p>"
-            f"{_clips_html(camera_dir, blocks)}"
-            f'<div class="figs">{figures}</div></section>'
+            "Check that the boxes follow the parent and the child, not someone else or an object.</p>"
+            f'{_clips_html(cdir, cblks)}<div class="figs">{figs}</div></section>'
         )
 
     gaze_note = (
-        "<li><strong>Gaze columns</strong>: share of frames (with both people "
-        "tracked) in each gaze category, from where each person's estimated "
-        "gaze lands relative to the other person. <em>Chance</em> is the same "
-        "share with the child's gaze shifted 60 s in time: what seating "
-        "position alone would produce. A category is meaningful only when it "
-        "clearly exceeds its chance level. <em>Gaze unknown</em> = the model "
-        "judged someone to be looking out of view.</li>"
+        "<li><strong>Gaze columns</strong>: share of frames (with both people tracked) in each gaze category, "
+        "from where each person's estimated gaze lands relative to the other person. <em>Chance</em> is the same "
+        "share with the child's gaze shifted 60 s in time: what seating position alone would produce. A category "
+        "is meaningful only when it clearly exceeds its chance level. <em>Gaze unknown</em> = the model judged "
+        "someone to be looking out of view.</li>"
         if has_gaze
         else ""
     )
-    generated = datetime.now().strftime("%Y-%m-%d %H:%M")
+    gen = datetime.now().strftime("%Y-%m-%d %H:%M")
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{sid} session report</title>
-<style>{REPORT_CSS}</style></head><body>
-<h1>Session {sid}</h1>
-<p>Cameras: {cameras}</p>
-<p class="muted">Generated {generated}. The same numbers are in
-<code>{TASK_METRICS_CSV}</code> (one row per camera and task) and
-<code>{SESSION_METRICS_CSV}</code> (one row per camera and piece).</p>
-<section class="card">
-<h2>Results per task</h2>
-{_task_table_html(tasks)}
-<p class="muted">When extra-person windows cut a task into pieces, the pieces
-are joined here: distances and synchrony windows are pooled across them. The
-data check says whether there is enough data behind the numbers and which
-clips to watch. <strong>Recommended rule:</strong> for each task use the camera
-with more usable time; include distance and gaze when both people are tracked
-for at least 2 minutes, and movement synchrony only with at least 10 windows
-(both together give "Usable"); exclude any task whose clips show the wrong
-person or an object.</p>
-<details class="pieces"><summary>Per piece ({len(rows)} rows)</summary>
-<div class="table-wrap"><table>{head}{"".join(body)}</table></div>
-</details>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{sid} session report</title><style>{REPORT_CSS}</style></head><body>
+<h1>Session {sid}</h1><p>Cameras: {cams}</p>
+<p class="muted">Generated {gen}. The same numbers are in <code>{TASK_METRICS_CSV}</code> (one row per camera and task) and <code>{SESSION_METRICS_CSV}</code> (one row per camera and piece).</p>
+<section class="card"><h2>Results per task</h2>{_task_table_html(tasks)}
+<p class="muted">When extra-person windows cut a task into pieces, the pieces are joined here: distances and synchrony windows are pooled across them. The data check says whether there is enough data behind the numbers and which clips to watch. <strong>Recommended rule:</strong> for each task use the camera with more usable time; include distance and gaze when both people are tracked for at least 2 minutes, and movement synchrony only with at least 10 windows (both together give "Usable"); exclude any task whose clips show the wrong person or an object.</p>
+<details class="pieces"><summary>Per piece ({len(rows)} rows)</summary>{_render_html_table(p_labels, p_cells)}</details>
 <ul class="muted notes">
-<li><strong>Usable time</strong>: time with both the parent and the child
-found. <strong>Both people tracked</strong>: the same as a share of the task.
-Every other number uses only those frames.</li>
-<li><strong>Distance</strong>: distance between the parent's and the child's
-torso centers, divided by the pair's typical torso length on this camera
-(torso-normalized; not a physical distance). This reduces the zoom difference
-between cameras, but each camera is a flat picture: it sees distance across
-the image, not toward or away from it, so the two cameras can still disagree.
-Compare tasks within one camera.</li>
-<li><strong>Movement synchrony</strong>: how closely the amount of whole-body
-movement of the two people rises and falls together, as a correlation in
-20-second windows (0 = unrelated, 1 = identical). <em>Chance</em> is the same
-measure with the child's movement taken from other moments. A value above
-chance means more synchrony than that reference; it is not a significance
-test. It is not shown when there are fewer
-than {MIN_SYNC_WINDOWS} unbroken 20-second stretches.</li>
-{gaze_note}
-</ul>
-</section>
-{"".join(media)}
-</body></html>
+<li><strong>Usable time</strong>: time with both the parent and the child found. <strong>Both people tracked</strong>: the same as a share of the task. Every other number uses only those frames.</li>
+<li><strong>Distance</strong>: distance between the parent's and the child's torso centers, divided by the pair's typical torso length on this camera (torso-normalized; not a physical distance). This reduces the zoom difference between cameras, but each camera is a flat picture: it sees distance across the image, not toward or away from it, so the two cameras can still disagree. Compare tasks within one camera.</li>
+<li><strong>Movement synchrony</strong>: how closely the amount of whole-body movement of the two people rises and falls together, as a correlation in 20-second windows (0 = unrelated, 1 = identical). <em>Chance</em> is the same measure with the child's movement taken from other moments. A value above chance means more synchrony than that reference; it is not a significance test. It is not shown when there are fewer than {MIN_SYNC_WINDOWS} unbroken 20-second stretches.</li>
+{gaze_note}</ul></section>{"".join(media)}</body></html>
 """
 
 
 def _stamp_version(rows: pd.DataFrame) -> pd.DataFrame:
-    """Keep the version stored with each block's metrics (never restamp)."""
     if rows.empty:
-        return rows.assign(metrics_version=pd.Series(dtype=str))
+        return pd.DataFrame(columns=[*LEAD_COLUMNS, "metrics_version"])
     if "metrics_version" not in rows.columns:
         rows["metrics_version"] = UNSTAMPED_METRICS_VERSION
     rows["metrics_version"] = rows["metrics_version"].fillna(UNSTAMPED_METRICS_VERSION)
     return rows
 
 
-def _joined_version(versions: pd.Series, camera_id: str, parts: list[str]) -> str:
-    """One version for a task, or "mixed: a; b" when its parts differ."""
+def _joined_version(versions: pd.Series, cam: str, parts: List[str]) -> str:
     found = sorted(
-        {
-            str(versions.get((camera_id, part), UNSTAMPED_METRICS_VERSION))
-            for part in parts
-        }
+        {str(versions.get((cam, p), UNSTAMPED_METRICS_VERSION)) for p in parts}
     )
     return found[0] if len(found) == 1 else "mixed: " + "; ".join(found)
 
 
 def write_session_outputs(session_dir: Path) -> pd.DataFrame:
-    """Write ``session_metrics.csv``, ``task_metrics.csv`` and ``report.html``.
-
-    Args:
-        session_dir: Session output folder.
-
-    Returns:
-        The session table.
-    """
-    session_dir = Path(session_dir)
-    rows = _stamp_version(collect_session_rows(session_dir))
-    rows.to_csv(session_dir / SESSION_METRICS_CSV, index=False)
-    tasks = collect_task_rows(session_dir)
+    """Write ``session_metrics.csv``, ``task_metrics.csv`` and ``report.html``."""
+    sdir = Path(session_dir)
+    rows = _stamp_version(collect_session_rows(sdir))
+    rows.to_csv(sdir / SESSION_METRICS_CSV, index=False)
+    tasks = collect_task_rows(sdir, blocks=rows)
     if not tasks.empty:
         versions = rows.groupby(["camera_id", "block"])["metrics_version"].first()
         tasks["metrics_version"] = [
             _joined_version(versions, cam, parts.split(";"))
             for cam, parts in zip(tasks["camera_id"], tasks["parts"])
         ]
-    tasks.to_csv(session_dir / TASK_METRICS_CSV, index=False)
-    (session_dir / REPORT_HTML).write_text(
-        render_report_html(session_dir, rows, tasks), encoding="utf-8"
+    write_csv_or_empty(
+        tasks, sdir / TASK_METRICS_CSV, [*TASK_LEAD_COLUMNS, "metrics_version"]
+    )
+    (sdir / REPORT_HTML).write_text(
+        render_report_html(sdir, rows, tasks), encoding="utf-8"
     )
     return rows
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--session-dir", required=True, type=Path)
-    parser.add_argument(
-        "--all-sessions-root",
-        type=Path,
-        default=None,
-        help=f"Also rebuild <root>/{ALL_SESSIONS_CSV} from every session.",
-    )
+    parser.add_argument("--all-sessions-root", type=Path, default=None)
     args = parser.parse_args(argv)
     rows = write_session_outputs(args.session_dir)
     print(f"[session-report] {len(rows)} camera/block rows -> {args.session_dir}")
     if args.all_sessions_root is not None:
-        table = build_all_sessions_table(args.all_sessions_root)
-        out = args.all_sessions_root / ALL_SESSIONS_CSV
-        table.to_csv(out, index=False)
-        print(f"[session-report] {len(table)} rows across sessions -> {out}")
-        tasks = build_all_sessions_task_table(args.all_sessions_root)
-        tasks_out = args.all_sessions_root / ALL_SESSIONS_TASK_CSV
-        tasks.to_csv(tasks_out, index=False)
-        print(f"[session-report] {len(tasks)} task rows across sessions -> {tasks_out}")
+        root = args.all_sessions_root
+        build_all_sessions_table(root).to_csv(root / ALL_SESSIONS_CSV, index=False)
+        build_all_sessions_task_table(root).to_csv(
+            root / ALL_SESSIONS_TASK_CSV, index=False
+        )
 
 
 if __name__ == "__main__":

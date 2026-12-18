@@ -1,11 +1,4 @@
-"""
-Schema contract and validators for video inference outputs.
-
-This module defines the minimal public-facing contract for Phase 2 outputs:
-- session manifest metadata
-- 2D tracking rows for up to N people (N from manifest assumptions.max_persons)
-- 3D pose rows for those tracked identities
-"""
+"""Schema contract and validators for video inference outputs."""
 
 from __future__ import annotations
 
@@ -24,7 +17,6 @@ REQUIRED_MANIFEST_KEYS = {
     "assumptions",
     "outputs",
 }
-
 REQUIRED_TRACK_COLUMNS = [
     "frame_idx",
     "timestamp_s",
@@ -36,7 +28,6 @@ REQUIRED_TRACK_COLUMNS = [
     "bbox_y2",
     "track_confidence",
 ]
-
 REQUIRED_POSE_COLUMNS = [
     "frame_idx",
     "timestamp_s",
@@ -58,62 +49,133 @@ class ValidationResult:
     errors: List[str]
 
 
-def _add_missing_column_errors(
-    dataframe: pd.DataFrame, required_columns: List[str], context: str
-) -> List[str]:
-    missing = [column for column in required_columns if column not in dataframe.columns]
-    return [f"{context}: missing required column '{column}'" for column in missing]
-
-
-def _to_numeric(
-    series: pd.Series, column_name: str, context: str
-) -> Tuple[pd.Series, List[str]]:
-    numeric = pd.to_numeric(series, errors="coerce")
-    if numeric.isna().any():
-        return numeric, [
-            f"{context}: column '{column_name}' contains non-numeric values"
-        ]
-    return numeric, []
-
-
-def _validate_track_id_label_mapping(
-    dataframe: pd.DataFrame, context: str
-) -> List[str]:
-    errors: List[str] = []
-    label_map = dataframe.groupby("track_id")["track_label"].nunique(dropna=False)
-    inconsistent = label_map[label_map != 1]
-    if not inconsistent.empty:
-        ids = ", ".join(str(track_id) for track_id in inconsistent.index.tolist())
-        errors.append(f"{context}: inconsistent label mapping for track_id(s): {ids}")
-    return errors
+def _to_numeric(series: pd.Series, col: str, ctx: str) -> Tuple[pd.Series, List[str]]:
+    num = pd.to_numeric(series, errors="coerce")
+    if num.isna().any():
+        return num, [f"{ctx}: column '{col}' contains non-numeric values"]
+    if not np.isfinite(num.to_numpy(float)).all():
+        return num, [f"{ctx}: column '{col}' must be finite"]
+    return num, []
 
 
 def validate_manifest(manifest: Dict[str, Any]) -> List[str]:
     """Validate required fields and top-level assumptions in manifest."""
-    errors: List[str] = []
+    errs = [
+        f"manifest: missing required key '{k}'"
+        for k in REQUIRED_MANIFEST_KEYS
+        if k not in manifest
+    ]
+    out = manifest.get("outputs", {})
+    if not isinstance(out, dict):
+        errs.append("manifest: outputs must be an object")
+    else:
+        for k in ("tracks_2d", "pose_3d"):
+            if k not in out or not str(out.get(k, "")).strip():
+                errs.append(f"manifest: outputs.{k} is required")
+    assump = manifest.get("assumptions", {})
+    mp = assump.get("max_persons") if isinstance(assump, dict) else None
+    if isinstance(mp, bool) or not isinstance(mp, int) or mp < 1:
+        errs.append("manifest: assumptions.max_persons must be an integer >= 1")
+    exact = (
+        assump.get("enforce_exact_person_count", False)
+        if isinstance(assump, dict)
+        else False
+    )
+    if not isinstance(exact, bool):
+        errs.append("manifest: assumptions.enforce_exact_person_count must be boolean")
+    return errs
 
-    for key in REQUIRED_MANIFEST_KEYS:
-        if key not in manifest:
-            errors.append(f"manifest: missing required key '{key}'")
 
-    outputs = manifest.get("outputs", {})
-    if "tracks_2d" not in outputs:
-        errors.append("manifest: outputs.tracks_2d is required")
-    if "pose_3d" not in outputs:
-        errors.append("manifest: outputs.pose_3d is required")
+def _validate_common_table(
+    df: pd.DataFrame,
+    req_cols: List[str],
+    num_cols: List[str],
+    conf_col: str,
+    ctx: str,
+    max_persons: int,
+    enforce_exact: bool,
+    expected_labels: Optional[Set[str]],
+    *,
+    distinct: bool,
+) -> Tuple[Dict[str, pd.Series], List[str]]:
+    errs = [f"{ctx}: missing required column '{c}'" for c in req_cols if c not in df]
+    if errs:
+        return {}, errs
+    if df.empty:
+        return {}, [f"{ctx}: file is empty"]
+    parsed: Dict[str, pd.Series] = {}
+    for col in num_cols:
+        parsed[col], ce = _to_numeric(df[col], col, ctx)
+        errs.extend(ce)
+    if errs:
+        return parsed, errs
 
-    assumptions = manifest.get("assumptions", {})
-    max_persons = assumptions.get("max_persons")
-    if not isinstance(max_persons, int) or max_persons < 1:
-        errors.append("manifest: assumptions.max_persons must be an integer >= 1")
+    fidx, ts = parsed["frame_idx"], parsed["timestamp_s"]
+    tid, conf = parsed["track_id"].astype(int), parsed[conf_col]
+    labels = df["track_label"].astype(str)
+    if (fidx < 0).any() or (fidx % 1 != 0).any():
+        errs.append(f"{ctx}: frame_idx must be non-negative")
+    if (ts < 0).any():
+        errs.append(f"{ctx}: timestamp_s must be non-negative")
+    if ((conf < 0) | (conf > 1)).any():
+        errs.append(f"{ctx}: {conf_col} must be in [0, 1]")
 
-    enforce_exact = assumptions.get("enforce_exact_person_count", False)
-    if not isinstance(enforce_exact, bool):
-        errors.append(
-            "manifest: assumptions.enforce_exact_person_count must be boolean"
+    exp_ids, uniq_ids = set(range(int(max_persons))), set(tid.unique().tolist())
+    if not uniq_ids:
+        errs.append(f"{ctx}: track_id set cannot be empty")
+    if not uniq_ids.issubset(exp_ids):
+        errs.append(
+            f"{ctx}: track_id values must be within {sorted(exp_ids)}, "
+            f"found {sorted(uniq_ids)}"
+        )
+    if enforce_exact and uniq_ids != exp_ids:
+        errs.append(
+            f"{ctx}: expected full track_id set {sorted(exp_ids)}, "
+            f"found {sorted(uniq_ids)}"
+        )
+    if expected_labels is not None:
+        uniq_l = set(labels.unique().tolist())
+        bad_l = (
+            uniq_l != expected_labels
+            if enforce_exact
+            else not uniq_l.issubset(expected_labels)
+        )
+        if bad_l:
+            errs.append(
+                f"{ctx}: expected track_label set {sorted(expected_labels)}, "
+                f"found {sorted(uniq_l)}"
+            )
+
+    grp = tid.groupby(fidx)
+    cnts = grp.nunique() if distinct else grp.count()
+    noun = "distinct track_id" if distinct else "tracks"
+    bad = (
+        cnts[cnts != max_persons]
+        if enforce_exact
+        else cnts[(cnts < 1) | (cnts > max_persons)]
+    )
+    if not bad.empty:
+        rule = (
+            f"exactly {max_persons}"
+            if enforce_exact
+            else f"between 1 and {max_persons}"
+        )
+        bad_f = sorted(bad.index.astype(int).tolist())
+        errs.append(
+            f"{ctx}: each frame must contain {rule} {noun}; bad frame_idx: {bad_f}"
         )
 
-    return errors
+    ts_grp = ts.groupby(fidx)
+    if (ts_grp.nunique(dropna=False) != 1).any():
+        errs.append(f"{ctx}: timestamp_s must be consistent within each frame")
+    if not ts_grp.first().sort_index().is_monotonic_increasing:
+        errs.append(f"{ctx}: timestamp_s must increase with frame_idx")
+    lmap = pd.DataFrame({"t": tid, "l": labels}).groupby("t")["l"].nunique(dropna=False)
+    inconsistent = lmap[lmap != 1]
+    if not inconsistent.empty:
+        ids = ", ".join(map(str, inconsistent.index.tolist()))
+        errs.append(f"{ctx}: inconsistent label mapping for track_id(s): {ids}")
+    return parsed, errs
 
 
 def validate_tracks_2d(
@@ -123,121 +185,27 @@ def validate_tracks_2d(
     expected_track_labels: Optional[Set[str]] = None,
 ) -> List[str]:
     """Validate 2D tracking table."""
-    errors: List[str] = []
-    context = "tracks_2d"
-
-    errors.extend(
-        _add_missing_column_errors(tracks_df, REQUIRED_TRACK_COLUMNS, context)
+    num_cols = [c for c in REQUIRED_TRACK_COLUMNS if c != "track_label"]
+    p, errs = _validate_common_table(
+        tracks_df,
+        REQUIRED_TRACK_COLUMNS,
+        num_cols,
+        "track_confidence",
+        "tracks_2d",
+        max_persons,
+        enforce_exact_person_count,
+        expected_track_labels,
+        distinct=False,
     )
-    if errors:
-        return errors
-
-    if tracks_df.empty:
-        return [f"{context}: file is empty"]
-
-    frame_idx, frame_errors = _to_numeric(tracks_df["frame_idx"], "frame_idx", context)
-    timestamp_s, ts_errors = _to_numeric(
-        tracks_df["timestamp_s"], "timestamp_s", context
-    )
-    track_id_raw, id_errors = _to_numeric(tracks_df["track_id"], "track_id", context)
-    bbox_x1, bbox_x1_errors = _to_numeric(tracks_df["bbox_x1"], "bbox_x1", context)
-    bbox_y1, bbox_y1_errors = _to_numeric(tracks_df["bbox_y1"], "bbox_y1", context)
-    bbox_x2, bbox_x2_errors = _to_numeric(tracks_df["bbox_x2"], "bbox_x2", context)
-    bbox_y2, bbox_y2_errors = _to_numeric(tracks_df["bbox_y2"], "bbox_y2", context)
-    confidence, conf_errors = _to_numeric(
-        tracks_df["track_confidence"], "track_confidence", context
-    )
-
-    errors.extend(
-        frame_errors
-        + ts_errors
-        + id_errors
-        + bbox_x1_errors
-        + bbox_y1_errors
-        + bbox_x2_errors
-        + bbox_y2_errors
-        + conf_errors
-    )
-    if errors:
-        return errors
-
-    track_id = track_id_raw.astype(int)
-    labels = tracks_df["track_label"].astype(str)
-
-    if (frame_idx < 0).any():
-        errors.append(f"{context}: frame_idx must be non-negative")
-    if (timestamp_s < 0).any():
-        errors.append(f"{context}: timestamp_s must be non-negative")
-
-    if ((confidence < 0) | (confidence > 1)).any():
-        errors.append(f"{context}: track_confidence must be in [0, 1]")
-
-    if ((bbox_x2 - bbox_x1) <= 0).any() or ((bbox_y2 - bbox_y1) <= 0).any():
-        errors.append(f"{context}: bbox_x2/y2 must be greater than bbox_x1/y1")
-
-    expected_track_ids = set(range(int(max_persons)))
-    unique_ids = set(track_id.unique().tolist())
-    if not unique_ids:
-        errors.append(f"{context}: track_id set cannot be empty")
-    if not unique_ids.issubset(expected_track_ids):
-        errors.append(
-            f"{context}: track_id values must be within {sorted(expected_track_ids)}, "
-            f"found {sorted(unique_ids)}"
+    if p:
+        bad_box = (p["bbox_x2"] - p["bbox_x1"] <= 0) | (
+            p["bbox_y2"] - p["bbox_y1"] <= 0
         )
-    if enforce_exact_person_count and unique_ids != expected_track_ids:
-        errors.append(
-            f"{context}: expected full track_id set {sorted(expected_track_ids)}, "
-            f"found {sorted(unique_ids)}"
-        )
-
-    if expected_track_labels is not None:
-        unique_labels = set(labels.unique().tolist())
-        if unique_labels != expected_track_labels:
-            errors.append(
-                f"{context}: expected track_label set {sorted(expected_track_labels)}, "
-                f"found {sorted(unique_labels)}"
-            )
-
-    duplicate_rows = tracks_df.duplicated(subset=["frame_idx", "track_id"])
-    if duplicate_rows.any():
-        errors.append(f"{context}: duplicate rows for (frame_idx, track_id)")
-
-    per_frame_counts = track_id.groupby(frame_idx).count()
-    if enforce_exact_person_count:
-        if (per_frame_counts != max_persons).any():
-            bad_frames = sorted(
-                per_frame_counts[per_frame_counts != max_persons]
-                .index.astype(int)
-                .tolist()
-            )
-            errors.append(
-                f"{context}: each frame must contain exactly {max_persons} tracks; "
-                f"bad frame_idx: {bad_frames}"
-            )
-    else:
-        out_of_range = (per_frame_counts < 1) | (per_frame_counts > max_persons)
-        if out_of_range.any():
-            bad_frames = sorted(
-                per_frame_counts[out_of_range].index.astype(int).tolist()
-            )
-            errors.append(
-                f"{context}: each frame must contain between 1 and {max_persons} tracks; "
-                f"bad frame_idx: {bad_frames}"
-            )
-
-    timestamp_by_frame = timestamp_s.groupby(frame_idx)
-    timestamp_nunique = timestamp_by_frame.nunique(dropna=False)
-    if (timestamp_nunique != 1).any():
-        errors.append(f"{context}: timestamp_s must be consistent within each frame")
-
-    frame_timestamp = timestamp_by_frame.first().sort_index()
-    if not frame_timestamp.is_monotonic_increasing:
-        errors.append(f"{context}: timestamp_s must increase with frame_idx")
-
-    tracks_for_mapping = pd.DataFrame({"track_id": track_id, "track_label": labels})
-    errors.extend(_validate_track_id_label_mapping(tracks_for_mapping, context))
-
-    return errors
+        if bad_box.any():
+            errs.append("tracks_2d: bbox_x2/y2 must be greater than bbox_x1/y1")
+        if tracks_df.duplicated(subset=["frame_idx", "track_id"]).any():
+            errs.append("tracks_2d: duplicate rows for (frame_idx, track_id)")
+    return errs
 
 
 def validate_pose_3d(
@@ -247,212 +215,110 @@ def validate_pose_3d(
     expected_track_labels: Optional[Set[str]] = None,
 ) -> List[str]:
     """Validate 3D pose table."""
-    errors: List[str] = []
-    context = "pose_3d"
-
-    errors.extend(_add_missing_column_errors(pose_df, REQUIRED_POSE_COLUMNS, context))
-    if errors:
-        return errors
-
-    if pose_df.empty:
-        return [f"{context}: file is empty"]
-
-    frame_idx, frame_errors = _to_numeric(pose_df["frame_idx"], "frame_idx", context)
-    timestamp_s, ts_errors = _to_numeric(pose_df["timestamp_s"], "timestamp_s", context)
-    track_id_raw, id_errors = _to_numeric(pose_df["track_id"], "track_id", context)
-    x_m, x_errors = _to_numeric(pose_df["x_m"], "x_m", context)
-    y_m, y_errors = _to_numeric(pose_df["y_m"], "y_m", context)
-    z_m, z_errors = _to_numeric(pose_df["z_m"], "z_m", context)
-    keypoint_confidence, conf_errors = _to_numeric(
-        pose_df["keypoint_confidence"], "keypoint_confidence", context
+    num_cols = [
+        c for c in REQUIRED_POSE_COLUMNS if c not in {"track_label", "keypoint_name"}
+    ]
+    p, errs = _validate_common_table(
+        pose_df,
+        REQUIRED_POSE_COLUMNS,
+        num_cols,
+        "keypoint_confidence",
+        "pose_3d",
+        max_persons,
+        enforce_exact_person_count,
+        expected_track_labels,
+        distinct=True,
     )
-
-    errors.extend(
-        frame_errors
-        + ts_errors
-        + id_errors
-        + x_errors
-        + y_errors
-        + z_errors
-        + conf_errors
-    )
-    if errors:
-        return errors
-
-    track_id = track_id_raw.astype(int)
-    labels = pose_df["track_label"].astype(str)
-    keypoint_name = pose_df["keypoint_name"].astype(str)
-
-    if (frame_idx < 0).any():
-        errors.append(f"{context}: frame_idx must be non-negative")
-    if (timestamp_s < 0).any():
-        errors.append(f"{context}: timestamp_s must be non-negative")
-    if ((keypoint_confidence < 0) | (keypoint_confidence > 1)).any():
-        errors.append(f"{context}: keypoint_confidence must be in [0, 1]")
-    if keypoint_name.str.strip().eq("").any():
-        errors.append(f"{context}: keypoint_name must be non-empty")
-
-    finite_xyz = (
-        np.isfinite(x_m.to_numpy())
-        & np.isfinite(y_m.to_numpy())
-        & np.isfinite(z_m.to_numpy())
-    )
-    if not finite_xyz.all():
-        errors.append(f"{context}: x_m/y_m/z_m must be finite")
-
-    expected_track_ids = set(range(int(max_persons)))
-    unique_ids = set(track_id.unique().tolist())
-    if not unique_ids:
-        errors.append(f"{context}: track_id set cannot be empty")
-    if not unique_ids.issubset(expected_track_ids):
-        errors.append(
-            f"{context}: track_id values must be within {sorted(expected_track_ids)}, "
-            f"found {sorted(unique_ids)}"
-        )
-    if enforce_exact_person_count and unique_ids != expected_track_ids:
-        errors.append(
-            f"{context}: expected full track_id set {sorted(expected_track_ids)}, "
-            f"found {sorted(unique_ids)}"
-        )
-
-    if expected_track_labels is not None:
-        unique_labels = set(labels.unique().tolist())
-        if unique_labels != expected_track_labels:
-            errors.append(
-                f"{context}: expected track_label set {sorted(expected_track_labels)}, "
-                f"found {sorted(unique_labels)}"
+    if p:
+        if pose_df["keypoint_name"].astype(str).str.strip().eq("").any():
+            errs.append("pose_3d: keypoint_name must be non-empty")
+        if pose_df.duplicated(subset=["frame_idx", "track_id", "keypoint_name"]).any():
+            errs.append(
+                "pose_3d: duplicate rows for (frame_idx, track_id, keypoint_name)"
             )
+    return errs
 
-    duplicate_rows = pose_df.duplicated(
-        subset=["frame_idx", "track_id", "keypoint_name"]
-    )
-    if duplicate_rows.any():
-        errors.append(
-            f"{context}: duplicate rows for (frame_idx, track_id, keypoint_name)"
-        )
 
-    rows_per_frame_track = pose_df.groupby(["frame_idx", "track_id"]).size()
-    if (rows_per_frame_track < 1).any():
-        errors.append(
-            f"{context}: each (frame_idx, track_id) must have >=1 keypoint row"
-        )
+def _read_csv_safe(path: Path, ctx: str) -> Tuple[Optional[pd.DataFrame], List[str]]:
+    if not path.is_file():
+        return None, [f"{ctx}: file not found '{path.name}'"]
+    try:
+        return pd.read_csv(path), []
+    except pd.errors.EmptyDataError:
+        return None, [f"{ctx}: file is empty"]
 
-    per_frame_track_count = pose_df.groupby("frame_idx")["track_id"].nunique()
-    if enforce_exact_person_count:
-        if (per_frame_track_count != max_persons).any():
-            bad_frames = sorted(
-                per_frame_track_count[per_frame_track_count != max_persons]
-                .index.astype(int)
-                .tolist()
-            )
-            errors.append(
-                f"{context}: each frame must contain exactly {max_persons} distinct track_id; "
-                f"bad frame_idx: {bad_frames}"
-            )
-    else:
-        out_of_range = (per_frame_track_count < 1) | (
-            per_frame_track_count > max_persons
-        )
-        if out_of_range.any():
-            bad_frames = sorted(
-                per_frame_track_count[out_of_range].index.astype(int).tolist()
-            )
-            errors.append(
-                f"{context}: each frame must contain between 1 and {max_persons} distinct "
-                f"track_id; bad frame_idx: {bad_frames}"
-            )
 
-    pose_for_mapping = pd.DataFrame({"track_id": track_id, "track_label": labels})
-    errors.extend(_validate_track_id_label_mapping(pose_for_mapping, context))
-
-    return errors
+def _frame_track_pairs(df: pd.DataFrame) -> Set[Tuple[int, int]]:
+    f = pd.to_numeric(df["frame_idx"], errors="coerce").dropna().astype(int)
+    t = pd.to_numeric(df["track_id"], errors="coerce").dropna().astype(int)
+    return set(zip(f, t))
 
 
 def validate_session_output(session_dir: Path | str) -> ValidationResult:
-    """
-    Validate a full inference output folder.
-
-    Expected files:
-    - manifest.json
-    - tracks_2d CSV file as referenced by manifest.outputs.tracks_2d
-    - pose_3d CSV file as referenced by manifest.outputs.pose_3d
-    """
-    errors: List[str] = []
-    session_path = Path(session_dir)
-    manifest_path = session_path / "manifest.json"
-
-    if not manifest_path.exists():
+    """Validate ``manifest.json``, ``tracks_2d.csv``, ``pose_3d.csv``, and cross-file links."""
+    root = Path(session_dir)
+    mp = root / "manifest.json"
+    if not mp.is_file():
         return ValidationResult(False, ["manifest: manifest.json not found"])
-
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        return ValidationResult(False, [f"manifest: invalid JSON ({error})"])
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return ValidationResult(False, [f"manifest: invalid JSON ({exc})"])
 
-    errors.extend(validate_manifest(manifest))
-
-    outputs = manifest.get("outputs", {})
-    tracks_path = session_path / str(outputs.get("tracks_2d", ""))
-    pose_path = session_path / str(outputs.get("pose_3d", ""))
-    assumptions = manifest.get("assumptions", {})
-    max_persons_raw = assumptions.get("max_persons", 2)
-    max_persons = int(max_persons_raw) if isinstance(max_persons_raw, int) else 2
-    enforce_exact = assumptions.get("enforce_exact_person_count", False)
-    enforce_exact = bool(enforce_exact) if isinstance(enforce_exact, bool) else False
-    id_policy = str(assumptions.get("id_policy", ""))
-    expected_labels = (
-        {"parent", "child"}
-        if max_persons == 2
-        and "parent_larger_child_smaller_with_temporal_consistency" in id_policy
-        else None
+    errs = validate_manifest(manifest)
+    out = (
+        manifest.get("outputs", {}) if isinstance(manifest.get("outputs"), dict) else {}
     )
+    assump = manifest.get("assumptions", {})
+    if not isinstance(assump, dict):
+        assump = {}
+    mp_raw = assump.get("max_persons", 2)
+    max_p = (
+        int(mp_raw) if isinstance(mp_raw, int) and not isinstance(mp_raw, bool) else 2
+    )
+    exact_raw = assump.get("enforce_exact_person_count", False)
+    exact = exact_raw if isinstance(exact_raw, bool) else False
+    pol = str(assump.get("id_policy", ""))
+    two_role = (
+        "parent_larger_child_smaller_with_temporal_consistency" in pol
+        or pol.startswith("offline_")
+    )
+    exp_lbl = {"parent", "child"} if max_p == 2 and two_role else None
 
-    if not tracks_path.exists():
-        errors.append(f"tracks_2d: file not found '{tracks_path.name}'")
-    if not pose_path.exists():
-        errors.append(f"pose_3d: file not found '{pose_path.name}'")
-
-    tracks_df = None
-    pose_df = None
-    if tracks_path.exists():
-        tracks_df = pd.read_csv(tracks_path)
-        errors.extend(
-            validate_tracks_2d(
-                tracks_df,
-                max_persons=max_persons,
-                enforce_exact_person_count=enforce_exact,
-                expected_track_labels=expected_labels,
+    t_rel, p_rel = (
+        str(out.get("tracks_2d", "")).strip(),
+        str(out.get("pose_3d", "")).strip(),
+    )
+    t_df, te = (
+        _read_csv_safe(root / t_rel, "tracks_2d")
+        if t_rel
+        else (None, ["tracks_2d: file not found ''"])
+    )
+    p_df, pe = (
+        _read_csv_safe(root / p_rel, "pose_3d")
+        if p_rel
+        else (None, ["pose_3d: file not found ''"])
+    )
+    errs.extend(te + pe)
+    if t_df is not None:
+        errs.extend(validate_tracks_2d(t_df, max_p, exact, exp_lbl))
+    if p_df is not None:
+        errs.extend(validate_pose_3d(p_df, max_p, exact, exp_lbl))
+    if t_df is not None and p_df is not None:
+        req = {"frame_idx", "track_id"}
+        if req.issubset(t_df.columns) and req.issubset(p_df.columns):
+            t_ids = set(
+                pd.to_numeric(t_df["track_id"], errors="coerce").dropna().astype(int)
             )
-        )
-    if pose_path.exists():
-        pose_df = pd.read_csv(pose_path)
-        errors.extend(
-            validate_pose_3d(
-                pose_df,
-                max_persons=max_persons,
-                enforce_exact_person_count=enforce_exact,
-                expected_track_labels=expected_labels,
+            p_ids = set(
+                pd.to_numeric(p_df["track_id"], errors="coerce").dropna().astype(int)
             )
-        )
-
-    if tracks_df is not None and pose_df is not None:
-        track_ids_tracks = set(
-            pd.to_numeric(tracks_df["track_id"], errors="coerce")
-            .dropna()
-            .astype(int)
-            .unique()
-            .tolist()
-        )
-        track_ids_pose = set(
-            pd.to_numeric(pose_df["track_id"], errors="coerce")
-            .dropna()
-            .astype(int)
-            .unique()
-            .tolist()
-        )
-        if track_ids_tracks != track_ids_pose:
-            errors.append(
-                "cross-check: track_id sets differ between tracks_2d and pose_3d"
-            )
-
-    return ValidationResult(is_valid=not errors, errors=errors)
+            if t_ids != p_ids:
+                errs.append(
+                    "cross-check: track_id sets differ between tracks_2d and pose_3d"
+                )
+            elif _frame_track_pairs(t_df) != _frame_track_pairs(p_df):
+                errs.append(
+                    "cross-check: (frame_idx, track_id) pairs differ between tracks_2d and pose_3d"
+                )
+    return ValidationResult(is_valid=not errs, errors=errs)

@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -16,31 +20,11 @@ from video_inference.paths import COMPRESSED_DIR, MODELS_DIR
 
 VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4"}
 CHUNK_CAMERA_IDS = {"camera_a", "camera_b"}
-# 5 fps: every 2nd frame of the 10 fps portal-compressed videos, so frames are
-# evenly spaced (6 fps from 10 fps alternated 100/200 ms steps, which put a
-# 2 Hz artifact into every person's measured movement). The rate actually
-# achieved for each video is read back after frame extraction.
 PORTAL_DEFAULT_FRAME_RATE = 5.0
 PORTAL_DEFAULT_IMAGE_WIDTH = 854
 PORTAL_DEFAULT_IMAGE_HEIGHT = 480
-# Two detections per frame: the parent and the child. Extra-person windows
-# (e.g. an experimenter in the room) are excluded from the analysis blocks
-# before inference, so a third tracked person is noise we do not want to keep.
 PORTAL_DEFAULT_MAX_PERSONS = 2
-# Shortest analysis part kept after extra-person windows are removed. Shorter
-# pieces (e.g. a 4 s gap between two windows) hold too few frames for stable
-# metrics, so they are dropped and listed on the job page instead.
 MIN_PART_S = 10.0
-# Domain-adapted pose model. ``yolo11l-pose-dense.pt`` is a yolo11l-pose
-# fine-tuned on 3-teacher consensus pseudo-labels (yolo11x-pose + ViTPose-Huge +
-# RTMPose, box-matched and majority-voted) sampled from the timing-windowed,
-# 2-person-only sections of all 36 session videos -- same architecture and
-# latency as stock yolo11l-pose, but better detection and keypoints on this
-# footage (overhead, occlusion, young children). It supersedes the earlier
-# ``yolo11l-pose-fused3.pt`` after winning a blind A/B on fresh (non-training)
-# frames (dense 15, fused3 7, 9 ties of 31). Both are local artifacts
-# (gitignored *.pt); we prefer dense, fall back to fused3, then to the stock
-# model (downloaded on demand). See pose_training/ and AGENTS.md.
 _PORTAL_POSE_WEIGHTS = (
     MODELS_DIR / "yolo11l-pose-dense.pt",
     MODELS_DIR / "yolo11l-pose-fused3.pt",
@@ -49,24 +33,21 @@ PORTAL_DEFAULT_MODEL_PATH = next(
     (str(path) for path in _PORTAL_POSE_WEIGHTS if path.exists()),
     "yolo11l-pose.pt",
 )
-# Inference resolution. The fine-tuned students are trained at 960, but the
-# pipeline default is 640 -- so without this the deployed model would run at a
-# resolution it was not trained for. 960 matches training and measurably
-# improves detection (at a modest GPU cost).
 PORTAL_DEFAULT_INFER_IMGSZ = 960
-# Length of each per-block QC overlay clip. One clip is rendered per analysis
-# block (capped at this length), so the colleague sees tracking quality for
-# every block rather than only the first.
 PORTAL_DEFAULT_OVERLAY_SECONDS = 30.0
-# Who research assistants contact when a job fails (``PORTAL_SUPPORT_CONTACT``).
 DEFAULT_SUPPORT_CONTACT = "Felipe"
-# Tracker used in phase 1. "offline" replaced BoT-SORT after a benchmark on 31
-# camera views of past portal sessions (pose_training/bench.py): frames with
-# both parent and child 0.52 -> 0.73, role accuracy on held-out anchor labels
-# 0.78 -> 0.99. See docs/plans/pose-quality-overhaul_261009.md.
 PORTAL_TRACKER_BACKEND = "offline"
 PORTAL_TRACKER_NAME = "two_person_offline"
 DETECTION_CACHE_RELPATH = Path("intermediate") / "detections.npz"
+PORTAL_ANCHOR_FRAMES_PER_CAMERA = 10
+JOB_NOTES_FILENAME = "notes.json"
+RESULT_ZIP_EXCLUDED_DIRS = frozenset({"frames", "intermediate"})
+STORED_ZIP_SUFFIXES = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".npz", ".zip"})
+CAMERA_LABELS = {"camera_a": "Video A", "camera_b": "Video B"}
+GAZE_RUNNER_MODULES = {
+    "page": "gaze_analysis.page_runner",
+    "gazelle": "gaze_analysis.gazelle_runner",
+}
 
 
 @dataclass
@@ -81,7 +62,7 @@ class SessionBlock:
 
 @dataclass
 class ExclusionWindow:
-    """A time window to exclude because an extra person is visible."""
+    """A time window excluded because an extra person is visible."""
 
     start_s: float
     end_s: float
@@ -92,8 +73,6 @@ class ExclusionWindow:
 class CompressionSettings:
     """Compression settings used before inference."""
 
-    # 10 fps divides evenly into the 5 fps analysis rate (8 fps could only
-    # give an even 4 fps).
     target_fps: float = 10.0
     max_width: int = 854
     quality: int = 34
@@ -110,12 +89,10 @@ class CommandStep:
     name: str
     argv: list[str]
     camera_id: str | None = None
-    # GPU-bound steps never overlap across cameras: two at once only contend
-    # (two ViTPose refinements took 110 s each in parallel vs 48 s alone).
     gpu_heavy: bool = False
-    # A failing optional step (a QC check clip) is recorded as a note and the
-    # job carries on; any other failing step stops the job.
     optional: bool = False
+    device: str | None = None
+    env: dict[str, str] | None = None
 
 
 @dataclass
@@ -141,19 +118,74 @@ class PortalJobConfig:
     infer_imgsz: int = PORTAL_DEFAULT_INFER_IMGSZ
     overlay_seconds: float = PORTAL_DEFAULT_OVERLAY_SECONDS
     refine_keypoints: bool = True
-    # Gaze model: "page" (PaGE ViT-B; preferred over Gaze-LLE in a blind
-    # side-by-side on lab footage and better on published child-gaze
-    # benchmarks) or "gazelle" (Gaze-LLE ViT-L, the previous default).
     gaze_model: str = "page"
-    # Process camera A and camera B at the same time (the GPU is mostly
-    # idle during one camera's CPU-bound work): ~halves job wall time.
     parallel_cameras: bool = True
 
     @property
     def session_output_dir(self) -> Path:
-        """Return the pipeline output directory for this session."""
+        """Pipeline output directory for this session."""
         return self.output_root / self.session_id
 
+
+# ---- Shared file & JSON helpers -------------------------------------------
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` atomically via a temp file + ``os.replace`` (Windows-safe)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+_MISSING = object()
+
+
+def read_json(path: Path, default: Any = _MISSING) -> Any:
+    """Read a JSON file, returning ``default`` (``{}`` if omitted) on error."""
+    fallback = {} if default is _MISSING else default
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+
+
+def write_json(path: Path, payload: Any) -> None:
+    """Atomically serialize ``payload`` as indented UTF-8 JSON."""
+    atomic_write_text(Path(path), json.dumps(payload, indent=2, default=str))
+
+
+def job_session_id(job_dir: Path) -> str | None:
+    """Return a job folder's ``session_id`` from ``job_config.json`` or ``upload_meta.json``."""
+    job_dir = Path(job_dir)
+    for name in ("job_config.json", "upload_meta.json"):
+        data = read_json(job_dir / name)
+        if isinstance(data, dict) and data.get("session_id"):
+            return str(data["session_id"])
+    return None
+
+
+def tail_lines(path: Path, n: int = 30) -> list[str]:
+    """Return the last ``n`` lines of a text file (empty list if missing)."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    return path.read_text(encoding="utf-8", errors="replace").rstrip().splitlines()[-n:]
+
+
+# ---- Timecodes & blocks ---------------------------------------------------
 
 _TIME_FORMS_HINT = "Use seconds (90), M:SS (1:30) or H:MM:SS (1:01:30)."
 _SECONDS_RE = re.compile(r"^\d+(?:\.\d+)?$")
@@ -161,24 +193,7 @@ _CLOCK_RE = re.compile(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
 
 
 def parse_timecode(value: str) -> float:
-    """Parse seconds, M:SS, or H:MM:SS into seconds.
-
-    Minutes and hours must be whole numbers; only the seconds field may have
-    a decimal part. In H:MM:SS, minutes must be under 60; seconds must be
-    under 60 whenever a colon is used. M:SS accepts any number of minutes
-    (``75:30`` is 75 minutes 30 seconds).
-
-    Args:
-        value: User-entered time string.
-
-    Returns:
-        Time in seconds.
-
-    Raises:
-        ValueError: With a plain-language message when the value is empty,
-            negative, not a number (``nan``, ``inf``, ``1e3``), malformed
-            (``1.5:30``), or has 60 or more seconds/minutes in a field.
-    """
+    """Parse seconds, M:SS, or H:MM:SS into seconds."""
     text = value.strip()
     if not text:
         raise ValueError("Time is empty.")
@@ -194,8 +209,7 @@ def parse_timecode(value: str) -> float:
     if not match:
         raise ValueError(f'"{text}" is not a time. {_TIME_FORMS_HINT}')
     hours_raw, minutes_raw, seconds_raw = match.groups()
-    seconds = float(seconds_raw)
-    minutes = int(minutes_raw)
+    seconds, minutes = float(seconds_raw), int(minutes_raw)
     if seconds >= 60:
         raise ValueError(
             f'"{text}" has {seconds_raw.lstrip("0") or "0"} seconds. '
@@ -209,41 +223,25 @@ def parse_timecode(value: str) -> float:
 
 
 def format_clock(seconds: float) -> str:
-    """Format seconds as M:SS, or H:MM:SS from one hour on.
-
-    Args:
-        seconds: Non-negative time in seconds.
-
-    Returns:
-        Clock text such as ``"13:26"``, ``"13:06:00"`` or ``"1:05.5"`` (one
-        decimal only when the time is not a whole second).
-    """
+    """Format seconds as M:SS, or H:MM:SS from one hour on."""
     total = round(float(seconds), 1)
     whole = int(total)
     fraction = round(total - whole, 1)
     hours, rest = divmod(whole, 3600)
     minutes, secs = divmod(rest, 60)
     sec_text = f"{secs:02d}" if fraction == 0 else f"{secs + fraction:04.1f}"
-    if hours:
-        return f"{hours}:{minutes:02d}:{sec_text}"
-    return f"{minutes}:{sec_text}"
+    return f"{hours}:{minutes:02d}:{sec_text}" if hours else f"{minutes}:{sec_text}"
 
 
 def format_seconds_for_cli(seconds: float) -> str:
-    """Format seconds as a MM:SS string accepted by existing CLIs.
-
-    Args:
-        seconds: Time in seconds.
-
-    Returns:
-        Formatted time string.
-    """
+    """Format seconds as a MM:SS string accepted by downstream CLIs."""
     if seconds < 0:
         raise ValueError("seconds must be non-negative")
+    if abs(seconds - round(seconds)) < 1e-6:
+        whole_minutes, secs = divmod(int(round(seconds)), 60)
+        return f"{whole_minutes}:{secs:02d}"
     whole_minutes = int(seconds // 60)
     sec = seconds - whole_minutes * 60
-    if abs(sec - round(sec)) < 1e-6:
-        return f"{whole_minutes}:{int(round(sec)):02d}"
     return f"{whole_minutes}:{sec:05.2f}"
 
 
@@ -252,57 +250,31 @@ def split_blocks_for_exclusions(
     exclusions: Sequence[ExclusionWindow],
     min_duration_s: float = 0.1,
 ) -> list[SessionBlock]:
-    """Remove exclusion windows from analysis blocks.
-
-    Args:
-        blocks: Original analysis blocks.
-        exclusions: Windows where extra people are visible.
-        min_duration_s: Minimum fragment duration to keep.
-
-    Returns:
-        New list of blocks with overlapping exclusion spans removed.
-    """
+    """Remove exclusion windows from analysis blocks."""
     result: list[SessionBlock] = []
     sorted_exclusions = sorted(exclusions, key=lambda item: item.start_s)
-
     for block in blocks:
         fragments = [(block.start_s, block.end_s)]
-        for exclusion in sorted_exclusions:
-            next_fragments: list[tuple[float, float]] = []
+        for exc in sorted_exclusions:
+            next_frags: list[tuple[float, float]] = []
             for start_s, end_s in fragments:
-                overlap_start = max(start_s, exclusion.start_s)
-                overlap_end = min(end_s, exclusion.end_s)
-                if overlap_start >= overlap_end:
-                    next_fragments.append((start_s, end_s))
+                ov_s, ov_e = max(start_s, exc.start_s), min(end_s, exc.end_s)
+                if ov_s >= ov_e:
+                    next_frags.append((start_s, end_s))
                     continue
-                if overlap_start - start_s >= min_duration_s:
-                    next_fragments.append((start_s, overlap_start))
-                if end_s - overlap_end >= min_duration_s:
-                    next_fragments.append((overlap_end, end_s))
-            fragments = next_fragments
-
+                if ov_s - start_s >= min_duration_s:
+                    next_frags.append((start_s, ov_s))
+                if end_s - ov_e >= min_duration_s:
+                    next_frags.append((ov_e, end_s))
+            fragments = next_frags
         if len(fragments) == 1:
-            start_s, end_s = fragments[0]
-            result.append(
-                SessionBlock(
-                    name=block.name,
-                    start_s=start_s,
-                    end_s=end_s,
-                    color=block.color,
+            s, e = fragments[0]
+            result.append(SessionBlock(block.name, s, e, block.color))
+        else:
+            for idx, (s, e) in enumerate(fragments, start=1):
+                result.append(
+                    SessionBlock(f"{block.name}_part{idx}", s, e, block.color)
                 )
-            )
-            continue
-
-        for index, (start_s, end_s) in enumerate(fragments, start=1):
-            result.append(
-                SessionBlock(
-                    name=f"{block.name}_part{index}",
-                    start_s=start_s,
-                    end_s=end_s,
-                    color=block.color,
-                )
-            )
-
     return result
 
 
@@ -311,79 +283,35 @@ def split_blocks_with_min_part(
     exclusions: Sequence[ExclusionWindow],
     min_part_s: float = MIN_PART_S,
 ) -> tuple[list[SessionBlock], list[SessionBlock]]:
-    """Remove exclusion windows, then drop parts shorter than ``min_part_s``.
-
-    Parts are numbered before short ones are dropped, so the kept names do
-    not change when a neighbour is dropped (``grocery_part1`` and
-    ``grocery_part3`` when ``grocery_part2`` is a 4 s sliver). The browser
-    form mirrors this logic in ``portal/static/index.js`` for its preview.
-
-    Args:
-        blocks: Original analysis blocks.
-        exclusions: Windows where extra people are visible.
-        min_part_s: Shortest part to keep, in seconds.
-
-    Returns:
-        ``(kept, dropped)`` analysis blocks.
-    """
+    """Remove exclusion windows, then split parts into ``(kept, dropped)``."""
     kept: list[SessionBlock] = []
     dropped: list[SessionBlock] = []
-    # Any piece longer than zero is numbered, so the numbering never depends
-    # on the minimum length.
     for part in split_blocks_for_exclusions(blocks, exclusions, min_duration_s=1e-9):
-        if part.end_s - part.start_s >= min_part_s:
-            kept.append(part)
-        else:
-            dropped.append(part)
+        (kept if part.end_s - part.start_s >= min_part_s else dropped).append(part)
     return kept, dropped
 
 
 def build_blocks_arg(blocks: Sequence[SessionBlock]) -> str:
-    """Build the semicolon-delimited block string for track filtering.
-
-    Args:
-        blocks: Analysis blocks after exclusions are applied.
-
-    Returns:
-        CLI block specification string.
-    """
+    """Build the semicolon-delimited block string for downstream CLIs."""
     return ";".join(
-        f"{block.name},{format_seconds_for_cli(block.start_s)},{format_seconds_for_cli(block.end_s)}"
-        for block in blocks
+        f"{b.name},{format_seconds_for_cli(b.start_s)},{format_seconds_for_cli(b.end_s)}"
+        for b in blocks
     )
 
 
 def achieved_session_frame_rate(config: PortalJobConfig) -> float:
-    """Frame rate actually kept by frame extraction, shared by all cameras.
-
-    Frame extraction keeps every k-th source frame, so the achieved rate is
-    the source rate divided by k (5 fps from a 10 fps video, 4 fps from an
-    8 fps one). Everything after extraction must use this rate.
-
-    Args:
-        config: Portal job configuration (after phase 1 has run).
-
-    Returns:
-        The achieved rate, or ``config.frame_rate`` when extraction did not
-        record one (older runs).
-
-    Raises:
-        ValueError: If the cameras ended up at different rates.
-    """
+    """Return the frame rate achieved by extraction, verifying both cameras match."""
     from video_inference.frames import read_achieved_frame_rate
 
     rates = {
-        camera_id: read_achieved_frame_rate(
-            config.session_output_dir / camera_id / "frames", config.frame_rate
+        cam: read_achieved_frame_rate(
+            config.session_output_dir / cam / "frames", config.frame_rate
         )
-        for camera_id in active_camera_ids(config)
+        for cam in active_camera_ids(config)
     }
-    distinct = sorted({round(rate, 6) for rate in rates.values()})
+    distinct = sorted({round(r, 6) for r in rates.values()})
     if len(distinct) > 1:
-        detail = ", ".join(
-            f"Video {camera_id[-1].upper()} {rate:g}"
-            for camera_id, rate in rates.items()
-        )
+        detail = ", ".join(f"Video {c[-1].upper()} {r:g}" for c, r in rates.items())
         raise ValueError(
             "The two videos ended up at different frames per second "
             f"({detail}). Compress both videos with the portal compressor "
@@ -393,81 +321,57 @@ def achieved_session_frame_rate(config: PortalJobConfig) -> float:
 
 
 def active_camera_ids(config: PortalJobConfig) -> list[str]:
-    """Return camera IDs that have an uploaded video.
-
-    Args:
-        config: Portal job configuration.
-
-    Returns:
-        Camera IDs in stable A/B order.
-
-    Raises:
-        ValueError: If no camera video is configured.
-    """
-    camera_ids = []
-    if config.video_a is not None:
-        camera_ids.append("camera_a")
-    if config.video_b is not None:
-        camera_ids.append("camera_b")
-    if not camera_ids:
+    """Return active camera IDs in stable A/B order."""
+    cams = [
+        cid
+        for cid, vid in (("camera_a", config.video_a), ("camera_b", config.video_b))
+        if vid is not None
+    ]
+    if not cams:
         raise ValueError("At least one GoPro video is required.")
-    return camera_ids
+    return cams
 
 
 def blocks_for_camera(config: PortalJobConfig, camera_id: str) -> list[SessionBlock]:
-    """Return analysis blocks for one camera.
-
-    Args:
-        config: Portal job configuration.
-        camera_id: Camera identifier.
-
-    Returns:
-        Camera-specific blocks, or the legacy shared block list.
-    """
-    camera_blocks = config.blocks_by_camera.get(camera_id)
-    if camera_blocks is not None:
-        return camera_blocks
-    return config.blocks
+    """Return camera-specific analysis blocks or the legacy shared list."""
+    cam_blocks = config.blocks_by_camera.get(camera_id)
+    return cam_blocks if cam_blocks is not None else config.blocks
 
 
 def _all_config_blocks(config: PortalJobConfig) -> list[SessionBlock]:
     blocks: list[SessionBlock] = []
-    seen = set()
-    for camera_id in active_camera_ids(config):
-        for block in blocks_for_camera(config, camera_id):
-            key = (block.name, block.start_s, block.end_s, block.color)
-            if key in seen:
-                continue
-            seen.add(key)
-            blocks.append(block)
+    seen: set[tuple[str, float, float, str]] = set()
+    for cam in active_camera_ids(config):
+        for b in blocks_for_camera(config, cam):
+            key = (b.name, b.start_s, b.end_s, b.color)
+            if key not in seen:
+                seen.add(key)
+                blocks.append(b)
     return blocks
 
 
-def probe_video_path(path: Path, ffprobe_bin: str = "ffprobe") -> None:
-    """Validate that ffprobe can parse at least one video stream.
+# ---- Video probing, chunk validation, and compression ---------------------
 
-    Args:
-        path: Video path to probe.
-        ffprobe_bin: ffprobe executable name or path.
 
-    Raises:
-        RuntimeError: If ffprobe is unavailable or cannot parse the video.
-        ValueError: If the media has no video stream.
-    """
-    command = [
+def _run_ffprobe(
+    path: Path,
+    entries: str,
+    ffprobe_bin: str = "ffprobe",
+    extra_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    cmd = [
         ffprobe_bin,
         "-v",
         "error",
-        "-select_streams",
-        "v:0",
+        *extra_args,
         "-show_entries",
-        "stream=codec_type",
+        entries,
         "-of",
         "json",
         str(path),
     ]
     try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     except FileNotFoundError as error:
         raise RuntimeError(
             f"'{ffprobe_bin}' not found. Install ffmpeg/ffprobe or set PORTAL_FFPROBE_BIN."
@@ -475,51 +379,28 @@ def probe_video_path(path: Path, ffprobe_bin: str = "ffprobe") -> None:
     except subprocess.CalledProcessError as error:
         stderr = error.stderr.strip() if error.stderr else "no stderr"
         raise RuntimeError(f"ffprobe could not parse {path.name}: {stderr}") from error
-
     try:
         payload = json.loads(result.stdout or "{}")
     except json.JSONDecodeError as error:
         raise RuntimeError(f"ffprobe returned invalid JSON for {path.name}") from error
+    return payload if isinstance(payload, dict) else {}
+
+
+def probe_video_path(path: Path, ffprobe_bin: str = "ffprobe") -> None:
+    """Validate that ffprobe can parse at least one video stream."""
+    payload = _run_ffprobe(
+        path, "stream=codec_type", ffprobe_bin, ("-select_streams", "v:0")
+    )
     if not payload.get("streams"):
         raise ValueError(f"No video stream found in uploaded file: {path.name}")
 
 
 def probe_video_duration(path: Path, ffprobe_bin: str = "ffprobe") -> float:
-    """Return a video's length in seconds as reported by ffprobe.
-
-    Args:
-        path: Video path to probe.
-        ffprobe_bin: ffprobe executable name or path.
-
-    Returns:
-        Duration in seconds.
-
-    Raises:
-        RuntimeError: If ffprobe is unavailable, fails, or reports no
-            usable duration.
-    """
-    command = [
-        ffprobe_bin,
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "json",
-        str(path),
-    ]
+    """Return a video's duration in seconds via ffprobe."""
+    payload = _run_ffprobe(path, "format=duration", ffprobe_bin)
     try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True)
-    except FileNotFoundError as error:
-        raise RuntimeError(
-            f"'{ffprobe_bin}' not found. Install ffmpeg/ffprobe or set PORTAL_FFPROBE_BIN."
-        ) from error
-    except subprocess.CalledProcessError as error:
-        stderr = error.stderr.strip() if error.stderr else "no stderr"
-        raise RuntimeError(f"ffprobe could not read {path.name}: {stderr}") from error
-    try:
-        duration = float(json.loads(result.stdout or "{}")["format"]["duration"])
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        duration = float(payload["format"]["duration"])
+    except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError(f"Could not read the length of {path.name}.") from error
     if not duration > 0 or duration == float("inf"):
         raise RuntimeError(f"Could not read the length of {path.name}.")
@@ -527,22 +408,9 @@ def probe_video_duration(path: Path, ffprobe_bin: str = "ffprobe") -> float:
 
 
 def validate_video_path(
-    path: Path,
-    *,
-    probe: bool = False,
-    ffprobe_bin: str = "ffprobe",
+    path: Path, *, probe: bool = False, ffprobe_bin: str = "ffprobe"
 ) -> None:
-    """Validate one uploaded video path.
-
-    Args:
-        path: Path to validate.
-        probe: Run ffprobe to verify parseable video content.
-        ffprobe_bin: ffprobe executable name or path when ``probe`` is true.
-
-    Raises:
-        FileNotFoundError: If the path does not exist.
-        ValueError: If extension or size is invalid.
-    """
+    """Validate an uploaded video path (existence, extension, non-empty, optional ffprobe)."""
     if not path.exists():
         raise FileNotFoundError(f"Video file not found: {path}")
     if path.suffix.lower() not in VIDEO_EXTENSIONS:
@@ -559,19 +427,7 @@ def validate_video_path(
 def final_upload_path_for(
     upload_dir: Path, camera_id: str, original_filename: str
 ) -> Path:
-    """Return the final uploaded video path for direct chunk writes.
-
-    Args:
-        upload_dir: Per-job upload directory.
-        camera_id: Camera identifier, either ``camera_a`` or ``camera_b``.
-        original_filename: Browser-provided filename used only for extension.
-
-    Returns:
-        Final video path for the camera.
-
-    Raises:
-        ValueError: If camera_id or extension is invalid.
-    """
+    """Return the assembled video path for direct chunk writes."""
     if camera_id not in CHUNK_CAMERA_IDS:
         raise ValueError("camera_id must be 'camera_a' or 'camera_b'")
     suffix = Path(original_filename).suffix.lower()
@@ -584,7 +440,7 @@ def final_upload_path_for(
 
 
 def chunk_receipt_path_for(upload_dir: Path, camera_id: str, chunk_index: int) -> Path:
-    """Return the marker path for a direct-written upload chunk."""
+    """Return the receipt marker path for one upload chunk."""
     if camera_id not in CHUNK_CAMERA_IDS:
         raise ValueError("camera_id must be 'camera_a' or 'camera_b'")
     if chunk_index < 0:
@@ -593,29 +449,12 @@ def chunk_receipt_path_for(upload_dir: Path, camera_id: str, chunk_index: int) -
 
 
 def mark_chunk_received(
-    upload_dir: Path,
-    camera_id: str,
-    chunk_index: int,
-    byte_count: int,
+    upload_dir: Path, camera_id: str, chunk_index: int, byte_count: int
 ) -> Path:
-    """Write a receipt marker after a chunk is written into the final upload.
-
-    Args:
-        upload_dir: Per-job upload directory.
-        camera_id: Camera identifier, either ``camera_a`` or ``camera_b``.
-        chunk_index: Zero-based chunk index.
-        byte_count: Number of bytes written for the chunk.
-
-    Returns:
-        Receipt marker path.
-    """
-    receipt_path = chunk_receipt_path_for(upload_dir, camera_id, chunk_index)
-    receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    receipt_path.write_text(
-        json.dumps({"chunk_index": chunk_index, "byte_count": byte_count}, indent=2),
-        encoding="utf-8",
-    )
-    return receipt_path
+    """Write a chunk receipt marker."""
+    receipt = chunk_receipt_path_for(upload_dir, camera_id, chunk_index)
+    write_json(receipt, {"chunk_index": chunk_index, "byte_count": byte_count})
+    return receipt
 
 
 def validate_direct_chunked_upload(
@@ -627,32 +466,14 @@ def validate_direct_chunked_upload(
     probe: bool = False,
     ffprobe_bin: str = "ffprobe",
 ) -> Path:
-    """Validate a direct-written chunked upload and return its final video path.
-
-    Args:
-        upload_dir: Per-job upload directory.
-        camera_id: Camera identifier, either ``camera_a`` or ``camera_b``.
-        original_filename: Browser-provided filename used only for extension.
-        total_chunks: Number of chunks expected from the browser.
-        expected_size_bytes: Browser-reported final file size.
-        probe: Run ffprobe to verify parseable video content.
-        ffprobe_bin: ffprobe executable name or path when ``probe`` is true.
-
-    Returns:
-        Final assembled video path.
-
-    Raises:
-        FileNotFoundError: If any receipt or final file is missing.
-        ValueError: If the final size does not match the browser metadata.
-    """
+    """Validate chunk receipts, final size, and optional ffprobe for one camera."""
     if total_chunks < 1:
         raise ValueError("total_chunks must be at least 1")
     output_path = final_upload_path_for(upload_dir, camera_id, original_filename)
-    for index in range(total_chunks):
-        receipt_path = chunk_receipt_path_for(upload_dir, camera_id, index)
-        if not receipt_path.exists():
-            raise FileNotFoundError(f"Missing upload chunk receipt: {receipt_path}")
-
+    for idx in range(total_chunks):
+        receipt = chunk_receipt_path_for(upload_dir, camera_id, idx)
+        if not receipt.exists():
+            raise FileNotFoundError(f"Missing upload chunk receipt: {receipt}")
     validate_video_path(output_path, probe=probe, ffprobe_bin=ffprobe_bin)
     actual_size = output_path.stat().st_size
     if actual_size != expected_size_bytes:
@@ -664,32 +485,25 @@ def validate_direct_chunked_upload(
 
 
 def write_session_config(config: PortalJobConfig) -> None:
-    """Write the session_config.json consumed by downstream CLIs.
-
-    Args:
-        config: Portal job configuration.
-    """
-    camera_mappings = []
-    for camera_id in active_camera_ids(config):
-        camera_mappings.append(
-            {"camera_id": camera_id, "parent_track_id": 0, "child_track_id": 1}
-        )
-    payload = {
-        "session_id": config.session_id,
-        "output_dir": str(config.session_output_dir),
-        "image_width": config.image_width,
-        "image_height": config.image_height,
-        "frame_rate": config.frame_rate,
-        "camera_mappings": camera_mappings,
-        "session_blocks": [asdict(block) for block in _all_config_blocks(config)],
-        "session_blocks_by_camera": {
-            camera_id: [asdict(block) for block in blocks_for_camera(config, camera_id)]
-            for camera_id in active_camera_ids(config)
+    """Write ``session_config.json`` consumed by downstream CLIs."""
+    cams = active_camera_ids(config)
+    write_json(
+        config.session_config_path,
+        {
+            "session_id": config.session_id,
+            "output_dir": str(config.session_output_dir),
+            "image_width": config.image_width,
+            "image_height": config.image_height,
+            "frame_rate": config.frame_rate,
+            "camera_mappings": [
+                {"camera_id": c, "parent_track_id": 0, "child_track_id": 1}
+                for c in cams
+            ],
+            "session_blocks": [asdict(b) for b in _all_config_blocks(config)],
+            "session_blocks_by_camera": {
+                c: [asdict(b) for b in blocks_for_camera(config, c)] for c in cams
+            },
         },
-    }
-    config.session_config_path.parent.mkdir(parents=True, exist_ok=True)
-    config.session_config_path.write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
     )
 
 
@@ -699,43 +513,24 @@ def build_ffmpeg_compression_command(
     settings: CompressionSettings,
     encoder: str,
 ) -> list[str]:
-    """Build an ffmpeg compression command for one encoder.
-
-    Args:
-        input_path: Source video.
-        output_path: Compressed destination path.
-        settings: Compression settings.
-        encoder: ffmpeg video encoder name.
-
-    Returns:
-        Command argument list.
-    """
+    """Build an ffmpeg compression command for one H.264 encoder."""
+    q = str(settings.quality)
+    encoder_args: dict[str, list[str]] = {
+        "libx264": ["-preset", settings.cpu_preset, "-crf", q],
+        "h264_nvenc": ["-preset", "p1", "-cq", q, "-b:v", "0"],
+        "h264_qsv": ["-global_quality", q],
+        "h264_amf": ["-quality", "speed", "-qp_i", q, "-qp_p", q],
+    }
     vf = f"fps={settings.target_fps},scale='min({settings.max_width},iw)':-2"
-    command = [
-        settings.ffmpeg_bin,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-    ]
+    cmd = [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
     if encoder != "libx264":
-        command.extend(["-hwaccel", "auto"])
-    command.extend(["-i", str(input_path), "-vf", vf, "-c:v", encoder])
-
-    quality = str(settings.quality)
-    if encoder == "libx264":
-        command.extend(["-preset", settings.cpu_preset, "-crf", quality])
-    elif encoder == "h264_nvenc":
-        command.extend(["-preset", "p1", "-cq", quality, "-b:v", "0"])
-    elif encoder == "h264_qsv":
-        command.extend(["-global_quality", quality])
-    elif encoder == "h264_amf":
-        command.extend(["-quality", "speed", "-qp_i", quality, "-qp_p", quality])
-    else:
-        command.extend(["-crf", quality])
-
-    command.extend(["-an", str(output_path)])
-    return command
+        cmd.extend(["-hwaccel", "auto"])
+    cmd.extend(["-i", str(input_path), "-vf", vf, "-c:v", encoder])
+    cmd.extend(encoder_args.get(encoder, ["-crf", q]))
+    cmd.extend(
+        ["-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(output_path)]
+    )
+    return cmd
 
 
 def compress_video_if_needed(
@@ -744,481 +539,412 @@ def compress_video_if_needed(
     settings: CompressionSettings,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Compress one video when it exceeds the configured size threshold.
-
-    Args:
-        input_path: Source video.
-        output_path: Destination for compressed video.
-        settings: Compression settings.
-        force: Compress even if the file is below the size threshold.
-
-    Returns:
-        Summary dictionary with selected output and command metadata.
-
-    Raises:
-        RuntimeError: If all encoder attempts fail.
-    """
+    """Compress a video when it exceeds ``settings.size_threshold_mb``."""
     validate_video_path(input_path)
-    input_size_mb = input_path.stat().st_size / (1024 * 1024)
-    should_compress = force or input_size_mb > settings.size_threshold_mb
-    if not should_compress:
+    input_mb = input_path.stat().st_size / (1024 * 1024)
+    if not (force or input_mb > settings.size_threshold_mb):
         return {
             "input_path": str(input_path),
             "output_path": str(input_path),
-            "input_size_mb": input_size_mb,
-            "output_size_mb": input_size_mb,
+            "input_size_mb": input_mb,
+            "output_size_mb": input_mb,
             "executed": False,
             "encoder": None,
             "command": [],
             "warning": None,
         }
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
     for encoder in settings.encoder_order:
-        command = build_ffmpeg_compression_command(
-            input_path=input_path,
-            output_path=output_path,
-            settings=settings,
-            encoder=encoder,
+        cmd = build_ffmpeg_compression_command(
+            input_path, output_path, settings, encoder
         )
         try:
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
         except FileNotFoundError as error:
             raise RuntimeError(
                 f"'{settings.ffmpeg_bin}' not found. Install ffmpeg or set PORTAL_FFMPEG_BIN."
             ) from error
         except subprocess.CalledProcessError as error:
-            stderr = error.stderr.strip() if error.stderr else "no stderr"
-            errors.append(f"{encoder}: {stderr}")
+            errors.append(f"{encoder}: {(error.stderr or 'no stderr').strip()}")
+            output_path.unlink(missing_ok=True)
             continue
-
-        output_size_mb = output_path.stat().st_size / (1024 * 1024)
-        warning = None
-        if output_size_mb > settings.size_threshold_mb:
-            warning = (
-                f"Compressed file is {output_size_mb:.1f} MB, above the "
-                f"{settings.size_threshold_mb:.1f} MB target."
-            )
+        out_mb = output_path.stat().st_size / (1024 * 1024)
+        warning = (
+            f"Compressed file is {out_mb:.1f} MB, above the {settings.size_threshold_mb:.1f} MB target."
+            if out_mb > settings.size_threshold_mb
+            else None
+        )
         return {
             "input_path": str(input_path),
             "output_path": str(output_path),
-            "input_size_mb": input_size_mb,
-            "output_size_mb": output_size_mb,
+            "input_size_mb": input_mb,
+            "output_size_mb": out_mb,
             "executed": True,
             "encoder": encoder,
-            "command": command,
+            "command": cmd,
             "warning": warning,
         }
-
     raise RuntimeError("All ffmpeg encoders failed: " + " | ".join(errors))
+
+
+# ---- Multi-GPU camera pinning & step builders -----------------------------
+
+
+def _cuda_device_count() -> int:
+    """Return available CUDA GPU count (0 when torch/CUDA is unavailable)."""
+    try:
+        import torch
+
+        return int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def camera_device(config: PortalJobConfig, camera_id: str) -> str:
+    """Pin ``camera_a -> cuda:0`` and ``camera_b -> cuda:1`` on >=2-GPU hosts."""
+    if (
+        config.device == "cuda"
+        and len(active_camera_ids(config)) >= 2
+        and _cuda_device_count() >= 2
+    ):
+        return "cuda:0" if camera_id == "camera_a" else "cuda:1"
+    return config.device
+
+
+def _py_step(
+    name: str,
+    module: str,
+    *args: str,
+    python: str | None = None,
+    camera_id: str | None = None,
+    gpu_heavy: bool = False,
+    optional: bool = False,
+    device: str | None = None,
+    env: dict[str, str] | None = None,
+) -> CommandStep:
+    return CommandStep(
+        name=name,
+        argv=[python or sys.executable, "-m", module, *args],
+        camera_id=camera_id,
+        gpu_heavy=gpu_heavy,
+        optional=optional,
+        device=device,
+        env=env,
+    )
 
 
 def build_processing_steps(
     config: PortalJobConfig,
     anchors_json_by_camera: dict[str, Path] | None = None,
 ) -> list[CommandStep]:
-    """Build the full pipeline as a flat list of command steps.
-
-    Returns phase 1 (pose inference) followed by phase 2 (filter, smooth,
-    metrics, overlay, optional gaze). Kept as a thin wrapper so existing
-    callers and tests still work; production uses the phase-split entry
-    points (``build_phase1_steps`` + ``build_phase2_steps``) so the
-    portal can pause between them for human annotation.
-    """
+    """Return phase 1 steps followed by phase 2 steps."""
     return build_phase1_steps(config) + build_phase2_steps(
         config, anchors_json_by_camera=anchors_json_by_camera
     )
 
 
-def build_phase1_steps(config: PortalJobConfig) -> list[CommandStep]:
-    """Build pre-annotation commands: pose inference + tracking only.
-
-    Phase 1 ends with ``tracks_2d.csv`` and ``pose_3d.csv`` on disk per
-    camera. The portal then extracts anchor frames from those tracks and
-    waits for the colleague to label them before phase 2 runs.
-    """
-    python = sys.executable
-    camera_ids = active_camera_ids(config)
-    pose_argv = [
-        python,
-        "-m",
-        "video_inference.pipeline",
+def _phase1_common_args(config: PortalJobConfig) -> list[str]:
+    args = [
         "run",
+        "--inference-backend",
+        "ultralytics",
+        "--ultralytics-model-path",
+        config.model_path,
+        "--tracker-backend",
+        PORTAL_TRACKER_BACKEND,
+        "--max-persons",
+        str(config.max_persons),
+        "--frame-rate",
+        str(config.frame_rate),
+        "--imgsz",
+        str(config.infer_imgsz),
+        "--device",
+        config.device,
+        "--skip-compress",
+        "--output-dir",
+        str(config.output_root),
+        "--session-id",
+        config.session_id,
     ]
-    if config.video_a is not None:
-        pose_argv.extend(["--video-a", str(config.video_a)])
-    if config.video_b is not None:
-        pose_argv.extend(["--video-b", str(config.video_b)])
-    pose_argv.extend(
-        [
-            "--inference-backend",
-            "ultralytics",
-            "--ultralytics-model-path",
-            config.model_path,
-            # Offline two-person association: caches every detection (down
-            # to conf 0.05) with an appearance embedding, then solves parent
-            # and child over the whole recording. Phase 2 re-solves it with
-            # the colleague's anchor labels. See video_inference/offline_assoc.
-            "--tracker-backend",
-            PORTAL_TRACKER_BACKEND,
-            "--max-persons",
-            str(config.max_persons),
-            "--frame-rate",
-            str(config.frame_rate),
-            "--imgsz",
-            str(config.infer_imgsz),
+    ffmpeg_bin = os.environ.get("PORTAL_FFMPEG_BIN", "").strip()
+    if ffmpeg_bin:
+        args.extend(["--ffmpeg-bin", ffmpeg_bin])
+    return args
+
+
+def build_phase1_steps(config: PortalJobConfig) -> list[CommandStep]:
+    """Build pre-annotation pose inference step(s) with automatic multi-GPU pinning."""
+    camera_ids = active_camera_ids(config)
+    common = _phase1_common_args(config)
+    cam_args: dict[str, list[str]] = {}
+    for cid in camera_ids:
+        blocks = blocks_for_camera(config, cid)
+        if not blocks:
+            raise ValueError(f"{cid} needs at least one analysis block.")
+        vid = config.video_a if cid == "camera_a" else config.video_b
+        letter = "a" if cid == "camera_a" else "b"
+        cam_args[cid] = [
+            f"--video-{letter}",
+            str(vid),
+            f"--analysis-windows-camera-{letter}",
+            build_blocks_arg(blocks),
         ]
-    )
-    for camera_id in camera_ids:
-        camera_blocks = blocks_for_camera(config, camera_id)
-        if not camera_blocks:
-            raise ValueError(f"{camera_id} needs at least one analysis block.")
-        flag = (
-            "--analysis-windows-camera-a"
-            if camera_id == "camera_a"
-            else "--analysis-windows-camera-b"
-        )
-        pose_argv.extend([flag, build_blocks_arg(camera_blocks)])
-    pose_argv.extend(
-        [
-            "--device",
-            config.device,
-            "--skip-compress",
-            "--output-dir",
-            str(config.output_root),
-            "--session-id",
-            config.session_id,
+    # On >=2-GPU machines, run camera A on GPU 0 and camera B on GPU 1 in
+    # separate processes with CUDA_VISIBLE_DEVICES to eliminate GPU contention.
+    if (
+        config.device == "cuda"
+        and config.parallel_cameras
+        and len(camera_ids) == 2
+        and _cuda_device_count() >= 2
+    ):
+        return [
+            _py_step(
+                f"pose inference {cid}",
+                "video_inference.pipeline",
+                *common,
+                *cam_args[cid],
+                camera_id=cid,
+                gpu_heavy=True,
+                device=f"cuda:{idx}",
+                env={"CUDA_VISIBLE_DEVICES": str(idx)},
+            )
+            for idx, cid in enumerate(camera_ids)
         ]
-    )
+    argv = list(common)
+    for cid in camera_ids:
+        argv.extend(cam_args[cid])
     if config.parallel_cameras:
-        pose_argv.append("--parallel-cameras")
-    return [CommandStep(name="pose inference", argv=pose_argv)]
-
-
-GAZE_RUNNER_MODULES = {
-    "page": "gaze_analysis.page_runner",
-    "gazelle": "gaze_analysis.gazelle_runner",
-}
+        argv.append("--parallel-cameras")
+    return [_py_step("pose inference", "video_inference.pipeline", *argv)]
 
 
 def build_phase2_steps(
     config: PortalJobConfig,
     anchors_json_by_camera: dict[str, Path] | None = None,
 ) -> list[CommandStep]:
-    """Build post-annotation commands: filter -> smooth -> metrics -> overlay.
-
-    Args:
-        config: Portal job configuration.
-        anchors_json_by_camera: Optional ``{camera_id: anchors.json path}``.
-            When provided for a camera, the filter step gets
-            ``--anchors-json <path>`` so role assignment uses user labels
-            instead of size heuristics.
-    """
-    python = sys.executable
+    """Build post-annotation steps per camera (roles -> refine -> interp -> smooth -> metrics -> overlays -> gaze)."""
     session_dir = config.session_output_dir
-    camera_ids = active_camera_ids(config)
     anchors_map = anchors_json_by_camera or {}
     steps: list[CommandStep] = []
-    camera_starts: list[tuple[str, int]] = []
 
-    for camera_id in camera_ids:
-        camera_blocks = blocks_for_camera(config, camera_id)
-        blocks_arg = build_blocks_arg(camera_blocks)
-        camera_dir = session_dir / camera_id
-        camera_starts.append((camera_id, len(steps)))
+    for cid in active_camera_ids(config):
+        cam_blocks = blocks_for_camera(config, cid)
+        cam_dir = session_dir / cid
+        cam_dev = camera_device(config, cid)
+        cfg_args = (
+            "--camera-dir",
+            str(cam_dir),
+            "--session-config",
+            str(config.session_config_path),
+            "--camera-id",
+            cid,
+        )
+        smooth_args = (
+            "--pose-input",
+            "pose_3d_smooth.csv",
+            "--tracks-input",
+            "tracks_2d_smooth.csv",
+        )
 
-        offline = (camera_dir / DETECTION_CACHE_RELPATH).exists()
+        offline = (cam_dir / DETECTION_CACHE_RELPATH).exists()
         refine = offline and config.refine_keypoints
         pose_after_roles = "pose_3d_refined.csv" if refine else "pose_3d_filtered.csv"
         if offline:
-            # Re-solve parent/child over the whole recording with the anchors.
-            filter_argv = [
-                python,
-                "-m",
-                "video_inference.offline_assoc",
-                "--camera-dir",
-                str(camera_dir),
-            ]
+            filter_mod = "video_inference.offline_assoc"
+            filter_args = ["--camera-dir", str(cam_dir)]
         else:
-            # Jobs from before the offline tracker: block filter on raw tracks.
-            filter_argv = [
-                python,
-                "-m",
-                "video_analysis.track_filter",
+            filter_mod = "video_analysis.track_filter"
+            filter_args = [
                 "--session-dir",
                 str(session_dir),
                 "--camera",
-                camera_id,
+                cid,
                 "--blocks",
-                blocks_arg,
+                build_blocks_arg(cam_blocks),
                 "--source-fps",
                 str(config.frame_rate),
                 "--n-keep",
                 "2",
             ]
-        anchors_path = anchors_map.get(camera_id)
-        if anchors_path is not None:
-            filter_argv.extend(["--anchors-json", str(anchors_path)])
+        if cid in anchors_map:
+            filter_args.extend(["--anchors-json", str(anchors_map[cid])])
 
-        steps.extend(
-            [
-                CommandStep(
-                    name=f"filter tracks {camera_id}",
-                    argv=filter_argv,
-                ),
-            ]
+        steps.append(
+            _py_step(f"filter tracks {cid}", filter_mod, *filter_args, camera_id=cid)
         )
         if refine:
-            # Re-estimate each person's keypoints with ViTPose-Large from their
-            # box (~24% less keypoint jitter on past sessions); falls back
-            # to the original keypoints where ViTPose disagrees on who it is.
             steps.append(
-                CommandStep(
+                _py_step(
+                    f"refine keypoints {cid}",
+                    "video_inference.topdown_refine",
+                    "--camera-dir",
+                    str(cam_dir),
+                    "--device",
+                    cam_dev,
+                    camera_id=cid,
                     gpu_heavy=True,
-                    name=f"refine keypoints {camera_id}",
-                    argv=[
-                        python,
-                        "-m",
-                        "video_inference.topdown_refine",
-                        "--camera-dir",
-                        str(camera_dir),
-                        "--device",
-                        config.device,
-                    ],
+                    device=cam_dev,
                 )
             )
         steps.extend(
             [
-                # Fill short detection gaps before smoothing: reindex each
-                # track onto a regular frame grid and linearly interpolate the
-                # bbox and pose across gaps. The interpolator caps the fill at
-                # 3x the median frame step, so brief drop-outs (the flicker)
-                # are bridged but long occlusions/exits stay empty. Smoothing
-                # then runs on the gap-filled series.
-                CommandStep(
-                    name=f"interpolate tracks {camera_id}",
-                    argv=[
-                        python,
-                        "-m",
-                        "video_analysis.interpolate",
-                        "--camera-dir",
-                        str(camera_dir),
-                        "--target-fps",
-                        str(config.frame_rate),
-                        "--tracks-input",
-                        "tracks_2d_filtered.csv",
-                        "--pose-input",
-                        pose_after_roles,
-                        "--tracks-output",
-                        "tracks_2d_interpolated.csv",
-                        "--pose-output",
-                        "pose_3d_interpolated.csv",
-                    ],
+                _py_step(
+                    f"interpolate tracks {cid}",
+                    "video_analysis.interpolate",
+                    "--camera-dir",
+                    str(cam_dir),
+                    "--target-fps",
+                    str(config.frame_rate),
+                    "--tracks-input",
+                    "tracks_2d_filtered.csv",
+                    "--pose-input",
+                    pose_after_roles,
+                    "--tracks-output",
+                    "tracks_2d_interpolated.csv",
+                    "--pose-output",
+                    "pose_3d_interpolated.csv",
+                    camera_id=cid,
                 ),
-                CommandStep(
-                    name=f"smooth tracks {camera_id}",
-                    argv=[
-                        python,
-                        "-m",
-                        "video_analysis.temporal_smooth",
-                        "--camera-dir",
-                        str(camera_dir),
-                        "--pose-input",
-                        "pose_3d_interpolated.csv",
-                        "--tracks-input",
-                        "tracks_2d_interpolated.csv",
-                        "--pose-output",
-                        "pose_3d_smooth.csv",
-                        "--tracks-output",
-                        "tracks_2d_smooth.csv",
-                    ],
+                _py_step(
+                    f"smooth tracks {cid}",
+                    "video_analysis.temporal_smooth",
+                    "--camera-dir",
+                    str(cam_dir),
+                    "--pose-input",
+                    "pose_3d_interpolated.csv",
+                    "--tracks-input",
+                    "tracks_2d_interpolated.csv",
+                    "--pose-output",
+                    "pose_3d_smooth.csv",
+                    "--tracks-output",
+                    "tracks_2d_smooth.csv",
+                    camera_id=cid,
                 ),
-                CommandStep(
-                    name=f"pose metrics {camera_id}",
-                    argv=[
-                        python,
-                        "-m",
-                        "video_analysis.pose_metrics",
-                        "--camera-dir",
-                        str(camera_dir),
-                        "--session-config",
-                        str(config.session_config_path),
-                        "--camera-id",
-                        camera_id,
-                        "--pose-input",
-                        "pose_3d_smooth.csv",
-                    ],
+                _py_step(
+                    f"pose metrics {cid}",
+                    "video_analysis.pose_metrics",
+                    *cfg_args,
+                    "--pose-input",
+                    "pose_3d_smooth.csv",
+                    camera_id=cid,
                 ),
             ]
         )
 
-        # Per analysis block, render a clip of the first config.overlay_seconds
-        # and a clip of the last config.overlay_seconds, so the colleague can
-        # eyeball tracking quality at both the start and the end of every block
-        # (free_play, clap-synchrony, storybook, ...). For a block shorter than
-        # one window the two clips would be identical, so only the first
-        # (full-block) clip is rendered.
-        for block in camera_blocks:
-            window = config.overlay_seconds
-            overlay_windows = [
+        win = config.overlay_seconds
+        for block in cam_blocks:
+            clips = [
                 (
                     f"overlay_{block.name}.mp4",
                     "",
                     block.start_s,
-                    min(block.end_s, block.start_s + window),
+                    min(block.end_s, block.start_s + win),
                 )
             ]
-            if block.end_s - block.start_s > window:
-                overlay_windows.append(
+            if block.end_s - block.start_s > win:
+                clips.append(
                     (
                         f"overlay_{block.name}_end.mp4",
                         " (end)",
-                        block.end_s - window,
+                        block.end_s - win,
                         block.end_s,
                     )
                 )
-            for out_name, name_suffix, win_start, win_end in overlay_windows:
+            for out_name, suffix, ws, we in clips:
                 steps.append(
-                    CommandStep(
+                    _py_step(
+                        f"overlay video {cid} {block.name}{suffix}",
+                        "video_analysis.visualize_pose_tracks",
+                        "--camera-dir",
+                        str(cam_dir),
+                        "--output-video",
+                        str(cam_dir / out_name),
+                        "--pose-csv",
+                        "pose_3d_smooth.csv",
+                        "--tracks-csv",
+                        "tracks_2d_smooth.csv",
+                        "--output-fps",
+                        str(config.frame_rate),
+                        "--start-time",
+                        format_seconds_for_cli(ws),
+                        "--end-time",
+                        format_seconds_for_cli(we),
+                        camera_id=cid,
                         optional=True,
-                        name=f"overlay video {camera_id} {block.name}{name_suffix}",
-                        argv=[
-                            python,
-                            "-m",
-                            "video_analysis.visualize_pose_tracks",
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--output-video",
-                            str(camera_dir / out_name),
-                            "--pose-csv",
-                            "pose_3d_smooth.csv",
-                            "--tracks-csv",
-                            "tracks_2d_smooth.csv",
-                            "--start-time",
-                            format_seconds_for_cli(win_start),
-                            "--end-time",
-                            format_seconds_for_cli(win_end),
-                        ],
                     )
                 )
 
         if config.include_gaze:
             steps.extend(
                 [
-                    CommandStep(
+                    _py_step(
+                        f"gaze inference {cid}",
+                        GAZE_RUNNER_MODULES[config.gaze_model],
+                        *cfg_args,
+                        "--device",
+                        cam_dev,
+                        *smooth_args,
+                        camera_id=cid,
                         gpu_heavy=True,
-                        name=f"gaze inference {camera_id}",
-                        argv=[
-                            python,
-                            "-m",
-                            GAZE_RUNNER_MODULES[config.gaze_model],
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--session-config",
-                            str(config.session_config_path),
-                            "--camera-id",
-                            camera_id,
-                            "--device",
-                            config.device,
-                            "--pose-input",
-                            "pose_3d_smooth.csv",
-                            "--tracks-input",
-                            "tracks_2d_smooth.csv",
-                        ],
+                        device=cam_dev,
                     ),
-                    CommandStep(
-                        name=f"gaze synchrony {camera_id}",
-                        argv=[
-                            python,
-                            "-m",
-                            "gaze_analysis.synchrony",
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--session-config",
-                            str(config.session_config_path),
-                            "--camera-id",
-                            camera_id,
-                            "--pose-input",
-                            "pose_3d_smooth.csv",
-                            "--tracks-input",
-                            "tracks_2d_smooth.csv",
-                        ],
+                    _py_step(
+                        f"gaze synchrony {cid}",
+                        "gaze_analysis.synchrony",
+                        *cfg_args,
+                        *smooth_args,
+                        camera_id=cid,
                     ),
-                    CommandStep(
-                        name=f"gaze dashboard {camera_id}",
-                        argv=[
-                            python,
-                            "-m",
-                            "gaze_analysis.plotting",
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--session-config",
-                            str(config.session_config_path),
-                            "--camera-id",
-                            camera_id,
-                        ],
+                    _py_step(
+                        f"gaze dashboard {cid}",
+                        "gaze_analysis.plotting",
+                        *cfg_args,
+                        camera_id=cid,
                     ),
-                    CommandStep(
-                        name=f"gaze metrics {camera_id}",
-                        argv=[
-                            python,
-                            "-m",
-                            "video_analysis.gaze_metrics",
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--session-config",
-                            str(config.session_config_path),
-                            "--camera-id",
-                            camera_id,
-                            "--pose-input",
-                            "pose_3d_smooth.csv",
-                            "--tracks-input",
-                            "tracks_2d_smooth.csv",
-                        ],
+                    _py_step(
+                        f"gaze metrics {cid}",
+                        "video_analysis.gaze_metrics",
+                        *cfg_args,
+                        *smooth_args,
+                        camera_id=cid,
                     ),
                 ]
             )
-
-    bounds = camera_starts + [(None, len(steps))]
-    for (camera_id, start), (_, end) in zip(bounds, bounds[1:]):
-        for step in steps[start:end]:
-            step.camera_id = camera_id
     return steps
 
 
-def write_status(job_dir: Path, payload: dict[str, Any]) -> None:
-    """Write the current status JSON for a job.
-
-    Args:
-        job_dir: Job working directory.
-        payload: JSON-serializable status payload.
-    """
-    job_dir.mkdir(parents=True, exist_ok=True)
-    (job_dir / "status.json").write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
+def build_session_report_step(config: PortalJobConfig) -> CommandStep:
+    """Build the session report + study-table command step."""
+    return _py_step(
+        "session report",
+        "video_analysis.session_report",
+        "--session-dir",
+        str(config.session_output_dir),
+        "--all-sessions-root",
+        str(config.output_root),
     )
 
 
+# ---- Status, stages, notes, and failure messages --------------------------
+
+
+def write_status(job_dir: Path, payload: dict[str, Any]) -> None:
+    """Atomically write ``status.json`` for a job."""
+    write_json(Path(job_dir) / "status.json", payload)
+
+
 def read_status(job_dir: Path) -> dict[str, Any]:
-    """Read a job status JSON file.
-
-    Args:
-        job_dir: Job working directory.
-
-    Returns:
-        Status payload, or a minimal missing status.
-    """
-    path = job_dir / "status.json"
+    """Read ``status.json`` for a job, returning a minimal dict if missing/corrupt."""
+    path = Path(job_dir) / "status.json"
     if not path.exists():
         return {"state": "missing", "message": "No status file found."}
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = read_json(path, default=None)
     if not isinstance(payload, dict):
-        raise ValueError(f"Job status must be a JSON object: {path}")
+        return {"state": "missing", "message": "Status file unreadable."}
     return payload
 
 
-# Stages shown on the job page, in order: (key, label).
 JOB_STAGES: tuple[tuple[str, str], ...] = (
     ("upload", "Upload"),
     ("prepare", "Prepare video"),
@@ -1230,10 +956,6 @@ JOB_STAGES: tuple[tuple[str, str], ...] = (
 )
 JOB_STAGE_KEYS = tuple(key for key, _ in JOB_STAGES)
 
-# The one table that maps internal step names to a stage and plain words.
-# Matched by prefix against ``current_step`` / ``CommandStep.name`` (the
-# camera id and block name that follow the prefix only name the video).
-# Each row: (step-name prefix, stage key, what is happening, failure phrase).
 STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ("uploading", "upload", "Receiving the videos.", "receiving the videos"),
     ("queued", "upload", "Waiting for another job to finish.", "waiting its turn"),
@@ -1293,12 +1015,7 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ),
     ("smooth tracks", "track_refine", "Smoothing movement.", "smoothing movement"),
     ("pose metrics", "measure", "Measuring movement.", "measuring movement"),
-    (
-        "overlay video",
-        "measure",
-        "Making short check clips.",
-        "making the check clips",
-    ),
+    ("overlay video", "measure", "Making short check clips.", "making the check clips"),
     ("gaze", "measure", "Estimating where each person looks.", "estimating gaze"),
     (
         "session report",
@@ -1309,29 +1026,20 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ("results zip", "report", "Packing the results.", "packing the results"),
 )
 
-CAMERA_LABELS = {"camera_a": "Video A", "camera_b": "Video B"}
-
 
 def describe_step(step_name: str | None) -> dict[str, str]:
-    """Translate an internal step name into a stage and plain words.
-
-    Args:
-        step_name: Internal step name such as ``"smooth tracks camera_a"``.
-
-    Returns:
-        Dict with ``stage`` (a ``JOB_STAGE_KEYS`` entry, or ``""`` when the
-        step is unknown), ``message`` (what is happening, in plain words,
-        naming the video when the step belongs to one camera) and
-        ``failure`` (a phrase for "the job stopped while ...").
-    """
+    """Translate an internal step name into stage key, plain message, and failure phrase."""
     name = (step_name or "").strip()
     camera = next((cid for cid in CAMERA_LABELS if cid in name.split()), None)
     for prefix, stage, message, failure in STEP_STAGE_TABLE:
         if name == prefix or name.startswith(prefix + " "):
             if camera is not None:
                 video = CAMERA_LABELS[camera]
-                message = f"{video}: {message}"
-                failure = f"{failure} for {video}"
+                return {
+                    "stage": stage,
+                    "message": f"{video}: {message}",
+                    "failure": f"{failure} for {video}",
+                }
             return {"stage": stage, "message": message, "failure": failure}
     return {"stage": "", "message": "Working.", "failure": "processing"}
 
@@ -1339,17 +1047,7 @@ def describe_step(step_name: str | None) -> dict[str, str]:
 def running_status(
     step_name: str, phase: int | None = None, **extra: Any
 ) -> dict[str, Any]:
-    """Build a ``running`` status payload for one internal step.
-
-    Args:
-        step_name: Internal step name (kept as ``current_step`` for the log).
-        phase: Pipeline phase (1 before labeling, 2 after).
-        **extra: Further fields (e.g. ``cameras``).
-
-    Returns:
-        Status dict with ``state``, plain ``message``, ``stage`` and
-        ``current_step``.
-    """
+    """Build a ``running`` status payload."""
     info = describe_step(step_name)
     payload: dict[str, Any] = {
         "state": "running",
@@ -1364,32 +1062,14 @@ def running_status(
 
 
 def support_contact() -> str:
-    """Return who to contact about a failed job.
-
-    Returns:
-        ``PORTAL_SUPPORT_CONTACT`` when set and not blank, else
-        ``DEFAULT_SUPPORT_CONTACT``.
-    """
-    return os.environ.get("PORTAL_SUPPORT_CONTACT", "").strip() or (
-        DEFAULT_SUPPORT_CONTACT
+    """Return who to contact about a failed job."""
+    return (
+        os.environ.get("PORTAL_SUPPORT_CONTACT", "").strip() or DEFAULT_SUPPORT_CONTACT
     )
 
 
 def friendly_failure_message(step_name: str | None, error: BaseException) -> str:
-    """Return a short plain message saying where a job stopped.
-
-    A raw command line (``Command '[...]' returned non-zero exit status``)
-    is never part of it. ``ValueError`` messages are written for people
-    (e.g. "The two videos ended up at different frames per second ..."),
-    so they follow the sentence; any other error stays in the details.
-
-    Args:
-        step_name: Internal name of the step that was running.
-        error: The exception that stopped the job.
-
-    Returns:
-        A short message for the job page.
-    """
+    """Return a plain-language failure sentence (never a raw command line)."""
     phrase = describe_step(step_name)["failure"]
     if isinstance(error, ValueError) and str(error):
         return f"The job stopped while {phrase}. {error}"
@@ -1402,88 +1082,38 @@ def friendly_failure_message(step_name: str | None, error: BaseException) -> str
 def failed_status(
     step_name: str | None, error: BaseException, **extra: Any
 ) -> dict[str, Any]:
-    """Build a ``failed`` status payload with a plain message.
-
-    Args:
-        step_name: Internal name of the step that was running.
-        error: The exception that stopped the job (kept in ``error``).
-        **extra: Further fields (e.g. ``phase``, ``log_path``).
-
-    Returns:
-        Status dict with ``state``, plain ``message``, ``stage``,
-        ``failed_step`` and the raw ``error`` text.
-    """
-    payload: dict[str, Any] = {
+    """Build a ``failed`` status payload."""
+    return {
         "state": "failed",
         "message": friendly_failure_message(step_name, error),
         "stage": describe_step(step_name)["stage"],
         "current_step": None,
         "failed_step": step_name,
         "error": f"{type(error).__name__}: {error}",
+        **extra,
     }
-    payload.update(extra)
-    return payload
 
 
 def failing_step_name(error: BaseException, default: str | None) -> str | None:
-    """Return the step a failure came from (tagged by ``run_steps``).
-
-    Args:
-        error: The exception raised by a step.
-        default: Step name to use when the error carries none.
-
-    Returns:
-        The failing step's internal name, or ``default``.
-    """
+    """Return the failing step's internal name tagged by ``run_steps``."""
     return getattr(error, "portal_step_name", None) or default
 
 
-JOB_NOTES_FILENAME = "notes.json"
-
-
 def read_job_notes(job_dir: Path) -> list[str]:
-    """Return the job's plain-language notes (empty when there are none).
-
-    Args:
-        job_dir: Job working directory.
-
-    Returns:
-        Notes in the order they were added.
-    """
-    path = job_dir / JOB_NOTES_FILENAME
-    if not path.exists():
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
+    """Return the job's plain-language notes."""
+    payload = read_json(Path(job_dir) / JOB_NOTES_FILENAME, default=[])
     return [str(item) for item in payload] if isinstance(payload, list) else []
 
 
 def add_job_note(job_dir: Path, text: str) -> None:
-    """Append one plain-language note to the job (listed on the job page).
-
-    Args:
-        job_dir: Job working directory.
-        text: The note.
-    """
+    """Append one plain-language note to the job."""
     notes = read_job_notes(job_dir)
     notes.append(text)
-    job_dir.mkdir(parents=True, exist_ok=True)
-    (job_dir / JOB_NOTES_FILENAME).write_text(
-        json.dumps(notes, indent=2), encoding="utf-8"
-    )
+    write_json(Path(job_dir) / JOB_NOTES_FILENAME, notes)
 
 
 def overlay_skip_note(step: CommandStep) -> str:
-    """Plain note for a check clip that could not be made.
-
-    Args:
-        step: The overlay step (name ``overlay video <camera> <block>[ (end)]``).
-
-    Returns:
-        A sentence naming the video and block.
-    """
+    """Plain note for a check clip that could not be made."""
     parts = step.name.split(" ", 3)
     block = parts[3] if len(parts) > 3 else step.name
     if block.endswith(" (end)"):
@@ -1497,40 +1127,31 @@ def overlay_skip_note(step: CommandStep) -> str:
 
 
 def job_config_to_dict(config: PortalJobConfig) -> dict[str, Any]:
-    """Convert a job config to a JSON-safe dictionary.
-
-    Args:
-        config: Portal job configuration.
-
-    Returns:
-        JSON-safe dictionary.
-    """
+    """Convert a ``PortalJobConfig`` to a JSON-safe dictionary."""
     payload = asdict(config)
     for key in ("video_a", "video_b", "job_dir", "output_root", "session_config_path"):
-        payload[key] = str(payload[key])
+        payload[key] = str(payload[key]) if payload[key] is not None else None
     return payload
 
 
-def run_command_step(step: CommandStep, cwd: Path, log_path: Path) -> None:
-    """Run one command step and append output to the job log.
+# ---- Step execution, zipping, and README ----------------------------------
 
-    Args:
-        step: Command step to run.
-        cwd: Working directory.
-        log_path: Log file path.
-    """
+
+def run_command_step(step: CommandStep, cwd: Path, log_path: Path) -> None:
+    """Run one subprocess step, append to ``log_path``, and record its timing."""
     from portal import run_log
 
     started = run_log.now()
     ok = False
+    run_env = {**os.environ, **step.env} if step.env else None
     try:
         with log_path.open("a", encoding="utf-8") as log_file:
-            log_file.write(f"\n\n== {step.name} ==\n")
-            log_file.write(" ".join(step.argv) + "\n")
+            log_file.write(f"\n\n== {step.name} ==\n{' '.join(step.argv)}\n")
             log_file.flush()
             subprocess.run(
                 step.argv,
                 cwd=cwd,
+                env=run_env,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 check=True,
@@ -1543,32 +1164,6 @@ def run_command_step(step: CommandStep, cwd: Path, log_path: Path) -> None:
         )
 
 
-def build_session_report_step(config: PortalJobConfig) -> CommandStep:
-    """Build the step that writes the session table, report, and study table.
-
-    Runs after every camera's chain: it reads all cameras' metric summaries
-    and rebuilds ``all_sessions_metrics.csv`` across every processed session.
-
-    Args:
-        config: Portal job configuration.
-
-    Returns:
-        The session report command.
-    """
-    return CommandStep(
-        name="session report",
-        argv=[
-            sys.executable,
-            "-m",
-            "video_analysis.session_report",
-            "--session-dir",
-            str(config.session_output_dir),
-            "--all-sessions-root",
-            str(config.output_root),
-        ],
-    )
-
-
 def run_steps(
     steps: Sequence[CommandStep],
     cwd: Path,
@@ -1577,37 +1172,14 @@ def run_steps(
     parallel_cameras: bool = False,
     on_optional_failure: Any = None,
 ) -> None:
-    """Run command steps, optionally one thread per camera.
-
-    Steps of one camera always run in order. With ``parallel_cameras`` the
-    cameras' chains run concurrently; each writes its own log section, which
-    is appended to ``log_path`` (camera A first) when the chains finish, so the
-    job log stays readable.
-
-    Args:
-        steps: Steps to run (``camera_id`` groups them).
-        cwd: Working directory for the subprocesses.
-        log_path: Job log.
-        on_start: Optional callback ``(step_number, total, step)`` called as
-            each step starts.
-        parallel_cameras: Run different cameras' chains concurrently.
-        on_optional_failure: Optional callback ``(step, error)`` called when
-            an ``optional`` step fails; the chain then continues.
-
-    Raises:
-        subprocess.CalledProcessError: The first failing required step (after
-            every chain has stopped). The error carries the step's name as
-            ``portal_step_name``.
-    """
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
+    """Run command steps, optionally one thread per camera with fail-fast and per-GPU locks."""
     groups: dict[str | None, list[CommandStep]] = {}
     for step in steps:
         groups.setdefault(step.camera_id, []).append(step)
     total = len(steps)
     started = 0
     lock = threading.Lock()
+    cancel_event = threading.Event()
 
     def notify(step: CommandStep) -> None:
         nonlocal started
@@ -1629,6 +1201,7 @@ def run_steps(
                     error.portal_step_name = step.name  # type: ignore[attr-defined]
                 except AttributeError:
                     pass
+            cancel_event.set()
             raise
 
     if not parallel_cameras or len(groups) <= 1:
@@ -1641,28 +1214,35 @@ def run_steps(
         key: log_path.with_name(f"{log_path.stem}.{key or 'session'}{log_path.suffix}")
         for key in groups
     }
+    gpu_locks: dict[str, threading.Lock] = {}
 
-    gpu_lock = threading.Lock()
+    def get_gpu_lock(device: str | None) -> threading.Lock:
+        with lock:
+            return gpu_locks.setdefault(device or "default", threading.Lock())
 
     def run_chain(key: str | None) -> None:
         for step in groups[key]:
-            notify(step)
+            if cancel_event.is_set():
+                return
             if step.gpu_heavy:
-                with gpu_lock:
+                with get_gpu_lock(step.device):
+                    if cancel_event.is_set():
+                        return
+                    notify(step)
                     run_one(step, part_logs[key])
             else:
+                notify(step)
                 run_one(step, part_logs[key])
 
     errors: list[BaseException] = []
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        futures = [pool.submit(run_chain, key) for key in groups]
-        for future in futures:
+        for future in [pool.submit(run_chain, key) for key in groups]:
             try:
                 future.result()
-            except BaseException as error:  # noqa: BLE001 - re-raised below
+            except BaseException as error:  # noqa: BLE001
                 errors.append(error)
     with log_path.open("a", encoding="utf-8") as log_file:
-        for key, part in part_logs.items():
+        for part in part_logs.values():
             if part.exists():
                 log_file.write(part.read_text(encoding="utf-8", errors="replace"))
                 part.unlink()
@@ -1670,472 +1250,257 @@ def run_steps(
         raise errors[0]
 
 
-RESULT_ZIP_EXCLUDED_DIRS = frozenset({"frames", "intermediate"})
-
-
 def make_result_zip(
     session_output_dir: Path,
     zip_path: Path,
     extra_files: Iterable[tuple[Path, Path]] | None = None,
 ) -> None:
-    """Create a zip archive of the session outputs.
-
-    Skips intermediate artifacts the colleague never opens: extracted
-    JPEG frames under any ``frames/`` directory and the raw inference
-    JSON under any ``intermediate/`` directory. These can be hundreds
-    of MB at 5 fps over a 10-minute block; the per-frame information
-    is already encoded in the CSVs that *are* included.
-
-    Args:
-        session_output_dir: Directory to package.
-        zip_path: Destination archive path.
-        extra_files: Optional ``(source_path, archive_path)`` metadata files to include.
-    """
+    """Zip session outputs (excluding ``frames/`` & ``intermediate/``), storing already-compressed media."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     if zip_path.exists():
         zip_path.unlink()
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+
+        def _write(src: Path, arc: Path) -> None:
+            comp = (
+                zipfile.ZIP_STORED
+                if src.suffix.lower() in STORED_ZIP_SUFFIXES
+                else zipfile.ZIP_DEFLATED
+            )
+            zf.write(src, arc, compress_type=comp)
+
         for path in session_output_dir.rglob("*"):
             if not path.is_file():
                 continue
-            rel = path.relative_to(session_output_dir)
-            if any(part in RESULT_ZIP_EXCLUDED_DIRS for part in rel.parts):
+            if any(
+                part in RESULT_ZIP_EXCLUDED_DIRS
+                for part in path.relative_to(session_output_dir).parts
+            ):
                 continue
-            zf.write(path, path.relative_to(session_output_dir.parent))
-        for source_path, archive_path in extra_files or []:
-            if source_path.exists():
-                zf.write(source_path, archive_path)
+            _write(path, path.relative_to(session_output_dir.parent))
+        for src, arc in extra_files or []:
+            if src.exists():
+                _write(src, arc)
 
 
 def bundle_result_zip(job_dir: Path, session_id: str, session_output_dir: Path) -> Path:
-    """Build ``<job>/<session>_results.zip``: outputs, README and job metadata.
-
-    Args:
-        job_dir: Portal job folder (holds README.md, job.log and metadata).
-        session_id: Session ID.
-        session_output_dir: The session's output folder.
-
-    Returns:
-        The zip path.
-    """
+    """Build ``<job>/<session>_results.zip`` with outputs, README, and provenance metadata."""
     job_dir = Path(job_dir)
     zip_path = job_dir / f"{session_id}_results.zip"
-    metadata_root = Path(session_id) / "portal_metadata"
-    make_result_zip(
-        Path(session_output_dir),
-        zip_path,
-        extra_files=[
-            (job_dir / "README.md", Path(session_id) / "README.md"),
-            (
-                job_dir / "submission_metadata.json",
-                metadata_root / "submission_metadata.json",
-            ),
-            (job_dir / "job_config.json", metadata_root / "job_config.json"),
-            (
-                job_dir / "rapid_compression_summary.json",
-                metadata_root / "rapid_compression_summary.json",
-            ),
-            (job_dir / "job.log", metadata_root / "job.log"),
-        ],
-    )
+    meta_root = Path(session_id) / "portal_metadata"
+    extras = [(job_dir / "README.md", Path(session_id) / "README.md")] + [
+        (job_dir / name, meta_root / name)
+        for name in (
+            "submission_metadata.json",
+            "job_config.json",
+            "rapid_compression_summary.json",
+            "job.log",
+        )
+    ]
+    make_result_zip(Path(session_output_dir), zip_path, extra_files=extras)
     return zip_path
 
 
 def result_zip_path(job_dir: Path) -> Path | None:
-    """Find a job's results zip where the job folder is now.
-
-    ``status.json`` stores the zip's absolute path when the job finishes, but
-    that path goes stale when the data folder moves. The zip is always built
-    inside the job folder (``bundle_result_zip``), so only that folder is
-    searched: first the stored file name, then ``<session_id>_results.zip``.
-    A stored path outside the job folder is never returned.
-
-    Args:
-        job_dir: Portal job folder.
-
-    Returns:
-        The zip inside ``job_dir``, or None when there is none.
-    """
+    """Locate a job's results zip strictly inside ``job_dir``."""
     job_dir = Path(job_dir)
     names: list[str] = []
     stored = read_status(job_dir).get("result_zip")
     if stored:
-        # Stored on Windows or POSIX; take the file name either way.
         names.append(str(stored).replace("\\", "/").rsplit("/", 1)[-1])
-    try:
-        config = json.loads((job_dir / "job_config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        config = {}
-    session_id = config.get("session_id") if isinstance(config, dict) else None
-    if session_id:
-        names.append(f"{session_id}_results.zip")
+    sid = job_session_id(job_dir)
+    if sid:
+        names.append(f"{sid}_results.zip")
     for name in names:
-        if not name.endswith(".zip") or name in ("", ".", ".."):
-            continue
-        candidate = job_dir / name
-        if candidate.is_file():
-            return candidate
+        if name.endswith(".zip") and name not in ("", ".", ".."):
+            candidate = job_dir / name
+            if candidate.is_file():
+                return candidate
     return None
 
 
 def build_results_readme(config: PortalJobConfig) -> str:
-    """Build the README.md that ships at the top of the results zip.
-
-    The README documents every file in the archive, its schema, units, and
-    how to load it, written so that both a non-technical colleague and an
-    LLM/analyst can act on it without reading the pipeline source.
-
-    Args:
-        config: Portal job configuration for the completed session.
-
-    Returns:
-        Markdown text for ``<session_id>/README.md``.
-    """
-    camera_ids = active_camera_ids(config)
-    tree_lines = []
-    block_lines = []
-    for camera_id in camera_ids:
-        block_names = ", ".join(
-            block.name for block in blocks_for_camera(config, camera_id)
-        )
-        tree_lines.append(
-            f"  {camera_id + '/':<25}<- pose, tracks, metrics, figures, overlays"
-        )
-        block_lines.append(f"- `{camera_id}/` analysis blocks: {block_names}")
-    camera_tree = "\n".join(tree_lines)
-    camera_blocks_md = "\n".join(block_lines)
+    """Build the ``README.md`` shipped at the top of the results zip."""
+    cams = active_camera_ids(config)
+    cam_tree = "\n".join(
+        f"  {c + '/':<25}<- pose, tracks, metrics, figures, overlays" for c in cams
+    )
+    cam_blocks = "\n".join(
+        f"- `{c}/` analysis blocks: {', '.join(b.name for b in blocks_for_camera(config, c))}"
+        for c in cams
+    )
     fps = config.frame_rate
-
+    ov = int(config.overlay_seconds)
     return f"""# {config.session_id} — parent-child interaction analysis
 
-This archive holds automated 2D pose tracking and interaction metrics for one
-recording session. A person-detection + pose model (`{config.model_path}`) ran
-on each video frame, a multi-object tracker linked detections across frames,
-and you labeled which tracked person is the **parent** on a handful of anchor
-frames. Everything here derives from that.
-
-Generated by the Video Processing Portal. Session id: `{config.session_id}`.
-Frame sampling rate: **{fps} fps** (one row per tracked person per sampled
-frame).
-
-## How to read this archive
+Automated 2D pose tracking and interaction metrics (`{config.model_path}`, **{fps} fps**) using your anchor labels.
 
 ```
 {config.session_id}/
   README.md                <- this file
-  report.html              <- START HERE: one-page summary (open in a browser)
-  session_metrics.csv      <- all headline numbers, one row per camera x block
-  task_metrics.csv         <- the same, one row per camera x task (parts rejoined)
+  report.html              <- START HERE (open in a browser)
+  session_metrics.csv      <- headline numbers per camera x block
+  task_metrics.csv         <- same, per camera x task (split parts rejoined)
   session_summary.json     <- run-level config + validation status
-{camera_tree}
-  portal_metadata/         <- provenance: what you submitted + the run log
+{cam_tree}
+  portal_metadata/         <- submission_metadata.json, job_config.json, job.log
 ```
 
-Each `camera_*/` folder is one camera angle and is self-contained:
-
-{camera_blocks_md}
-
-## Start here
-
-Open **`report.html`** in a browser. It shows, for every camera and block,
-how much of the block had both people tracked, the headline numbers, and
-links to the overlay clips and figures.
-
-**`session_metrics.csv`** holds the same numbers as a table (one row per
-camera and block) for stats software. **`task_metrics.csv`** has one row per
-camera and task: when extra-person windows split a task into `_part1`,
-`_part2`, ..., the parts are rejoined by pooling their frames (distance, gaze)
-and their 20-second windows (movement synchrony). The portal also keeps a combined table
-for every processed session; download it from the portal's home page
-("Download all sessions table").
-
-Key columns:
-
-| column | meaning |
-|---|---|
-| `block_start_s`, `block_end_s`, `block_frames` | The block on this camera's own clock, and how many frames it spans. |
-| `frames_with_parent`, `frames_with_child`, `frames_with_both` | Frames in the block where each person (or both) was tracked. |
-| `coverage_both` | `frames_with_both / block_frames`. All dyad metrics use only those frames. |
-| `low_coverage` | `True` if `coverage_both` is below 0.5. Treat that block's metrics with care and check the overlay clips. |
-| `proximity_*`, `xcorr_*`, `lag_*` | Pose metrics (see `pose_metrics_summary.json` below). |
-| `gaze_*` | Gaze metrics per block, when gaze analysis was requested. |
-| `tracking_*` | Whole-camera tracking stats from `two_person_summary.json`. |
+{cam_blocks}
 
 ## Which files to analyze
 
-Use the **`*_smooth.csv`** files. They are the final, analysis-ready outputs.
-The other CSVs are earlier stages kept for transparency and debugging:
+Use **`*_smooth.csv`** (canonical IDs after stage 2: **`0 = parent`**, **`1 = child`**; `interpolated = True` flags gap-filled or low-confidence-infilled rows).
 
-| Stage | tracks file | pose file | What it is |
+| Stage | tracks | pose | notes |
 |---|---|---|---|
-| 1. raw | `tracks_2d.csv` | `pose_3d.csv` | Every detection from every tracked person, before role assignment. |
-| 2. filtered | `tracks_2d_filtered.csv` | `pose_3d_filtered.csv` | The parent and the child, identified across the whole recording using your anchor labels. |
-| 2b. refined | | `pose_3d_refined.csv` | Same people, keypoints re-estimated by a stronger pose model (ViTPose-Large) for steadier joints. Present for new jobs. |
-| 3. interpolated | `tracks_2d_interpolated.csv` | `pose_3d_interpolated.csv` | Short detection gaps (1 s or less, inside one block) linearly filled so boxes/joints do not flicker. Longer gaps are left completely empty. Only real video frame times are filled. Filled rows are flagged in the `interpolated` column. |
-| 4. smooth | `tracks_2d_smooth.csv` | `pose_3d_smooth.csv` | Stage 3 + temporal EMA smoothing. **Use these.** |
-
-After stage 2, `track_id` is canonical: **`0` = parent, `1` = child**
-(`track_label` column says so explicitly).
-
-From stage 3 on, the `interpolated` column is `True` for any row whose
-position was filled (gap-bridged or low-confidence-infilled) rather than
-directly observed — useful if you want to analyze only observed frames.
+| 1. raw | `tracks_2d.csv` | `pose_3d.csv` | All detections before role assignment. |
+| 2. filtered | `tracks_2d_filtered.csv` | `pose_3d_filtered.csv` | Parent (`0`) and child (`1`) via anchor labels. |
+| 2b. refined | | `pose_3d_refined.csv` | ViTPose-Large refined keypoints. |
+| 3. interpolated | `tracks_2d_interpolated.csv` | `pose_3d_interpolated.csv` | Short gaps (<=1 s) filled on real video frame times; `interpolated` flagged. |
+| 4. smooth | `tracks_2d_smooth.csv` | `pose_3d_smooth.csv` | Temporal EMA smoothing. **Use these.** |
 
 ## File schemas
 
-### `tracks_2d*.csv` — one row per person per frame (bounding boxes)
+- **`tracks_2d*.csv`**: `frame_idx`, `timestamp_s`, `track_id` (`0 = parent`, `1 = child`), `track_label`, `bbox_x1..y2` (image pixels, top-left origin), `track_confidence`, `interpolated`.
+- **`pose_3d*.csv`**: `frame_idx`, `timestamp_s`, `track_id`, `track_label`, `keypoint_name` (`kp_000`..`kp_016`), `x_m,y_m` (**image pixels, not meters**), `z_m` (always `0`, 2D placeholder), `keypoint_confidence`, `interpolated`.
+  COCO-17: `00 nose, 01-02 eyes, 03-04 ears, 05-06 shoulders, 07-08 elbows, 09-10 wrists, 11-12 hips, 13-14 knees, 15-16 ankles`.
+- **`pose_metrics_proximity.csv`**: `frame_idx`, `timestamp_s`, `torso_distance_px` (image pixels; compare within a session), `block`.
+- **`pose_metrics_sync.csv`**: 20 s windows (`segment_id`, `window_start_s`, `window_end_s`, `sync_r`, `block`); compare against `sync_chance_mean` in `pose_metrics_summary.json`.
+- **`pose_metrics_xcorr.csv`**: superseded 5 s windows (`peak_xcorr`, `peak_lag_s`: **Positive = child follows parent**; negative = child leads).
+- **Figures & overlays**: `pose_proximity.png/.svg`, `pose_synchrony.png/.svg`, `overlay_<block>.mp4` (+ `_end.mp4` for blocks >{ov} s; `interpolated` joints drawn muted).
+- **Gaze (when requested)**: PaGE outputs `gaze_heatmap.csv` (`gaze_peak_x/y`, `inout_score`), `gaze_metrics_categories.csv` (`mutual_gaze`, `parent_watching`, `child_watching`, `both_watching`, `joint_attention`, `independent`, `unknown`), and `gaze_metrics_summary.json` (`<cat>_pct`, `<cat>_chance_pct`, `convergence_mean`, `convergence_chance`).
 
-| column | type | meaning |
-|---|---|---|
-| `frame_idx` | int | Frame index on the {fps} fps sampling grid. |
-| `timestamp_s` | float | Time in seconds from the start of the video. |
-| `track_id` | int | Person id. After filtering: 0 = parent, 1 = child. |
-| `track_label` | str | `parent` or `child` (or `unknown` before filtering). |
-| `bbox_x1,bbox_y1,bbox_x2,bbox_y2` | float | Bounding box corners in **image pixels** (top-left origin). |
-| `track_confidence` | float | Detection confidence, 0–1. |
-| `interpolated` | bool | `True` if this row was gap-filled rather than observed (stage 3+ only). |
-
-### `pose_3d*.csv` — one row per person per keypoint per frame
-
-| column | type | meaning |
-|---|---|---|
-| `frame_idx`, `timestamp_s`, `track_id`, `track_label` | | Same as above. |
-| `keypoint_name` | str | `kp_000`…`kp_016`, the 17 COCO body keypoints (see below). |
-| `x_m,y_m` | float | Keypoint position in **image pixels** (top-left origin). The `_m` suffix is a naming artifact; these are 2D pixel coordinates, not meters. |
-| `z_m` | float | Always `0`. The pose model is 2D; this is a placeholder column for pipeline compatibility, not a depth estimate. |
-| `keypoint_confidence` | float | Per-keypoint confidence, 0–1. Low-confidence joints are less reliable. |
-| `interpolated` | bool | `True` if this keypoint was gap-filled or low-confidence-infilled rather than observed (stage 3+ only). |
-
-COCO-17 keypoint order (`kp_000`→nose, increasing index):
-
-```
-00 nose          01 left_eye      02 right_eye     03 left_ear      04 right_ear
-05 left_shoulder 06 right_shoulder 07 left_elbow    08 right_elbow   09 left_wrist
-10 right_wrist   11 left_hip      12 right_hip     13 left_knee     14 right_knee
-15 left_ankle    16 right_ankle
-```
-
-### `pose_metrics_proximity.csv` — parent-child closeness over time
-
-| column | type | meaning |
-|---|---|---|
-| `frame_idx`, `timestamp_s` | | Frame timing. |
-| `torso_distance_px` | float | Distance between the parent and child torso centroids, in **image pixels**. Smaller = closer. Pixel scale is camera-dependent; compare within a session, not across cameras. |
-| `block` | str | Which analysis block this frame belongs to. |
-
-### `pose_metrics_sync.csv` — movement synchrony (per 20 s window)
-
-| column | type | meaning |
-|---|---|---|
-| `segment_id` | int | Which unbroken stretch of the block (both people tracked, no gap) the window comes from. |
-| `window_start_s,window_end_s` | float | The 20 s window analyzed. |
-| `sync_r` | float | Correlation between the parent's and the child's whole-body movement in that window, -1 to 1. Compare with the block's chance level (`sync_chance_mean` in the summary). |
-| `block` | str | Analysis block. |
-
-### `pose_metrics_xcorr.csv` — superseded torso-speed synchrony (per 5 s window)
-
-| column | type | meaning |
-|---|---|---|
-| `segment_id` | int | Which unbroken stretch of the block (both people tracked, no gap) the window comes from. Windows never cross a gap. |
-| `window_start_s,window_end_s` | float | The 5 s window analyzed. |
-| `peak_xcorr` | float | Peak cross-correlation of parent vs child movement in that window, 0…1 (negative values are shown as 0). Higher = more synchronized motion. |
-| `peak_lag_s` | float | Lag at the peak, in seconds. **Positive = child follows parent**; negative = child leads. |
-| `block` | str | Analysis block. |
-
-### `pose_metrics_summary.json` — per-block roll-up
-
-A list of objects, one per block, with `proximity_mean/std/median/n_frames`
-and `sync_mean/std`, `sync_n_windows`, `sync_chance_mean`, `sync_minus_chance`
-(movement synchrony; only the part above chance reflects the interaction),
-the superseded `xcorr_*` / `lag_*` columns, plus the tracking coverage columns
-described under "Start here". A piece too short for its own chance level
-has none here; its task still has one (`task_metrics.csv`, computed over all
-pieces of the task, in `pose_metrics_task_sync_chance.csv`).
-
-### Figures and video
-
-- `pose_proximity.png` / `.svg` — torso distance over time and per-block comparison.
-- `pose_synchrony.png` / `.svg` — movement synchrony per block against its chance level, and every 20 s window over time.
-- `overlay_<block>.mp4` and `overlay_<block>_end.mp4` — ~{int(config.overlay_seconds)} s clips of the **start** and **end** of each block, with boxes and skeletons drawn, to eyeball tracking quality at both ends. (A block shorter than ~{int(config.overlay_seconds)} s yields a single full-block `overlay_<block>.mp4`.) Every keypoint is drawn; keypoints that were gap-filled or low-confidence-infilled (`interpolated = True`) are shown muted (hollow dot, thin dimmed bone) so you can tell them from directly observed joints.
-- SVGs are editable vector versions of the PNGs.
-
-### Gaze (when requested)
-
-A gaze model (PaGE) estimates, for each person in each frame, the point in the
-image they are looking at (`gaze_heatmap.csv`: `gaze_peak_x/y` as fractions of
-image width/height; `inout_score` = probability the target is inside the
-image). Each frame is then given one category (`gaze_metrics_categories.csv`):
-
-| category | rule |
-|---|---|
-| `mutual_gaze` | each person's gaze lands on the other's face |
-| `parent_watching` / `child_watching` | one person's gaze lands on the other (face or body); the other's does not land back |
-| `both_watching` | each looks at the other, not face to face |
-| `joint_attention` | both look at something in view (not each other), gaze points within 1.5 head-heights |
-| `independent` | both look at different things in view |
-| `unknown` | someone's gaze is out of view, or a box is missing |
-
-One-frame flickers are absorbed into the surrounding category.
-`gaze_metrics_summary.json` gives each category's share per block
-(`<category>_pct`, summing to 100) and its **chance level**
-(`<category>_chance_pct`): the share with the child's gaze shifted 60 s in time,
-which keeps seating positions but breaks the moment-to-moment pairing. Treat a
-category as meaningful only when it clearly exceeds its chance level.
-`convergence_mean` is the overlap of the two people's gaze maps (0 = disjoint,
-1 = identical), with `convergence_chance` computed the same way.
-
-Gaze estimates have not been validated against human coding on this lab's
-videos; a blind visual comparison of two models on 50 random frames was used
-to choose PaGE.
-
-### `session_summary.json` and `portal_metadata/`
-
-`session_summary.json` records the run configuration and a per-block validity
-flag. Each camera folder also has `two_person_summary.json` (how many frames
-contain the parent, the child, or both) and `keypoint_refinement_summary.json`
-(share of person-frames whose keypoints were refined). `portal_metadata/` holds `submission_metadata.json` (exactly what was
-submitted: blocks, exclusion windows), `job_config.json`, and `job.log` (the
-full processing log) for provenance.
-
-## Loading the data (Python)
+## Loading in Python
 
 ```python
 import pandas as pd
 
-cam = "{camera_ids[0]}"  # one of: {", ".join(camera_ids)}
+cam = "{cams[0]}"  # one of: {", ".join(cams)}
 pose = pd.read_csv(f"{config.session_id}/{{cam}}/pose_3d_smooth.csv")
 tracks = pd.read_csv(f"{config.session_id}/{{cam}}/tracks_2d_smooth.csv")
 prox = pd.read_csv(f"{config.session_id}/{{cam}}/pose_metrics_proximity.csv")
-
-parent = pose[pose.track_label == "parent"]          # track_id 0
-child = pose[pose.track_label == "child"]            # track_id 1
-nose_parent = parent[parent.keypoint_name == "kp_000"]   # nose over time
-
-# Mean torso distance in the free_play block:
-prox[prox.block == "free_play"]["torso_distance_px"].mean()
+parent = pose[pose.track_label == "parent"]  # track_id 0
+nose = parent[parent.keypoint_name == "kp_000"]
 ```
 
-## Notes and caveats
+## Notes
 
-- Coordinates use an **image / top-left origin**: x grows right, y grows down.
-- Metrics are computed **only inside the analysis blocks** you defined; time
-  outside those blocks (and any extra-person exclusion windows) is not analyzed.
-- Pixel-based distances depend on camera placement and zoom; interpret them
-  within a session, not as absolute physical distance.
-- Interpolation fills only short gaps and only when the tracker keeps the same
-  id across the gap; longer drop-outs remain empty rather than invented.
+- Top-left pixel origin (`x` right, `y` down); metrics cover only the submitted analysis blocks (excluding extra-person windows).
+- Compare pixel distances within a session, not across cameras. Long drop-outs stay empty rather than invented.
 """
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def _iter_existing_artifacts(paths: Iterable[Path]) -> list[str]:
-    return [str(path) for path in paths if path.exists()]
-
-
-PORTAL_ANCHOR_FRAMES_PER_CAMERA = 10
+# ---- Anchor extraction & Phase 1 / Phase 2 runners ------------------------
 
 
 def extract_job_anchor_frames(
-    config: PortalJobConfig,
-    n_anchors: int = PORTAL_ANCHOR_FRAMES_PER_CAMERA,
+    config: PortalJobConfig, n_anchors: int = PORTAL_ANCHOR_FRAMES_PER_CAMERA
 ) -> dict[str, Any]:
-    """Render annotation anchor frames for every active camera.
-
-    For each active camera, picks N evenly time-spaced frames from the
-    tracked output, renders each one with bbox overlays, and writes them
-    under ``<job_dir>/anchors/<camera_id>/`` along with a ``manifest.json``
-    the portal UI consumes.
-
-    Returns:
-        Per-camera summary ``{camera_id: {"count": int, "dir": str}}``.
-    """
+    """Render annotation anchor frames for every active camera."""
     from video_analysis.anchor_frames import extract_anchor_frames
 
     anchors_root = config.job_dir / "anchors"
     anchors_root.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = os.environ.get("PORTAL_FFMPEG_BIN", "ffmpeg")
     summary: dict[str, Any] = {}
-    for camera_id in active_camera_ids(config):
-        tracks_csv = config.session_output_dir / camera_id / "tracks_2d.csv"
+    for cid in active_camera_ids(config):
+        tracks_csv = config.session_output_dir / cid / "tracks_2d.csv"
         if not tracks_csv.exists():
-            summary[camera_id] = {"count": 0, "error": "tracks_2d.csv missing"}
+            summary[cid] = {"count": 0, "error": "tracks_2d.csv missing"}
             continue
-        source_video = config.video_a if camera_id == "camera_a" else config.video_b
+        source_video = config.video_a if cid == "camera_a" else config.video_b
         if source_video is None:
-            summary[camera_id] = {"count": 0, "error": "source video missing"}
+            summary[cid] = {"count": 0, "error": "source video missing"}
             continue
-        out_dir = anchors_root / camera_id
+        out_dir = anchors_root / cid
         metadata = extract_anchor_frames(
             tracks_csv=tracks_csv,
             source_video=Path(source_video),
             output_dir=out_dir,
             n_anchors=n_anchors,
+            ffmpeg_bin=ffmpeg_bin,
             blocks=[
-                (block.name, block.start_s, block.end_s)
-                for block in blocks_for_camera(config, camera_id)
+                (b.name, b.start_s, b.end_s) for b in blocks_for_camera(config, cid)
             ],
         )
-        summary[camera_id] = {
-            "count": len(metadata),
-            "dir": str(out_dir),
-        }
+        summary[cid] = {"count": len(metadata), "dir": str(out_dir)}
     return summary
 
 
-def resolve_anchors_json_paths(
-    config: PortalJobConfig,
-) -> dict[str, Path]:
-    """Map each active camera to its anchors.json file under the job dir.
+def resolve_anchors_json_paths(config: PortalJobConfig) -> dict[str, Path]:
+    """Map each active camera to its submitted ``anchors.json`` when present."""
+    return {
+        cid: p
+        for cid in active_camera_ids(config)
+        if (p := config.job_dir / "anchors" / cid / "anchors.json").exists()
+    }
 
-    The file is the user-submitted annotation set converted into the
-    schema ``video-filter-tracks --anchors-json`` reads.
-    """
-    paths: dict[str, Path] = {}
-    for camera_id in active_camera_ids(config):
-        candidate = config.job_dir / "anchors" / camera_id / "anchors.json"
-        if candidate.exists():
-            paths[camera_id] = candidate
-    return paths
+
+def _handle_job_failure(
+    config: PortalJobConfig,
+    current_step: str | None,
+    error: BaseException,
+    phase: int,
+    log_path: Path,
+) -> None:
+    write_status(
+        config.job_dir,
+        failed_status(
+            failing_step_name(error, current_step),
+            error,
+            phase=phase,
+            log_path=str(log_path),
+        ),
+    )
+    from portal import run_log
+
+    run_log.write_run_record(config, "failed", error=error)
 
 
 def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
-    """Run a submitted portal job end to end.
+    """Run Phase 1 of a portal job: compress -> pose inference -> anchor extraction."""
+    from portal import run_log
 
-    Args:
-        config: Job configuration.
-        repo_root: Repository root used as subprocess working directory.
-    """
     log_path = config.job_dir / "job.log"
     compression_settings = CompressionSettings(
         ffmpeg_bin=os.environ.get("PORTAL_FFMPEG_BIN", "ffmpeg")
     )
+    compressed_dir = COMPRESSED_DIR / config.job_id
     current_step = "compression"
     try:
         write_status(config.job_dir, running_status(current_step))
-
-        compressed_dir = COMPRESSED_DIR / config.job_id
+        comp_started = run_log.now()
+        comp_ok = False
         compression_summaries = []
-        for camera_name, source_path in (
-            ("camera_a", config.video_a),
-            ("camera_b", config.video_b),
-        ):
-            if source_path is None:
-                continue
-            summary = compress_video_if_needed(
-                input_path=source_path,
-                output_path=compressed_dir / f"{camera_name}_rapid.mp4",
-                settings=compression_settings,
+        try:
+            for cam, src in (
+                ("camera_a", config.video_a),
+                ("camera_b", config.video_b),
+            ):
+                if src is None:
+                    continue
+                summary = compress_video_if_needed(
+                    src, compressed_dir / f"{cam}_rapid.mp4", compression_settings
+                )
+                compression_summaries.append(summary)
+                setattr(
+                    config,
+                    "video_a" if cam == "camera_a" else "video_b",
+                    Path(summary["output_path"]),
+                )
+            comp_ok = True
+        finally:
+            run_log.record_step(
+                config.job_dir,
+                "compression",
+                None,
+                comp_started,
+                run_log.now(),
+                comp_ok,
             )
-            compression_summaries.append(summary)
-            if camera_name == "camera_a":
-                config.video_a = Path(summary["output_path"])
-            else:
-                config.video_b = Path(summary["output_path"])
 
-        _write_json(
+        write_json(
             config.job_dir / "rapid_compression_summary.json",
             {
                 "config": asdict(compression_settings),
@@ -2144,41 +1509,74 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
             },
         )
         write_session_config(config)
-        _write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
+        write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
 
         steps = build_phase1_steps(config)
-        for step in steps:
-            current_step = step.name
-            write_status(config.job_dir, running_status(step.name, phase=1))
-            run_command_step(step, cwd=repo_root, log_path=log_path)
+        cameras_msg: dict[str, str] = {}
 
-        # Record the real frame size (uploads are often 960x540, not the
-        # 854x480 default); gaze head boxes are normalized by it.
+        def on_p1_start(_i: int, _n: int, step: CommandStep) -> None:
+            nonlocal current_step
+            current_step = step.name
+            if step.camera_id:
+                cameras_msg[step.camera_id] = describe_step(step.name)["message"]
+            write_status(
+                config.job_dir,
+                running_status(
+                    step.name,
+                    phase=1,
+                    cameras=dict(sorted(cameras_msg.items())) if step.camera_id else {},
+                ),
+            )
+
+        run_steps(
+            steps,
+            cwd=repo_root,
+            log_path=log_path,
+            on_start=on_p1_start,
+            parallel_cameras=config.parallel_cameras,
+        )
+
         from gaze_analysis.config import frame_image_size
 
         config.image_width, config.image_height = frame_image_size(
             config.session_output_dir / active_camera_ids(config)[0],
             (config.image_width, config.image_height),
         )
-        # Use the frame rate extraction actually achieved from here on.
         config.frame_rate = achieved_session_frame_rate(config)
         write_session_config(config)
-        _write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
+        write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
 
-        # After pose+tracking, extract anchor frames per camera and pause
-        # for the colleague to label which detection is the parent. Phase 2
-        # resumes via resume_portal_job_phase2 once annotations arrive.
         current_step = "extract anchors"
         write_status(config.job_dir, running_status(current_step, phase=1))
-        anchor_summary = extract_job_anchor_frames(config)
+        anc_started = run_log.now()
+        anc_ok = False
+        try:
+            anchor_summary = extract_job_anchor_frames(config)
+            anc_ok = True
+        finally:
+            run_log.record_step(
+                config.job_dir,
+                "extract anchors",
+                None,
+                anc_started,
+                run_log.now(),
+                anc_ok,
+            )
+
+        shutil.rmtree(compressed_dir, ignore_errors=True)
+
+        total_anchors = sum(int(v.get("count", 0)) for v in anchor_summary.values())
+        if total_anchors == 0:
+            raise ValueError(
+                "No frames with both the parent and child clearly visible were found "
+                "in the analysis blocks, so there are no frames to label. Check the "
+                "task times and submit the session again."
+            )
         write_status(
             config.job_dir,
             {
                 "state": "awaiting_annotation",
-                "message": (
-                    "Ready for you: mark which person is the parent in a few "
-                    "frames so processing can continue."
-                ),
+                "message": "Ready for you: mark which person is the parent in a few frames so processing can continue.",
                 "stage": "label_parent",
                 "current_step": "awaiting annotation",
                 "phase": 1,
@@ -2187,45 +1585,24 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
             },
         )
     except Exception as error:
-        write_status(
-            config.job_dir,
-            failed_status(
-                failing_step_name(error, current_step),
-                error,
-                phase=1,
-                log_path=str(log_path),
-            ),
-        )
-        from portal import run_log
-
-        run_log.write_run_record(config, "failed", error=error)
+        shutil.rmtree(compressed_dir, ignore_errors=True)
+        _handle_job_failure(config, current_step, error, phase=1, log_path=log_path)
         raise
 
 
 def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
-    """Continue a portal job after the colleague has submitted annotations.
-
-    Expects ``<job_dir>/anchors/<camera>/anchors.json`` to exist for every
-    active camera that should use anchor-based role assignment. Runs the
-    filter -> smooth -> metrics -> overlay chain, then bundles the result
-    zip.
-    """
-    import threading
-
+    """Run Phase 2 after annotations arrive: roles -> smooth -> metrics -> overlays -> report -> zip."""
     log_path = config.job_dir / "job.log"
     current_step = "phase 2 queued"
-    # Latest plain message per video, so both cameras show while they run
-    # side by side (on_start is called under run_steps' lock).
     cameras: dict[str, str] = {}
     notes_lock = threading.Lock()
     try:
-        # The config is rebuilt from the upload, so re-read the frame rate
-        # that frame extraction actually achieved in phase 1.
         config.frame_rate = achieved_session_frame_rate(config)
-        anchors_map = resolve_anchors_json_paths(config)
-        steps = build_phase2_steps(config, anchors_json_by_camera=anchors_map)
+        steps = build_phase2_steps(
+            config, anchors_json_by_camera=resolve_anchors_json_paths(config)
+        )
 
-        def on_start(index: int, total: int, step: CommandStep) -> None:
+        def on_start(_i: int, _n: int, step: CommandStep) -> None:
             nonlocal current_step
             current_step = step.name
             if step.camera_id:
@@ -2239,7 +1616,7 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
                 ),
             )
 
-        def on_optional_failure(step: CommandStep, error: BaseException) -> None:
+        def on_optional_failure(step: CommandStep, _error: BaseException) -> None:
             with notes_lock:
                 add_job_note(config.job_dir, overlay_skip_note(step))
 
@@ -2254,31 +1631,29 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
         report_step = build_session_report_step(config)
         on_start(len(steps) + 1, len(steps) + 1, report_step)
         run_command_step(report_step, cwd=repo_root, log_path=log_path)
+
         current_step = "results zip"
         write_status(config.job_dir, running_status(current_step, phase=2))
-
-        # Run record (timings, versions, outcome); written before the zip so
-        # the session's copy ships with the results.
         from portal import run_log
+        from portal.refresh import write_marker
 
         run_log.write_run_record(config, "complete")
-        readme_path = config.job_dir / "README.md"
-        readme_path.write_text(build_results_readme(config), encoding="utf-8")
+        atomic_write_text(config.job_dir / "README.md", build_results_readme(config))
         zip_path = bundle_result_zip(
             config.job_dir, config.session_id, config.session_output_dir
         )
-        from portal.refresh import write_marker
-
         write_marker(config.job_dir)
-        artifacts = _iter_existing_artifacts(
-            [
+        artifacts = [
+            str(p)
+            for p in (
                 zip_path,
                 config.job_dir / "job.log",
                 config.job_dir / "submission_metadata.json",
                 config.job_dir / "job_config.json",
                 config.job_dir / "rapid_compression_summary.json",
-            ]
-        )
+            )
+            if p.exists()
+        ]
         write_status(
             config.job_dir,
             {
@@ -2291,16 +1666,5 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
             },
         )
     except Exception as error:
-        write_status(
-            config.job_dir,
-            failed_status(
-                failing_step_name(error, current_step),
-                error,
-                phase=2,
-                log_path=str(log_path),
-            ),
-        )
-        from portal import run_log
-
-        run_log.write_run_record(config, "failed", error=error)
+        _handle_job_failure(config, current_step, error, phase=2, log_path=log_path)
         raise

@@ -1,509 +1,362 @@
-"""Tests for the per-session metrics table and HTML report."""
+"""Tests for the per-session metrics table, task aggregation, and HTML report."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
+import pytest
 
-from video_analysis.session_report import (
-    build_all_sessions_table,
-    collect_session_rows,
-    render_report_html,
-    write_session_outputs,
-)
+from tests.factories import make_report_camera
+from video_analysis import session_report as sr
 
 
-def _write_camera(session_dir: Path, camera_id: str, coverage: float) -> None:
-    cam = session_dir / camera_id
-    cam.mkdir(parents=True)
-    (cam / "pose_metrics_summary.json").write_text(
-        json.dumps(
-            [
-                {
-                    "block": "grocery",
-                    "block_start_s": 100.0,
-                    "block_end_s": 200.0,
-                    "block_frames": 601,
-                    "frames_with_both": int(601 * coverage),
-                    "coverage_both": coverage,
-                    "low_coverage": coverage < 0.5,
-                    "proximity_mean": 120.0,
-                    "xcorr_mean": 0.5,
-                }
-            ]
-        ),
-        encoding="utf-8",
+def _sync_block(**kw: Any) -> list[dict[str, Any]]:
+    base: dict[str, Any] = {
+        "block": "grocery",
+        "block_start_s": 100.0,
+        "block_end_s": 200.0,
+        "block_frames": 601,
+        "frames_with_both": 540,
+        "coverage_both": 0.9,
+        "low_coverage": False,
+        "proximity_mean": 120.0,
+        "xcorr_mean": 0.5,
+    }
+    return [{**base, **kw}]
+
+
+def _write_split_session(
+    session: Path,
+    *,
+    with_valid_and_clips: bool = False,
+    version: str | None = None,
+) -> Path:
+    specs = [
+        ("grocery_part1", 100.0, 150.0, 300, 150, 0.3, 0.05, 4, 50.0),
+        ("grocery_part2", 200.0, 260.0, 360, 300, 0.1, 0.01, 6, 100.0),
+        ("storybook", 400.0, 500.0, 600, 540, 0.5, 0.00, 10, 90.0),
+    ]
+    blocks, srows = [], []
+    for name, s, e, nf, nb, sync, ch, nw, vs in specs:
+        row: dict[str, Any] = {
+            "block": name,
+            "block_start_s": s,
+            "block_end_s": e,
+            "block_frames": nf,
+            "frames_with_both": nb,
+            "coverage_both": nb / nf,
+            "low_coverage": nb / nf < 0.5,
+            "sync_mean": sync,
+            "sync_chance_mean": ch,
+            "sync_minus_chance": sync - ch,
+            "sync_n_windows": nw,
+        }
+        if with_valid_and_clips:
+            row["valid_seconds_both"] = vs
+        if version is not None:
+            row["metrics_version"] = version
+        blocks.append(row)
+        srows += [{"block": name, "sync_r": sync, "segment_id": 0}] * nw
+
+    cam = make_report_camera(
+        session, "camera_a", 0.5, blocks=blocks, with_gaze=False, with_overlay=False
     )
-    (cam / "gaze_metrics_summary.json").write_text(
-        json.dumps([{"block": "grocery", "n_frames": 300, "mutual_gaze_pct": 2.0}]),
-        encoding="utf-8",
+    prox = {
+        "frame_idx": range(990),
+        "timestamp_s": range(990),
+        "torso_distance_px": [10.0] * 150 + [40.0] * 300 + [25.0] * 540,
+        "block": ["grocery_part1"] * 150
+        + ["grocery_part2"] * 300
+        + ["storybook"] * 540,
+    }
+    pd.DataFrame(prox).to_csv(cam / "pose_metrics_proximity.csv", index=False)
+    pd.DataFrame(srows).assign(window_start_s=0.0, window_end_s=20.0).to_csv(
+        cam / "pose_metrics_sync.csv", index=False
     )
-    (cam / "two_person_summary.json").write_text(
-        json.dumps({"anchors_used": 10, "share_with_both": 0.7}), encoding="utf-8"
-    )
-    (cam / "overlay_grocery.mp4").write_bytes(b"")
+    gaze = [
+        {
+            "block": "grocery_part1",
+            "n_frames": 100,
+            "mutual_gaze_pct": 10.0,
+            "mutual_gaze_chance_pct": 2.0,
+        },
+        {
+            "block": "grocery_part2",
+            "n_frames": 300,
+            "mutual_gaze_pct": 2.0,
+            "mutual_gaze_chance_pct": 2.0,
+        },
+        {
+            "block": "storybook",
+            "n_frames": 500,
+            "mutual_gaze_pct": 5.0,
+            "mutual_gaze_chance_pct": 1.0,
+        },
+    ]
+    (cam / "gaze_metrics_summary.json").write_text(json.dumps(gaze), "utf-8")
+    if with_valid_and_clips:
+        for n in ("grocery_part1", "grocery_part1_end", "storybook", "storybook_end"):
+            (cam / f"overlay_{n}.mp4").write_bytes(b"")
+    return cam
 
 
-def test_collect_session_rows_one_row_per_camera_and_block(tmp_path: Path) -> None:
-    session = tmp_path / "1010"
-    _write_camera(session, "camera_a", 0.9)
-    _write_camera(session, "camera_b", 0.2)
+# --- Session-level collection, outputs & HTML report ---
 
-    rows = collect_session_rows(session)
 
+def test_collect_session_rows_outputs_and_all_sessions(tmp_path: Path) -> None:
+    empty = sr.build_all_sessions_table(tmp_path)
+    assert isinstance(empty, pd.DataFrame) and empty.empty
+
+    s = tmp_path / "1010"
+    make_report_camera(s, "camera_a", 0.9)
+    make_report_camera(s, "camera_b", 0.2)
+    rows = sr.collect_session_rows(s)
     assert list(rows["camera_id"]) == ["camera_a", "camera_b"]
-    assert set(rows["session_id"]) == {"1010"}
-    assert list(rows["block"]) == ["grocery", "grocery"]
+    assert (
+        set(rows["session_id"]) == {"1010"} and list(rows["block"]) == ["grocery"] * 2
+    )
     assert list(rows["low_coverage"]) == [False, True]
     assert list(rows["gaze_mutual_gaze_pct"]) == [2.0, 2.0]
     assert list(rows["tracking_anchors_used"]) == [10, 10]
 
+    make_report_camera(tmp_path / "P003", "camera_a", 0.9, with_gaze=False)
+    ng = sr.collect_session_rows(tmp_path / "P003")
+    assert len(ng) == 1 and not any(c.startswith("gaze_") for c in ng.columns)
 
-def test_collect_session_rows_without_gaze(tmp_path: Path) -> None:
-    session = tmp_path / "P003"
-    _write_camera(session, "camera_a", 0.9)
-    (session / "camera_a" / "gaze_metrics_summary.json").unlink()
-
-    rows = collect_session_rows(session)
-
-    assert len(rows) == 1
-    assert not any(c.startswith("gaze_") for c in rows.columns)
-
-
-def test_write_session_outputs_and_all_sessions_table(tmp_path: Path) -> None:
+    make_report_camera(tmp_path / "1011", "camera_a", 0.8)
     for sid in ("1010", "1011"):
-        _write_camera(tmp_path / sid, "camera_a", 0.8)
-        write_session_outputs(tmp_path / sid)
-    (tmp_path / "portal_jobs").mkdir()  # not a session
-
-    assert (tmp_path / "1010" / "session_metrics.csv").exists()
-    assert (tmp_path / "1010" / "report.html").exists()
-    table = build_all_sessions_table(tmp_path)
-    assert sorted(table["session_id"]) == ["1010", "1011"]
-
-
-def test_report_flags_low_coverage_and_links_overlays(tmp_path: Path) -> None:
-    session = tmp_path / "1012"
-    _write_camera(session, "camera_a", 0.2)
-    html = render_report_html(session, collect_session_rows(session))
-
-    assert "1012" in html
-    assert "Low coverage" in html
-    assert 'href="camera_a/overlay_grocery.mp4"' in html
-
-
-def test_all_sessions_table_empty_when_no_sessions(tmp_path: Path) -> None:
-    table = build_all_sessions_table(tmp_path)
-    assert isinstance(table, pd.DataFrame)
-    assert table.empty
-
-
-def test_report_shows_body_synchrony_with_chance(tmp_path: Path) -> None:
-    """The synchrony column is the whole-body measure, shown with its chance level."""
-    session = tmp_path / "1012"
-    _write_camera(session, "camera_a", 0.9)
-    summary_path = session / "camera_a" / "pose_metrics_summary.json"
-    blocks = json.loads(summary_path.read_text(encoding="utf-8"))
-    blocks[0].update(
-        {
-            "sync_mean": 0.21,
-            "sync_chance_mean": 0.03,
-            "sync_minus_chance": 0.18,
-            "sync_n_windows": 10,
-        }
-    )
-    summary_path.write_text(json.dumps(blocks), encoding="utf-8")
-
-    html = render_report_html(session, collect_session_rows(session))
-
-    assert "0.21" in html and "(chance 0.03)" in html
-    assert "20-second" in html
-    assert "0.50" not in html  # the old torso cross-correlation is not shown
-
-
-# ---- Task-level table: parts rejoined (metrics-validity plan, phase 5) ----
-
-
-def _write_split_session(session: Path) -> None:
-    """camera_a: grocery split into two parts, storybook whole."""
-    cam = session / "camera_a"
-    cam.mkdir(parents=True)
-    blocks = [
-        ("grocery_part1", 100.0, 150.0, 300, 150, 0.3, 0.05, 4),
-        ("grocery_part2", 200.0, 260.0, 360, 300, 0.1, 0.01, 6),
-        ("storybook", 400.0, 500.0, 600, 540, 0.5, 0.00, 10),
+        sr.write_session_outputs(tmp_path / sid)
+    (tmp_path / "portal_jobs").mkdir()
+    assert (s / "session_metrics.csv").exists() and (s / "report.html").exists()
+    assert sorted(sr.build_all_sessions_table(tmp_path)["session_id"].unique()) == [
+        "1010",
+        "1011",
     ]
-    (cam / "pose_metrics_summary.json").write_text(
-        json.dumps(
-            [
-                {
-                    "block": name,
-                    "block_start_s": start,
-                    "block_end_s": end,
-                    "block_frames": frames,
-                    "frames_with_both": both,
-                    "coverage_both": both / frames,
-                    "low_coverage": both / frames < 0.5,
-                    "sync_mean": sync,
-                    "sync_chance_mean": chance,
-                    "sync_minus_chance": sync - chance,
-                    "sync_n_windows": n_win,
-                }
-                for name, start, end, frames, both, sync, chance, n_win in blocks
-            ]
-        ),
-        encoding="utf-8",
+
+
+def test_report_low_coverage_overlays_and_body_synchrony(tmp_path: Path) -> None:
+    s_low = tmp_path / "1012_low"
+    make_report_camera(s_low, "camera_a", 0.2)
+    h_low = sr.render_report_html(s_low, sr.collect_session_rows(s_low))
+    assert "1012_low" in h_low and "Low coverage" in h_low
+    assert 'href="camera_a/overlay_grocery.mp4"' in h_low
+
+    s_ok = tmp_path / "1012_ok"
+    b_ok = _sync_block(
+        sync_mean=0.21, sync_chance_mean=0.03, sync_minus_chance=0.18, sync_n_windows=10
     )
-    # Per-frame distances: part1 all 10 px (150 frames), part2 all 40 px (300).
-    prox = pd.DataFrame(
-        {
-            "frame_idx": range(450 + 540),
-            "timestamp_s": range(450 + 540),
-            "torso_distance_px": [10.0] * 150 + [40.0] * 300 + [25.0] * 540,
-            "block": ["grocery_part1"] * 150
-            + ["grocery_part2"] * 300
-            + ["storybook"] * 540,
-        }
-    )
-    prox.to_csv(cam / "pose_metrics_proximity.csv", index=False)
-    sync_rows = []
-    for name, *_rest, sync, _chance, n_win in blocks:
-        sync_rows += [{"block": name, "sync_r": sync, "segment_id": 0}] * n_win
-    pd.DataFrame(sync_rows).assign(window_start_s=0.0, window_end_s=20.0).to_csv(
-        cam / "pose_metrics_sync.csv", index=False
-    )
-    (cam / "gaze_metrics_summary.json").write_text(
-        json.dumps(
-            [
-                {
-                    "block": "grocery_part1",
-                    "n_frames": 100,
-                    "mutual_gaze_pct": 10.0,
-                    "mutual_gaze_chance_pct": 2.0,
-                },
-                {
-                    "block": "grocery_part2",
-                    "n_frames": 300,
-                    "mutual_gaze_pct": 2.0,
-                    "mutual_gaze_chance_pct": 2.0,
-                },
-                {
-                    "block": "storybook",
-                    "n_frames": 500,
-                    "mutual_gaze_pct": 5.0,
-                    "mutual_gaze_chance_pct": 1.0,
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
+    make_report_camera(s_ok, "camera_a", 0.9, blocks=b_ok)
+    h_ok = sr.render_report_html(s_ok, sr.collect_session_rows(s_ok))
+    assert "0.21" in h_ok and "(chance 0.03)" in h_ok
+    assert "20-second" in h_ok and "0.50" not in h_ok
+
+    s_few = tmp_path / "1019_few"
+    b_few = _sync_block(sync_mean=0.77, sync_chance_mean=0.01, sync_n_windows=1)
+    make_report_camera(s_few, "camera_a", 0.9, blocks=b_few)
+    h_few = sr.render_report_html(s_few, sr.collect_session_rows(s_few))
+    assert "0.77" not in h_few and "too few" in h_few
 
 
-def test_task_rows_rejoin_parts_by_pooling(tmp_path: Path) -> None:
-    from video_analysis.session_report import collect_task_rows
+# --- Task-level aggregation, study tables & metrics versioning ---
 
-    session = tmp_path / "1019"
-    _write_split_session(session)
 
-    tasks = collect_task_rows(session).set_index("task")
-
-    g = tasks.loc["grocery"]
-    assert g["n_parts"] == 2
-    assert g["parts"] == "grocery_part1;grocery_part2"
+def test_task_rows_rejoin_parts_by_pooling_and_body_scale(tmp_path: Path) -> None:
+    sess = tmp_path / "1019"
+    cam = _write_split_session(sess)
+    tasks = sr.collect_task_rows(sess).set_index("task")
+    g, s = tasks.loc["grocery"], tasks.loc["storybook"]
+    assert g["n_parts"] == 2 and g["parts"] == "grocery_part1;grocery_part2"
     assert g["duration_s"] == 110.0
-    assert g["frames_with_both"] == 450 and g["block_frames"] == 660
-    assert abs(g["coverage_both"] - 450 / 660) < 1e-9
-    # Pooled frames: (150*10 + 300*40) / 450 = 30; median of pooled frames = 40
-    # (averaging the two part medians would wrongly give 25).
-    assert abs(g["proximity_mean"] - 30.0) < 1e-9
-    assert g["proximity_median"] == 40.0
-    assert g["proximity_n_frames"] == 450
-    # Pooled windows: (4*0.3 + 6*0.1) / 10 = 0.18; chance weighted the same way.
-    assert abs(g["sync_mean"] - 0.18) < 1e-9
-    assert g["sync_n_windows"] == 10
-    assert abs(g["sync_chance_mean"] - (4 * 0.05 + 6 * 0.01) / 10) < 1e-9
-    assert abs(g["sync_minus_chance"] - (g["sync_mean"] - g["sync_chance_mean"])) < 1e-9
-    # Gaze shares weighted by gaze frames: (100*10 + 300*2) / 400 = 4.
-    assert abs(g["gaze_mutual_gaze_pct"] - 4.0) < 1e-9
-    assert abs(g["gaze_mutual_gaze_chance_pct"] - 2.0) < 1e-9
-    assert g["gaze_n_frames"] == 400
-
-    s = tasks.loc["storybook"]
+    assert (g["frames_with_both"], g["block_frames"]) == (450, 660)
+    assert g["coverage_both"] == pytest.approx(450 / 660)
+    assert g["proximity_mean"] == pytest.approx(30.0) and g["proximity_median"] == 40.0
+    assert g["proximity_n_frames"] == 450 and g["sync_n_windows"] == 10
+    assert g["sync_mean"] == pytest.approx(0.18)
+    assert g["sync_chance_mean"] == pytest.approx((4 * 0.05 + 6 * 0.01) / 10)
+    assert g["sync_minus_chance"] == pytest.approx(
+        g["sync_mean"] - g["sync_chance_mean"]
+    )
+    assert g["gaze_mutual_gaze_pct"] == pytest.approx(4.0)
+    assert g["gaze_mutual_gaze_chance_pct"] == pytest.approx(2.0)
+    assert g["gaze_n_frames"] == 400 and "quality_verdict" in tasks.columns
+    assert "proximity_scaled_median" not in tasks.columns
+    assert tasks["proximity_median"].notna().all()
     assert s["n_parts"] == 1 and s["proximity_median"] == 25.0
-    assert abs(s["sync_mean"] - 0.5) < 1e-9
+    assert s["sync_mean"] == pytest.approx(0.5)
 
-
-def test_write_session_outputs_writes_task_table_and_study_table(
-    tmp_path: Path,
-) -> None:
-    from video_analysis.session_report import (
-        ALL_SESSIONS_TASK_CSV,
-        TASK_METRICS_CSV,
-        build_all_sessions_task_table,
+    pp = cam / "pose_metrics_proximity.csv"
+    pd.read_csv(pp).assign(
+        parent_torso_px=[20.0] * 150 + [60.0] * 300 + [50.0] * 540,
+        child_torso_px=[10.0] * 150 + [30.0] * 300 + [30.0] * 540,
+    ).to_csv(pp, index=False)
+    st = sr.collect_task_rows(sess).set_index("task")
+    gs, ss = st.loc["grocery"], st.loc["storybook"]
+    assert gs["body_scale_px"] == 40.0 and ss["body_scale_px"] == 40.0
+    assert gs["proximity_scaled_median"] == pytest.approx(1.0)
+    assert gs["proximity_scaled_mean"] == pytest.approx(0.75)
+    assert (gs["proximity_median"] / ss["proximity_median"]) == pytest.approx(
+        gs["proximity_scaled_median"] / ss["proximity_scaled_median"]
     )
 
-    _write_split_session(tmp_path / "1019")
+
+def test_study_tables_cli_versions_and_empty_corrupt_sessions(tmp_path: Path) -> None:
+    _write_split_session(tmp_path / "1019v4", version=sr.METRICS_VERSION)
     _write_split_session(tmp_path / "1020")
-    for sid in ("1019", "1020"):
-        write_session_outputs(tmp_path / sid)
-        assert (tmp_path / sid / TASK_METRICS_CSV).exists()
-    (tmp_path / "_archive").mkdir()  # never a session
+    for sid in ("1019v4", "1020"):
+        sr.write_session_outputs(tmp_path / sid)
+        assert (tmp_path / sid / sr.TASK_METRICS_CSV).exists()
+    (tmp_path / "_archive").mkdir()
 
-    study = build_all_sessions_task_table(tmp_path)
+    r20 = pd.read_csv(tmp_path / "1020" / "session_metrics.csv")
+    t20 = pd.read_csv(tmp_path / "1020" / "task_metrics.csv")
+    assert (r20["metrics_version"] == "2026-11-16 or earlier").all()
+    assert (t20["metrics_version"] == "2026-11-16 or earlier").all()
 
-    assert sorted(study["session_id"].unique()) == ["1019", "1020"]
-    assert len(study) == 4  # 2 sessions x (grocery, storybook)
-    assert ALL_SESSIONS_TASK_CSV == "all_sessions_task_metrics.csv"
-
-
-def test_cli_writes_study_task_table(tmp_path: Path) -> None:
-    from video_analysis.session_report import ALL_SESSIONS_TASK_CSV, main
-
-    _write_split_session(tmp_path / "1019")
-    main(
-        ["--session-dir", str(tmp_path / "1019"), "--all-sessions-root", str(tmp_path)]
-    )
-
-    study = pd.read_csv(tmp_path / ALL_SESSIONS_TASK_CSV)
-    assert sorted(study["task"]) == ["grocery", "storybook"]
-
-
-def test_task_rows_carry_pooled_verdict(tmp_path: Path) -> None:
-    from video_analysis.session_report import collect_task_rows
-
-    session = tmp_path / "1019"
-    _write_split_session(session)
-    tasks = collect_task_rows(session).set_index("task")
-
-    assert "quality_verdict" in tasks.columns
-    # grocery pools 4 + 6 = 10 synchrony windows and 450 both-tracked frames.
-    assert tasks.loc["grocery", "sync_n_windows"] == 10
-
-
-def test_report_hides_synchrony_with_too_few_windows(tmp_path: Path) -> None:
-    session = tmp_path / "1019"
-    _write_camera(session, "camera_a", 0.9)
-    path = session / "camera_a" / "pose_metrics_summary.json"
-    blocks = json.loads(path.read_text(encoding="utf-8"))
-    blocks[0].update({"sync_mean": 0.77, "sync_chance_mean": 0.01, "sync_n_windows": 1})
-    path.write_text(json.dumps(blocks), encoding="utf-8")
-
-    html = render_report_html(session, collect_session_rows(session))
-
-    assert "0.77" not in html
-    assert "too few" in html
-
-
-def test_study_tables_mark_metrics_version(tmp_path: Path) -> None:
-    """New rows carry the current metrics version; older tables get a marker."""
-    from video_analysis.session_report import METRICS_VERSION
-
-    _write_split_session(tmp_path / "1019v4")
-    summary = tmp_path / "1019v4" / "camera_a" / "pose_metrics_summary.json"
-    stamped = [
-        {**b, "metrics_version": METRICS_VERSION}
-        for b in json.loads(summary.read_text(encoding="utf-8"))
-    ]
-    summary.write_text(json.dumps(stamped), encoding="utf-8")
-    write_session_outputs(tmp_path / "1019v4")
-    old = tmp_path / "1012v3"
-    old.mkdir()
+    legacy = tmp_path / "1012v3"
+    legacy.mkdir()
     pd.DataFrame(
         [{"session_id": "1012v3", "camera_id": "camera_a", "block": "grocery"}]
-    ).to_csv(old / "session_metrics.csv", index=False)
+    ).to_csv(legacy / "session_metrics.csv", index=False)
+    st = sr.build_all_sessions_task_table(tmp_path)
+    assert sorted(st["session_id"].unique()) == ["1019v4", "1020"] and len(st) == 4
+    assert sr.ALL_SESSIONS_TASK_CSV == "all_sessions_task_metrics.csv"
 
-    study = build_all_sessions_table(tmp_path).set_index("session_id")
-
-    assert study.loc["1019v4", "metrics_version"].iloc[0] == METRICS_VERSION
+    study = sr.build_all_sessions_table(tmp_path).set_index("session_id")
+    assert study.loc["1019v4", "metrics_version"].iloc[0] == sr.METRICS_VERSION
     assert study.loc["1012v3", "metrics_version"] == "before-2026-11-16"
 
-
-# ---- report.html as the results page (portal-revamp plan, phase 6) ----
-
-
-def _split_session_with_valid_time(session: Path) -> None:
-    """The split session, with valid time per block and overlay clips."""
-    _write_split_session(session)
-    cam = session / "camera_a"
-    path = cam / "pose_metrics_summary.json"
-    blocks = json.loads(path.read_text(encoding="utf-8"))
-    for block in blocks:
-        block["valid_seconds_both"] = {
-            "grocery_part1": 50.0,
-            "grocery_part2": 100.0,
-            "storybook": 90.0,
-        }[block["block"]]
-    path.write_text(json.dumps(blocks), encoding="utf-8")
-    for name in ("grocery_part1", "grocery_part1_end", "storybook", "storybook_end"):
-        (cam / f"overlay_{name}.mp4").write_bytes(b"")
-
-
-def test_report_task_table_has_verdict_chips_and_reasons(tmp_path: Path) -> None:
-    session = tmp_path / "1019"
-    _split_session_with_valid_time(session)
-
-    html = render_report_html(session, collect_session_rows(session))
-
-    assert 'class="task-table' in html
-    # grocery: 150 s valid, 450/660 = 68% coverage, 10 windows -> usable.
-    assert "chip--ok" in html and "Usable" in html
-    assert "2 min 30 s" in html  # pooled usable time of the two pieces
-    assert "1 min 30 s" in html  # storybook
-    # Verdict text comes with a symbol, not color alone.
-    assert 'class="chip__icon" aria-hidden="true">✓<' in html
-    # Pieces are joined and the recommended inclusion rule is stated.
-    assert "joined" in html and "Recommended rule" in html
-    # Per-piece table kept, collapsed.
-    assert "<details" in html and "Per piece" in html
-    assert "grocery_part2" in html
-
-
-def test_report_task_table_shows_check_reasons_in_plain_words(tmp_path: Path) -> None:
-    session = tmp_path / "1019"
-    _split_session_with_valid_time(session)
-    path = session / "camera_a" / "pose_metrics_summary.json"
-    blocks = json.loads(path.read_text(encoding="utf-8"))
-    for block in blocks:
-        if block["block"] == "storybook":
-            block["valid_seconds_both"] = 30.0
-    path.write_text(json.dumps(blocks), encoding="utf-8")
-
-    html = render_report_html(session, collect_session_rows(session))
-
-    assert "chip--insufficient" in html and "Not enough data" in html
-    assert "Both people tracked for only 30 s" in html
-
-
-def test_report_task_table_hides_synchrony_below_minimum_windows(
-    tmp_path: Path,
-) -> None:
-    session = tmp_path / "1019"
-    _split_session_with_valid_time(session)
-    sync = pd.read_csv(session / "camera_a" / "pose_metrics_sync.csv")
-    # storybook keeps only 2 of its 10 windows.
-    keep = sync[sync["block"] != "storybook"]
-    story = sync[sync["block"] == "storybook"].head(2)
-    pd.concat([keep, story]).to_csv(
-        session / "camera_a" / "pose_metrics_sync.csv", index=False
+    # Empty & corrupt sessions do not crash study aggregation.
+    empty, corrupt = tmp_path / "empty_sess", tmp_path / "corrupt_sess"
+    empty.mkdir()
+    corrupt.mkdir()
+    sr.write_session_outputs(empty)
+    (corrupt / "task_metrics.csv").write_text("\n", "utf-8")
+    (corrupt / "session_metrics.csv").write_text("", "utf-8")
+    assert {"session_id", "camera_id", "task"} <= set(
+        pd.read_csv(empty / "task_metrics.csv").columns
     )
+    assert sorted(
+        sr.build_all_sessions_task_table(tmp_path)["session_id"].unique()
+    ) == [
+        "1019v4",
+        "1020",
+    ]
+    assert "1019v4" in set(sr.build_all_sessions_table(tmp_path)["session_id"])
 
-    html = render_report_html(session, collect_session_rows(session))
-    task_table = html.split('class="task-table')[1].split("</table>")[0]
+    cli = tmp_path / "cli"
+    _write_split_session(cli / "1019")
+    sr.main(["--session-dir", str(cli / "1019"), "--all-sessions-root", str(cli)])
+    assert sorted(pd.read_csv(cli / sr.ALL_SESSIONS_TASK_CSV)["task"]) == [
+        "grocery",
+        "storybook",
+    ]
 
-    assert "0.18 (chance 0.03)" in task_table.replace(
-        ' <span class="muted">', " "
-    ).replace("</span>", "")
-    assert "too few unbroken 20-second stretches" in task_table
-    assert "0.50" not in task_table
+
+# --- Report HTML: task verdicts, clips, self-containment & Wave-1 guards ---
 
 
-def test_report_embeds_clips_with_relative_sources(tmp_path: Path) -> None:
-    session = tmp_path / "1019"
-    _split_session_with_valid_time(session)
+def test_report_task_table_verdicts_clips_and_self_contained(tmp_path: Path) -> None:
+    sess = tmp_path / "1019"
+    cam = _write_split_session(sess, with_valid_and_clips=True)
+    html = sr.render_report_html(sess, sr.collect_session_rows(sess))
 
-    html = render_report_html(session, collect_session_rows(session))
-
+    assert 'class="task-table' in html and "chip--ok" in html and "Usable" in html
+    assert "2 min 30 s" in html and "1 min 30 s" in html
+    assert 'class="chip__icon" aria-hidden="true">✓<' in html
+    assert "joined" in html and "Recommended rule" in html
+    assert "<details" in html and "Per piece" in html and "grocery_part2" in html
     assert '<video controls preload="none" src="camera_a/overlay_storybook.mp4"' in html
     assert 'src="camera_a/overlay_storybook_end.mp4"' in html
     assert 'href="camera_a/overlay_storybook.mp4" download' in html
-    # Grouped by block: storybook start and end clips under one heading.
-    block_html = html.split('data-block="storybook"')[1].split("data-block=")[0]
-    assert "overlay_storybook_end.mp4" in block_html
-
-
-def test_report_is_self_contained(tmp_path: Path) -> None:
-    import re
-
-    session = tmp_path / "1019"
-    _split_session_with_valid_time(session)
-
-    html = render_report_html(session, collect_session_rows(session))
-
+    sb_sec = html.split('data-block="storybook"')[1].split("data-block=")[0]
+    assert "overlay_storybook_end.mp4" in sb_sec
     assert not re.search(r"""(?:src|href)\s*=\s*["']?(?:https?:)?//""", html)
-    assert "@import" not in html and "<link" not in html
-    assert "--color-accent" in html  # the portal's tokens, inlined
+    assert "@import" not in html and "<link" not in html and "--color-accent" in html
+
+    p = cam / "pose_metrics_summary.json"
+    blks = json.loads(p.read_text("utf-8"))
+    for b in blks:
+        if b["block"] == "storybook":
+            b["valid_seconds_both"] = 30.0
+    p.write_text(json.dumps(blks), "utf-8")
+    sy = pd.read_csv(cam / "pose_metrics_sync.csv")
+    kept = pd.concat(
+        [sy[sy["block"] != "storybook"], sy[sy["block"] == "storybook"].head(2)]
+    )
+    kept.to_csv(cam / "pose_metrics_sync.csv", index=False)
+
+    h2 = sr.render_report_html(sess, sr.collect_session_rows(sess))
+    assert "chip--insufficient" in h2 and "Not enough data" in h2
+    assert "Both people tracked for only 30 s" in h2
+    tt = h2.split('class="task-table')[1].split("</table>")[0]
+    flat = tt.replace(' <span class="muted">', " ").replace("</span>", "")
+    assert "0.18 (chance 0.03)" in flat
+    assert "too few unbroken 20-second stretches" in tt and "0.50" not in tt
 
 
-def test_task_rows_pool_body_scaled_proximity(tmp_path: Path) -> None:
-    from video_analysis.session_report import collect_task_rows
-
-    session = tmp_path / "1019"
-    _write_split_session(session)
-    prox_path = session / "camera_a" / "pose_metrics_proximity.csv"
-    prox = pd.read_csv(prox_path)
-    # grocery part1 torsos 20/10 px, part2 60/30 px; storybook 50/30 px.
-    prox["parent_torso_px"] = [20.0] * 150 + [60.0] * 300 + [50.0] * 540
-    prox["child_torso_px"] = [10.0] * 150 + [30.0] * 300 + [30.0] * 540
-    prox.to_csv(prox_path, index=False)
-
-    tasks = collect_task_rows(session).set_index("task")
-
-    # One ruler per camera, from all of its frames (not per task: sitting in
-    # storybook shortens the torso on screen and would leak posture into the
-    # task contrast). Median parent torso 50, child 30 -> 40 px for both tasks.
-    g = tasks.loc["grocery"]
-    assert g["body_scale_px"] == 40.0
-    assert tasks.loc["storybook", "body_scale_px"] == 40.0
-    assert abs(g["proximity_scaled_median"] - 40.0 / 40.0) < 1e-9
-    assert abs(g["proximity_scaled_mean"] - 30.0 / 40.0) < 1e-9
-    # Task contrast in body sizes equals the contrast in pixels.
-    s = tasks.loc["storybook"]
-    ratio_px = g["proximity_median"] / s["proximity_median"]
-    ratio_scaled = g["proximity_scaled_median"] / s["proximity_scaled_median"]
-    assert abs(ratio_px - ratio_scaled) < 1e-9
-
-
-def test_task_rows_without_torso_columns_have_no_scaled_proximity(
-    tmp_path: Path,
+def test_support_mixing_formatting_guards_and_csv_caching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from video_analysis.session_report import collect_task_rows
+    sess = tmp_path / "1022"
+    cam = _write_split_session(sess)
+    pp = cam / "pose_metrics_summary.json"
+    pb = json.loads(pp.read_text("utf-8"))
+    pb[0]["frames_with_both"] = 500
+    pb[0].pop("sync_chance_mean")
+    pb[0].pop("sync_minus_chance")
+    pp.write_text(json.dumps(pb), "utf-8")
 
-    session = tmp_path / "1019"
-    _write_split_session(session)  # older runs: no torso columns
+    gp = cam / "gaze_metrics_summary.json"
+    gb = json.loads(gp.read_text("utf-8"))
+    gb[0].update(convergence_n_frames=100, convergence_mean=0.5, convergence_chance=0.2)
+    gb[1].pop("mutual_gaze_chance_pct", None)
+    gb[1].update(convergence_n_frames=200, convergence_mean=0.4)
+    gp.write_text(json.dumps(gb), "utf-8")
 
-    tasks = collect_task_rows(session)
+    g = sr.collect_task_rows(sess).set_index("task").loc["grocery"]
+    assert g["coverage_both"] <= 1.0 and g["sync_mean"] == pytest.approx(0.18)
+    assert pd.isna(g["sync_chance_mean"]) and pd.isna(g["sync_minus_chance"])
+    assert pd.isna(g["gaze_mutual_gaze_chance_pct"])
+    assert pd.isna(g["gaze_convergence_chance"])
+    assert g["gaze_mutual_gaze_pct"] == pytest.approx(4.0)
 
-    assert "proximity_scaled_median" not in tasks.columns
-    assert tasks["proximity_median"].notna().all()
+    assert (sr._fmt_time(59.8), sr._fmt_time(119.6), sr._fmt_time(float("nan"))) == (
+        "1:00",
+        "2:00",
+        "–",
+    )
+    assert all(sr._is_missing(v) for v in (np.float32("nan"), float("inf"), pd.NA))
+    assert sr._coverage_cell(pd.Series({"coverage_both": float("nan")})) == "–"
+    assert "width:100%" in sr._coverage_cell(pd.Series({"coverage_both": 1.35}))
+    enc = "camera_a/overlay_play%231%3Fa%252.mp4"
+    assert sr._media_url("camera_a", "overlay_play#1?a%2.mp4") == enc
+    s21 = tmp_path / "1021"
+    (make_report_camera(s21, "camera_a", 0.9) / "overlay_play#1 a%2.mp4").write_bytes(
+        b""
+    )
+    assert "camera_a/overlay_play%231%20a%252.mp4" in sr.render_report_html(
+        s21, sr.collect_session_rows(s21)
+    )
 
+    s23 = tmp_path / "1023"
+    _write_split_session(s23)
+    calls = {"collect": 0, "csv": 0}
+    oc, or_ = sr.collect_session_rows, sr._read_csv
 
-def test_task_chance_is_missing_when_a_part_with_windows_has_none(
-    tmp_path: Path,
-) -> None:
-    """Never subtract a chance level that covers only some of the windows."""
-    from video_analysis.session_report import collect_task_rows
+    def _spy_c(*a: Any, **kw: Any) -> Any:
+        calls["collect"] += 1
+        return oc(*a, **kw)
 
-    session = tmp_path / "1019"
-    _write_split_session(session)
-    summary_path = session / "camera_a" / "pose_metrics_summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    for row in summary:
-        if row["block"] == "grocery_part1":
-            row.pop("sync_chance_mean")
-            row.pop("sync_minus_chance")
-    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    def _spy_r(*a: Any, **kw: Any) -> Any:
+        calls["csv"] += 1
+        return or_(*a, **kw)
 
-    g = collect_task_rows(session).set_index("task").loc["grocery"]
-
-    assert abs(g["sync_mean"] - 0.18) < 1e-9  # raw mean keeps all windows
-    assert pd.isna(g["sync_chance_mean"])
-    assert pd.isna(g["sync_minus_chance"])
-
-
-def test_tables_carry_the_version_the_metrics_were_computed_with(
-    tmp_path: Path,
-) -> None:
-    """Regenerating a report must not restamp older metrics as current."""
-    from video_analysis.session_report import write_session_outputs
-
-    session = tmp_path / "1019"
-    _write_split_session(session)  # summaries without a version: older run
-
-    write_session_outputs(session)
-
-    rows = pd.read_csv(session / "session_metrics.csv")
-    tasks = pd.read_csv(session / "task_metrics.csv")
-    assert (rows["metrics_version"] == "2026-11-16 or earlier").all()
-    assert (tasks["metrics_version"] == "2026-11-16 or earlier").all()
+    monkeypatch.setattr(sr, "collect_session_rows", _spy_c)
+    monkeypatch.setattr(sr, "_read_csv", _spy_r)
+    sr.write_session_outputs(s23)
+    assert calls == {"collect": 1, "csv": 3}

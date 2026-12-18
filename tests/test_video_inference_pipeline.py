@@ -1,532 +1,293 @@
+"""Tests for the video_inference pipeline orchestrator."""
+
+from __future__ import annotations
+
 import json
-import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
-from video_inference.compress import CompressionResult  # noqa: E402
-from video_inference.frames import FrameExtractionResult  # noqa: E402
-from video_inference.pipeline import (  # noqa: E402
+from video_inference import pipeline as pipeline_module
+from video_inference.compress import CompressionResult
+from video_inference.frames import FrameExtractionResult
+from video_inference.pipeline import (
     CameraPipelineSummary,
     PipelineConfig,
     run_camera_pipeline,
     run_pipeline,
 )
-from video_inference.schema import validate_session_output  # noqa: E402
+from video_inference.schema import validate_session_output
 
 
-def _fake_payload(frame_count: int = 3):
-    frames = []
-    for frame_idx in range(frame_count):
-        frames.append(
-            {
-                "frame_idx": frame_idx,
-                "image_name": f"frame_{frame_idx:06d}.jpg",
-                "persons": [
-                    {
-                        "track_id": 0,
-                        "track_label": "parent",
-                        "bbox_xyxy": [10.0, 20.0, 100.0, 220.0],
-                        "confidence": 0.95,
-                        "keypoints_3d": [[0.1, 0.2, 0.3], [0.2, 0.3, 0.4]],
-                    },
-                    {
-                        "track_id": 1,
-                        "track_label": "child",
-                        "bbox_xyxy": [140.0, 40.0, 220.0, 180.0],
-                        "confidence": 0.93,
-                        "keypoints_3d": [[0.4, 0.5, 0.6], [0.5, 0.6, 0.7]],
-                    },
-                ],
-            }
-        )
-    return {"frames": frames}
+def _fake_payload(n: int = 3) -> dict[str, Any]:
+    def _p(tid, lbl, box, conf, kps):
+        return {
+            "track_id": tid,
+            "track_label": lbl,
+            "bbox_xyxy": box,
+            "confidence": conf,
+            "keypoints_3d": kps,
+        }
 
-
-def test_run_camera_pipeline_writes_schema_valid_outputs(tmp_path: Path):
-    source_video = tmp_path / "input.mp4"
-    source_video.write_text("fake", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=str(source_video),
-        video_b=None,
-        output_dir=str(tmp_path / "out"),
-        checkpoint_path="fake.ckpt",
-        mhr_path="fake_mhr.pt",
-        dry_run=True,
-    )
-
-    def fake_extract_fn(**kwargs):
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(3):
-            (frames_dir / f"frame_{idx:06d}.jpg").write_text("x", encoding="utf-8")
-        (frames_dir / "frame_index.csv").write_text(
-            "frame_idx,timestamp_s,image_name\n0,0.0,frame_000000.jpg\n",
-            encoding="utf-8",
-        )
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    def fake_infer_fn(runner_config):
-        payload = _fake_payload(frame_count=3)
-        Path(runner_config.output_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(runner_config.output_json).write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-        return payload
-
-    summary = run_camera_pipeline(
-        camera_id="camera_a",
-        source_video=str(source_video),
-        session_dir=tmp_path / "session",
-        config=config,
-        compress_fn=lambda **kwargs: CompressionResult(
-            input_path=Path(kwargs["input_path"]),
-            output_path=Path(kwargs["output_path"]),
-            command=[],
-            executed=False,
+    ps = [
+        _p(
+            0,
+            "parent",
+            [10.0, 20.0, 100.0, 220.0],
+            0.95,
+            [[0.1, 0.2, 0.3], [0.2, 0.3, 0.4]],
         ),
-        extract_fn=fake_extract_fn,
-        infer_fn=fake_infer_fn,
-    )
-
-    assert summary.schema_valid
-    validation = validate_session_output(tmp_path / "session" / "camera_a")
-    assert validation.is_valid, validation.errors
-
-
-def test_run_camera_pipeline_uses_frame_index_timestamps(tmp_path: Path) -> None:
-    source_video = tmp_path / "input.mp4"
-    source_video.write_text("fake", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=str(source_video),
-        video_b=None,
-        output_dir=str(tmp_path / "out"),
-        inference_backend="ultralytics",
-        ultralytics_model_path="yolo11m-pose.pt",
-        frame_rate=2.0,
-        analysis_windows="free,0:10,0:11;storybook,0:20,0:20.5",
-        analysis_windows_camera_a="free,0:10,0:11;storybook,0:20,0:20.5",
-        dry_run=True,
-    )
-
-    def fake_extract_fn(**kwargs):
-        assert kwargs["analysis_windows"] == config.analysis_windows_camera_a
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(1, 4):
-            (frames_dir / f"frame_{idx:06d}.jpg").write_text("x", encoding="utf-8")
-        (frames_dir / "frame_index.csv").write_text(
-            "\n".join(
-                [
-                    "frame_idx,timestamp_s,image_name,window_name,window_start_s,window_end_s",
-                    "0,10.000000,frame_000001.jpg,free,10.000000,11.000000",
-                    "1,10.500000,frame_000002.jpg,free,10.000000,11.000000",
-                    "2,20.000000,frame_000003.jpg,storybook,20.000000,20.500000",
-                ]
-            ),
-            encoding="utf-8",
-        )
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    def fake_infer_fn(runner_config):
-        payload = _fake_payload(frame_count=3)
-        Path(runner_config.output_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(runner_config.output_json).write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-        return payload
-
-    run_camera_pipeline(
-        camera_id="camera_a",
-        source_video=str(source_video),
-        session_dir=tmp_path / "session",
-        config=config,
-        compress_fn=lambda **kwargs: CompressionResult(
-            input_path=Path(kwargs["input_path"]),
-            output_path=Path(kwargs["output_path"]),
-            command=[],
-            executed=False,
+        _p(
+            1,
+            "child",
+            [140.0, 40.0, 220.0, 180.0],
+            0.93,
+            [[0.4, 0.5, 0.6], [0.5, 0.6, 0.7]],
         ),
-        extract_fn=fake_extract_fn,
-        infer_fn=fake_infer_fn,
-    )
-
-    tracks = pd.read_csv(tmp_path / "session" / "camera_a" / "tracks_2d.csv")
-    timestamps = tracks.groupby("frame_idx")["timestamp_s"].first().tolist()
-
-    assert timestamps == [10.0, 10.5, 20.0]
-
-
-def test_run_camera_pipeline_requires_frame_index_timestamps_for_windows(
-    tmp_path: Path,
-) -> None:
-    source_video = tmp_path / "input.mp4"
-    source_video.write_text("fake", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=str(source_video),
-        video_b=None,
-        output_dir=str(tmp_path / "out"),
-        inference_backend="ultralytics",
-        analysis_windows_camera_a="free,0:10,0:11",
-        dry_run=True,
-    )
-
-    def fake_extract_fn(**kwargs):
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        (frames_dir / "frame_000001.jpg").write_text("x", encoding="utf-8")
-        (frames_dir / "frame_index.csv").write_text(
-            "frame_idx,image_name\n0,frame_000001.jpg\n",
-            encoding="utf-8",
-        )
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    with pytest.raises(RuntimeError, match="frame_idx and timestamp_s"):
-        run_camera_pipeline(
-            camera_id="camera_a",
-            source_video=str(source_video),
-            session_dir=tmp_path / "session",
-            config=config,
-            compress_fn=lambda **kwargs: CompressionResult(
-                input_path=Path(kwargs["input_path"]),
-                output_path=Path(kwargs["output_path"]),
-                command=[],
-                executed=False,
-            ),
-            extract_fn=fake_extract_fn,
-            infer_fn=lambda runner_config: _fake_payload(frame_count=1),
-        )
-
-
-def test_run_camera_pipeline_prefers_camera_specific_analysis_windows(
-    tmp_path: Path,
-) -> None:
-    source_video = tmp_path / "input.mp4"
-    source_video.write_text("fake", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=None,
-        video_b=str(source_video),
-        output_dir=str(tmp_path / "out"),
-        inference_backend="ultralytics",
-        analysis_windows="global,0:01,0:02",
-        analysis_windows_camera_b="camera_b_only,0:10,0:11",
-        dry_run=True,
-    )
-
-    def fake_extract_fn(**kwargs):
-        assert kwargs["analysis_windows"] == "camera_b_only,0:10,0:11"
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        (frames_dir / "frame_000001.jpg").write_text("x", encoding="utf-8")
-        (frames_dir / "frame_index.csv").write_text(
-            "frame_idx,timestamp_s,image_name\n0,10.0,frame_000001.jpg\n",
-            encoding="utf-8",
-        )
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    def fake_infer_fn(runner_config):
-        payload = _fake_payload(frame_count=1)
-        Path(runner_config.output_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(runner_config.output_json).write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-        return payload
-
-    summary = run_camera_pipeline(
-        camera_id="camera_b",
-        source_video=str(source_video),
-        session_dir=tmp_path / "session",
-        config=config,
-        compress_fn=lambda **kwargs: CompressionResult(
-            input_path=Path(kwargs["input_path"]),
-            output_path=Path(kwargs["output_path"]),
-            command=[],
-            executed=False,
-        ),
-        extract_fn=fake_extract_fn,
-        infer_fn=fake_infer_fn,
-    )
-
-    assert summary.camera_id == "camera_b"
-
-
-def test_run_pipeline_supports_two_cameras_with_mocks(tmp_path: Path):
-    video_a = tmp_path / "a.mp4"
-    video_b = tmp_path / "b.mp4"
-    video_a.write_text("a", encoding="utf-8")
-    video_b.write_text("b", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=str(video_a),
-        video_b=str(video_b),
-        output_dir=str(tmp_path / "pipeline_out"),
-        checkpoint_path="fake.ckpt",
-        mhr_path="fake_mhr.pt",
-        dry_run=True,
-    )
-
-    from video_inference import pipeline as pipeline_module
-
-    original_run_camera = pipeline_module.run_camera_pipeline
-
-    def fake_run_camera_pipeline(camera_id, source_video, session_dir, config):
-        camera_dir = Path(session_dir) / camera_id
-        camera_dir.mkdir(parents=True, exist_ok=True)
-        return CameraPipelineSummary(
-            camera_id=camera_id,
-            source_video=source_video,
-            compressed_video=str(camera_dir / "intermediate" / "compressed.mp4"),
-            frames_dir=str(camera_dir / "frames"),
-            raw_output_json=str(camera_dir / "intermediate" / "inference_raw.json"),
-            schema_valid=True,
-            frame_count=2,
-            errors=[],
-        )
-
-    try:
-        pipeline_module.run_camera_pipeline = fake_run_camera_pipeline
-        summary = run_pipeline(config)
-    finally:
-        pipeline_module.run_camera_pipeline = original_run_camera
-
-    assert summary["overall_valid"]
-    assert len(summary["cameras"]) == 2
-    assert {item["camera_id"] for item in summary["cameras"]} == {
-        "camera_a",
-        "camera_b",
+    ]
+    return {
+        "frames": [
+            {"frame_idx": i, "image_name": f"frame_{i:06d}.jpg", "persons": ps}
+            for i in range(n)
+        ]
     }
 
 
-def test_run_pipeline_supports_video_b_only_with_mocks(tmp_path: Path):
-    video_b = tmp_path / "b.mp4"
-    video_b.write_text("b", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=None,
-        video_b=str(video_b),
-        output_dir=str(tmp_path / "pipeline_out"),
-        checkpoint_path="fake.ckpt",
-        mhr_path="fake_mhr.pt",
-        dry_run=True,
+def _cam_summary(cid: str, src: str, sess: Path, _cfg: PipelineConfig):
+    d = Path(sess) / cid
+    d.mkdir(parents=True, exist_ok=True)
+    return CameraPipelineSummary(
+        cid,
+        src,
+        str(d / "intermediate/compressed.mp4"),
+        str(d / "frames"),
+        str(d / "intermediate/inference_raw.json"),
+        True,
+        2,
+        [],
     )
 
-    from video_inference import pipeline as pipeline_module
 
-    original_run_camera = pipeline_module.run_camera_pipeline
+def _run_cam(
+    root: Path,
+    *,
+    cid: str = "camera_a",
+    n: int = 3,
+    idx_csv: str | None = None,
+    fps_out: float | None = None,
+    exp_win: str | None = None,
+    exp_vid: Path | None = None,
+    no_cmp: bool = False,
+    payload: dict[str, Any] | None = None,
+    default_infer: bool = False,
+    seen: dict[str, Any] | None = None,
+    **ov: Any,
+) -> tuple[CameraPipelineSummary, Path]:
+    root.mkdir(parents=True, exist_ok=True)
+    src = root / f"{cid}_input.mp4"
+    src.write_text("fake", "utf-8")
+    cfg = PipelineConfig(
+        **{
+            "video_a": str(src) if cid == "camera_a" else None,
+            "video_b": str(src) if cid == "camera_b" else None,
+            "output_dir": str(root / "out"),
+            "checkpoint_path": "fake.ckpt",
+            "mhr_path": "fake_mhr.pt",
+            "dry_run": True,
+            **ov,
+        }
+    )
 
-    def fake_run_camera_pipeline(camera_id, source_video, session_dir, config):
-        camera_dir = Path(session_dir) / camera_id
-        camera_dir.mkdir(parents=True, exist_ok=True)
-        return CameraPipelineSummary(
-            camera_id=camera_id,
-            source_video=source_video,
-            compressed_video=str(camera_dir / "intermediate" / "compressed.mp4"),
-            frames_dir=str(camera_dir / "frames"),
-            raw_output_json=str(camera_dir / "intermediate" / "inference_raw.json"),
-            schema_valid=True,
-            frame_count=2,
-            errors=[],
+    def extract(**kw: Any) -> FrameExtractionResult:
+        if exp_win is not None:
+            assert kw["analysis_windows"] == exp_win
+        if exp_vid is not None:
+            assert Path(kw["video_path"]) == exp_vid
+        fd = Path(kw["frames_dir"])
+        fd.mkdir(parents=True, exist_ok=True)
+        for i in range(n):
+            (fd / f"frame_{i + 1:06d}.jpg").write_text("x", "utf-8")
+        if idx_csv is not None:
+            (fd / "frame_index.csv").write_text(idx_csv, "utf-8")
+        fps = float(fps_out if fps_out is not None else kw["frame_rate"])
+        paths = sorted(fd.glob("frame_*.jpg"))
+        return FrameExtractionResult(Path(kw["video_path"]), fd, fps, paths, [], False)
+
+    def infer(rc: Any) -> dict[str, Any]:
+        if seen is not None:
+            seen["cls"] = rc.__class__.__name__
+            seen["model"] = getattr(rc, "model_path", None)
+            seen["fps"] = getattr(rc, "frame_rate", None)
+        out = _fake_payload(n) if payload is None else payload
+        Path(rc.output_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(rc.output_json).write_text(json.dumps(out), "utf-8")
+        return out
+
+    def compress(**kw: Any) -> CompressionResult:
+        if no_cmp:
+            raise AssertionError("compress_fn called with skip_compress=True")
+        return CompressionResult(
+            Path(kw["input_path"]), Path(kw["output_path"]), [], False
         )
 
-    try:
-        pipeline_module.run_camera_pipeline = fake_run_camera_pipeline
-        summary = run_pipeline(config)
-    finally:
-        pipeline_module.run_camera_pipeline = original_run_camera
+    sess = root / "session"
+    res = run_camera_pipeline(
+        cid,
+        str(src),
+        sess,
+        cfg,
+        compress_fn=compress,
+        extract_fn=extract,
+        infer_fn=None if default_infer else infer,
+    )
+    return res, sess / cid
 
-    assert summary["overall_valid"]
-    assert [item["camera_id"] for item in summary["cameras"]] == ["camera_b"]
 
+def test_camera_pipeline_schema_windows_skip_and_ultralytics(tmp_path: Path) -> None:
+    s, cdir = _run_cam(
+        tmp_path / "ok",
+        idx_csv="frame_idx,timestamp_s,image_name\n0,0.0,frame_000000.jpg\n",
+    )
+    assert s.schema_valid and validate_session_output(cdir).is_valid
 
-def test_run_camera_pipeline_can_skip_compression(tmp_path: Path):
-    source_video = tmp_path / "already_compressed.mp4"
-    source_video.write_text("fake", encoding="utf-8")
+    def _ultra(sub: str, **kw):
+        return _run_cam(tmp_path / sub, inference_backend="ultralytics", **kw)
 
-    config = PipelineConfig(
-        video_a=str(source_video),
-        video_b=None,
-        output_dir=str(tmp_path / "out"),
-        checkpoint_path="fake.ckpt",
-        mhr_path="fake_mhr.pt",
+    win = "free,0:10,0:11;storybook,0:20,0:20.5"
+    csv_txt = (
+        "frame_idx,timestamp_s,image_name,window_name,window_start_s,window_end_s\n"
+        "0,10.0,frame_000001.jpg,free,10.0,11.0\n"
+        "1,10.5,frame_000002.jpg,free,10.0,11.0\n"
+        "2,20.0,frame_000003.jpg,storybook,20.0,20.5\n"
+    )
+    _, ts_dir = _ultra(
+        "ts",
+        ultralytics_model_path="yolo11m-pose.pt",
+        frame_rate=2.0,
+        analysis_windows=win,
+        analysis_windows_camera_a=win,
+        exp_win=win,
+        idx_csv=csv_txt,
+    )
+    df = pd.read_csv(ts_dir / "tracks_2d.csv")
+    assert df.groupby("frame_idx")["timestamp_s"].first().tolist() == [10.0, 10.5, 20.0]
+
+    with pytest.raises(RuntimeError, match="frame_idx and timestamp_s"):
+        _ultra(
+            "bad_idx",
+            n=1,
+            analysis_windows_camera_a="free,0:10,0:11",
+            idx_csv="frame_idx,image_name\n0,frame_000001.jpg\n",
+        )
+
+    sb, _ = _ultra(
+        "cam_b",
+        cid="camera_b",
+        n=1,
+        analysis_windows="global,0:01,0:02",
+        analysis_windows_camera_b="cam_b,0:10,0:11",
+        exp_win="cam_b,0:10,0:11",
+        idx_csv="frame_idx,timestamp_s,image_name\n0,10.0,frame_000001.jpg\n",
+    )
+    assert sb.camera_id == "camera_b"
+
+    skip_root = tmp_path / "skip"
+    s_skip, _ = _run_cam(
+        skip_root,
+        n=2,
         skip_compress=True,
-        dry_run=True,
+        no_cmp=True,
+        exp_vid=skip_root / "camera_a_input.mp4",
     )
+    assert s_skip.schema_valid
 
-    def fake_extract_fn(**kwargs):
-        assert Path(kwargs["video_path"]) == source_video
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(2):
-            (frames_dir / f"frame_{idx:06d}.jpg").write_text("x", encoding="utf-8")
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    def fake_infer_fn(runner_config):
-        payload = _fake_payload(frame_count=2)
-        Path(runner_config.output_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(runner_config.output_json).write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-        return payload
-
-    summary = run_camera_pipeline(
-        camera_id="camera_a",
-        source_video=str(source_video),
-        session_dir=tmp_path / "session",
-        config=config,
-        compress_fn=lambda **kwargs: (_ for _ in ()).throw(
-            AssertionError("compress_fn should not be called when skip_compress=True")
-        ),
-        extract_fn=fake_extract_fn,
-        infer_fn=fake_infer_fn,
-    )
-
-    assert summary.schema_valid
-
-
-def test_run_camera_pipeline_uses_ultralytics_backend_config(tmp_path: Path):
-    source_video = tmp_path / "input.mp4"
-    source_video.write_text("fake", encoding="utf-8")
-
-    config = PipelineConfig(
-        video_a=str(source_video),
-        video_b=None,
-        output_dir=str(tmp_path / "out"),
+    seen: dict[str, Any] = {}
+    s_u, _ = _ultra(
+        "ultra",
+        n=2,
         checkpoint_path="",
         mhr_path="",
-        inference_backend="ultralytics",
         ultralytics_model_path="yolo11n-pose.pt",
         tracker_backend="internal",
         tracker_name="bytetrack",
-        dry_run=True,
+        seen=seen,
     )
-
-    def fake_extract_fn(**kwargs):
-        frames_dir = Path(kwargs["frames_dir"])
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(2):
-            (frames_dir / f"frame_{idx:06d}.jpg").write_text("x", encoding="utf-8")
-        return FrameExtractionResult(
-            video_path=Path(kwargs["video_path"]),
-            frames_dir=frames_dir,
-            frame_rate=float(kwargs["frame_rate"]),
-            frame_paths=sorted(frames_dir.glob("frame_*.jpg")),
-            command=[],
-            executed=False,
-        )
-
-    seen = {}
-
-    def fake_infer_fn(runner_config):
-        seen["runner_class"] = runner_config.__class__.__name__
-        seen["model_path"] = runner_config.model_path
-        payload = _fake_payload(frame_count=2)
-        Path(runner_config.output_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(runner_config.output_json).write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
-        return payload
-
-    summary = run_camera_pipeline(
-        camera_id="camera_a",
-        source_video=str(source_video),
-        session_dir=tmp_path / "session",
-        config=config,
-        compress_fn=lambda **kwargs: CompressionResult(
-            input_path=Path(kwargs["input_path"]),
-            output_path=Path(kwargs["output_path"]),
-            command=[],
-            executed=False,
-        ),
-        extract_fn=fake_extract_fn,
-        infer_fn=fake_infer_fn,
-    )
-
-    assert summary.schema_valid
-    assert seen["runner_class"] == "UltraRunnerConfig"
-    assert seen["model_path"] == "yolo11n-pose.pt"
+    assert s_u.schema_valid and seen["cls"] == "UltraRunnerConfig"
+    assert seen["model"] == "yolo11n-pose.pt"
 
 
-def test_run_pipeline_parallel_cameras_keeps_order(tmp_path: Path):
-    """--parallel-cameras runs cameras concurrently but reports them A then B."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
+@pytest.mark.parametrize(
+    ("has_a", "has_b", "parallel", "expected"),
+    [
+        (True, True, False, ["camera_a", "camera_b"]),
+        (False, True, False, ["camera_b"]),
+        (True, True, True, ["camera_a", "camera_b"]),
+    ],
+)
+def test_run_pipeline_camera_selection_and_parallel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_a: bool,
+    has_b: bool,
+    parallel: bool,
+    expected: list[str],
+) -> None:
+    va = tmp_path / "a.mp4" if has_a else None
+    vb = tmp_path / "b.mp4" if has_b else None
+    for p in (va, vb):
+        if p:
+            p.write_text("v", "utf-8")
+    bar = threading.Barrier(2, timeout=5) if parallel else None
 
-    from video_inference import pipeline as pipeline_module
+    def run_cam(*args):
+        if bar is not None:
+            bar.wait()
+        return _cam_summary(*args)
 
-    video_a = tmp_path / "a.mp4"
-    video_b = tmp_path / "b.mp4"
-    video_a.write_text("a", encoding="utf-8")
-    video_b.write_text("b", encoding="utf-8")
-    config = PipelineConfig(
-        video_a=str(video_a),
-        video_b=str(video_b),
+    monkeypatch.setattr(pipeline_module, "run_camera_pipeline", run_cam)
+    cfg = PipelineConfig(
+        video_a=str(va) if va else None,
+        video_b=str(vb) if vb else None,
         output_dir=str(tmp_path / "out"),
+        checkpoint_path="fake.ckpt",
+        mhr_path="fake_mhr.pt",
         dry_run=True,
-        parallel_cameras=True,
+        parallel_cameras=parallel,
     )
-    barrier = threading.Barrier(2, timeout=5)
+    kw = {"executor_factory": ThreadPoolExecutor} if parallel else {}
+    summary = run_pipeline(cfg, **kw)
+    assert summary["overall_valid"]
+    assert [c["camera_id"] for c in summary["cameras"]] == expected
 
-    def fake_run_camera_pipeline(camera_id, source_video, session_dir, config):
-        barrier.wait()  # deadlocks (times out) unless both cameras run at once
-        return CameraPipelineSummary(
-            camera_id=camera_id,
-            source_video=source_video,
-            compressed_video="",
-            frames_dir="",
-            raw_output_json="",
-            schema_valid=True,
-            frame_count=1,
-            errors=[],
-        )
 
-    original = pipeline_module.run_camera_pipeline
-    try:
-        pipeline_module.run_camera_pipeline = fake_run_camera_pipeline
-        summary = run_pipeline(config, executor_factory=ThreadPoolExecutor)
-    finally:
-        pipeline_module.run_camera_pipeline = original
-    assert [c["camera_id"] for c in summary["cameras"]] == ["camera_a", "camera_b"]
+def test_pipeline_achieved_fps_zero_det_and_dry_run(tmp_path: Path) -> None:
+    seen: dict[str, Any] = {}
+    s, cdir = _run_cam(
+        tmp_path,
+        n=0,
+        fps_out=4.0,
+        payload={"frames": []},
+        seen=seen,
+        inference_backend="ultralytics",
+        frame_rate=5.0,
+        skip_compress=True,
+        dry_run=False,
+    )
+    assert seen["fps"] == 4.0 and not s.schema_valid
+    assert any("empty" in e for e in s.errors)
+    assert "frame_idx" in (cdir / "tracks_2d.csv").read_text("utf-8")
+
+    dry, _ = _run_cam(
+        tmp_path / "dry",
+        n=0,
+        fps_out=4.0,
+        default_infer=True,
+        inference_backend="ultralytics",
+        skip_compress=True,
+        dry_run=True,
+    )
+    assert dry.schema_valid and dry.frame_count == 0

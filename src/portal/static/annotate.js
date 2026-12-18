@@ -1,5 +1,4 @@
 // Parent/child anchor labeling page.
-// The CSRF token and job id come from data attributes on #annotate-form.
 (function () {
   const form = document.getElementById("annotate-form");
   const CSRF_TOKEN = form.dataset.csrfToken;
@@ -9,115 +8,84 @@
   const progress = document.getElementById("annotate-progress");
   const state = {};
 
+  const svgEl = (tag, attrs) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+
   function updateProgress() {
-    let done = 0;
-    let skipped = 0;
-    Object.values(state).forEach((cam) =>
-      Object.values(cam).forEach((entry) => {
-        done += 1;
-        if (entry.skipped) skipped += 1;
-      })
-    );
-    progress.textContent =
-      done + " of " + cards.length + " labeled" + (skipped ? " (" + skipped + " skipped)" : "");
+    const all = Object.values(state).flatMap((cam) => Object.values(cam));
+    const skipped = all.filter((e) => e.skipped).length;
+    progress.textContent = `${all.length} of ${cards.length} labeled` + (skipped ? ` (${skipped} skipped)` : "");
   }
 
-  // Outline the chosen parent's box on the frame (the colored boxes are
-  // already drawn into the image). Coordinates are image pixels.
   function markParentBox(card, btn) {
     const svg = card.querySelector(".anchor-frame svg");
     const img = card.querySelector(".anchor-frame img");
     if (!svg || !img) return;
     svg.replaceChildren();
-    if (!btn || !btn.dataset.bbox || !img.naturalWidth) return;
+    if (!btn || !btn.dataset.bbox) return;
+    if (!img.naturalWidth) {
+      img.addEventListener("load", () => { if (btn.classList.contains("chosen")) markParentBox(card, btn); }, { once: true });
+      return;
+    }
     const [x1, y1, x2, y2] = btn.dataset.bbox.split(",").map(Number);
-    svg.setAttribute("viewBox", "0 0 " + img.naturalWidth + " " + img.naturalHeight);
-    const rect = document.createElementNS(SVG_NS, "rect");
-    rect.setAttribute("class", "box-parent");
-    rect.setAttribute("x", x1);
-    rect.setAttribute("y", y1);
-    rect.setAttribute("width", x2 - x1);
-    rect.setAttribute("height", y2 - y1);
     const size = Math.round(img.naturalHeight / 18);
-    const label = document.createElementNS(SVG_NS, "text");
-    label.setAttribute("class", "box-parent-label");
-    label.setAttribute("x", x1 + 6);
-    label.setAttribute("y", y1 + size + 4);
-    label.setAttribute("font-size", size);
+    svg.setAttribute("viewBox", `0 0 ${img.naturalWidth} ${img.naturalHeight}`);
+    const label = svgEl("text", { class: "box-parent-label", x: x1 + 6, y: y1 + size + 4, "font-size": size });
     label.textContent = "PARENT";
-    svg.append(rect, label);
+    svg.append(svgEl("rect", { class: "box-parent", x: x1, y: y1, width: x2 - x1, height: y2 - y1 }), label);
   }
 
-  function setBtnState(card, choice) {
-    card.querySelectorAll("button").forEach((b) => {
-      b.classList.toggle("chosen", b === choice);
-      b.setAttribute("aria-pressed", b === choice ? "true" : "false");
-    });
-    const skipped = choice.classList.contains("skip-btn");
+  cards.forEach((c) => c.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", "false")));
+
+  form.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".track-btn, .skip-btn");
+    if (!btn) return;
+    const card = btn.closest(".anchor-card");
+    const cam = btn.dataset.camera;
+    const idx = btn.dataset.anchor;
+    const skipped = btn.classList.contains("skip-btn");
+    state[cam] = state[cam] || {};
+    if (skipped) {
+      state[cam][idx] = { anchor_idx: parseInt(idx, 10), skipped: true };
+    } else {
+      const parent = parseInt(btn.dataset.parent, 10);
+      const others = Array.from(card.querySelectorAll(".track-btn")).map((b) => parseInt(b.dataset.parent, 10)).filter((t) => t !== parent);
+      state[cam][idx] = { anchor_idx: parseInt(idx, 10), parent_track_id: parent, child_track_id: others[0] };
+    }
+    Portal.setToggleGroup(card.querySelectorAll("button"), btn);
     card.classList.toggle("is-labeled", !skipped);
     card.classList.toggle("is-skipped", skipped);
-    card.querySelector(".anchor-state").textContent = skipped
-      ? "Skipped"
-      : "Parent: track " + choice.dataset.parent;
-    markParentBox(card, skipped ? null : choice);
+    card.querySelector(".anchor-state").textContent = skipped ? "Skipped" : "Parent: track " + btn.dataset.parent;
+    markParentBox(card, skipped ? null : btn);
     updateProgress();
-  }
-
-  cards.forEach((card) => {
-    card.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", "false"));
-    card.querySelectorAll(".track-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const cam = btn.dataset.camera;
-        const idx = btn.dataset.anchor;
-        const parent = parseInt(btn.dataset.parent, 10);
-        const others = Array.from(card.querySelectorAll(".track-btn"))
-          .map((b) => parseInt(b.dataset.parent, 10))
-          .filter((t) => t !== parent);
-        state[cam] = state[cam] || {};
-        state[cam][idx] = {
-          anchor_idx: parseInt(idx, 10),
-          parent_track_id: parent,
-          child_track_id: others[0],
-        };
-        setBtnState(card, btn);
-      });
-    });
-    const skip = card.querySelector(".skip-btn");
-    if (skip) {
-      skip.addEventListener("click", () => {
-        const cam = skip.dataset.camera;
-        const idx = skip.dataset.anchor;
-        state[cam] = state[cam] || {};
-        state[cam][idx] = { anchor_idx: parseInt(idx, 10), skipped: true };
-        setBtnState(card, skip);
-      });
-    }
   });
 
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const submit = form.querySelector("button[type=submit]");
-    const payload = {};
-    Object.keys(state).forEach((cam) => {
-      payload[cam] = Object.values(state[cam]);
-    });
+    const payload = Object.fromEntries(Object.entries(state).map(([cam, v]) => [cam, Object.values(v)]));
     submit.disabled = true;
-    const res = await fetch(ev.target.action, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-csrf-token": CSRF_TOKEN },
-      body: JSON.stringify({ annotations: payload }),
-    });
-    if (res.ok) {
-      window.location = "/jobs/" + JOB_ID;
-      return;
-    }
-    let detail = await res.text();
     try {
-      detail = JSON.parse(detail).detail || detail;
+      const res = await fetch(ev.target.action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "x-csrf-token": CSRF_TOKEN },
+        credentials: "same-origin",
+        body: JSON.stringify({ annotations: payload }),
+      });
+      if (Portal.authExpired(res)) {
+        alert(Portal.RELOGIN_MSG);
+      } else if (res.ok) {
+        window.location = "/jobs/" + JOB_ID;
+        return;
+      } else {
+        alert(Portal.errorText(await res.text(), res.status));
+      }
     } catch (err) {
-      // Not JSON: show the text as is.
+      alert("Could not reach the portal. Your labels are still on this page — please try submitting again.");
     }
-    alert(detail);
     submit.disabled = false;
   });
 })();
