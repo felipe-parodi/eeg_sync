@@ -24,10 +24,12 @@ HEAD_CLASS_ID = 1
 
 DEFAULT_INPUT_SIZE = 640
 DEFAULT_HEAD_THR = 0.35
+DEFAULT_EXTRA_HEAD_CONF = 0.45
 DEFAULT_PERSON_THR = 0.30
 DEFAULT_HEAD_NMS_IOU = 0.40
 DEFAULT_HEAD_NMS_IOA = 0.60
 DEFAULT_PERSON_NMS_IOU = 0.80
+DEFAULT_CLUTTER_HEAD_IOA = 0.50
 
 
 class FilteredDetections(NamedTuple):
@@ -135,6 +137,79 @@ def max_people_for_timestamp(
     return default_max
 
 
+def apply_clutter_gate_to_detections(
+    raw_det: dict[str, np.ndarray],
+    keep_person_mask: Sequence[bool] | np.ndarray,
+    *,
+    head_ioa_thr: float = DEFAULT_CLUTTER_HEAD_IOA,
+) -> dict[str, np.ndarray]:
+    """Drop SigLIP-rejected clutter persons and any stray heads contained in them.
+
+    Run this **before** :func:`filter_window_aware` (or pass ``keep_person_mask``
+    directly to :func:`filter_window_aware`) so high-scoring coats/curtains are
+    removed prior to ``max_people`` truncation and cannot steal a slot from a
+    real person or leave behind a stray head box.
+
+    Args:
+        raw_det: Dict with ``boxes`` (N, 4), ``scores`` (N,), ``labels`` (N,).
+        keep_person_mask: Boolean mask aligned with the person detections in
+            ``raw_det`` (``labels == PERSON_CLASS_ID``), or full-length ``(N,)``
+            aligned with ``raw_det["boxes"]``. ``True`` keeps the person;
+            ``False`` marks it as rejected clutter.
+        head_ioa_thr: Drop any head box whose intersection-over-head-area
+            (``inter / head_area``) with any rejected clutter person box is
+            ``>= head_ioa_thr`` (default ``0.50``).
+
+    Returns:
+        Filtered copy of ``raw_det`` with rejected clutter person boxes and
+        clutter-contained head boxes removed.
+    """
+    boxes = np.asarray(raw_det["boxes"], dtype=np.float32).reshape(-1, 4)
+    scores = np.asarray(raw_det["scores"], dtype=np.float32).reshape(-1)
+    labels = np.asarray(raw_det["labels"], dtype=np.int64).reshape(-1)
+
+    person_idx = np.flatnonzero(labels == PERSON_CLASS_ID)
+    mask_arr = np.asarray(keep_person_mask, dtype=bool).reshape(-1)
+    if len(mask_arr) == len(person_idx):
+        person_keep = mask_arr
+    elif len(mask_arr) == len(boxes):
+        person_keep = mask_arr[person_idx]
+    else:
+        raise ValueError(
+            f"keep_person_mask length {len(mask_arr)} does not match person "
+            f"count {len(person_idx)} (or total detections {len(boxes)})."
+        )
+
+    keep_all = np.ones(len(boxes), dtype=bool)
+    rejected_person_idx = person_idx[~person_keep]
+    keep_all[rejected_person_idx] = False
+
+    if len(rejected_person_idx) > 0:
+        clutter_boxes = boxes[rejected_person_idx]
+        thr = float(head_ioa_thr)
+        for h_idx in np.flatnonzero(labels == HEAD_CLASS_ID):
+            hb = boxes[h_idx]
+            h_area = max(
+                1e-6,
+                (float(hb[2]) - float(hb[0])) * (float(hb[3]) - float(hb[1])),
+            )
+            for cb in clutter_boxes:
+                ix1 = max(float(hb[0]), float(cb[0]))
+                iy1 = max(float(hb[1]), float(cb[1]))
+                ix2 = min(float(hb[2]), float(cb[2]))
+                iy2 = min(float(hb[3]), float(cb[3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter / h_area >= thr:
+                    keep_all[h_idx] = False
+                    break
+
+    return {
+        "boxes": boxes[keep_all].astype(np.float32, copy=False),
+        "scores": scores[keep_all].astype(np.float32, copy=False),
+        "labels": labels[keep_all].astype(np.int64, copy=False),
+    }
+
+
 def filter_window_aware(
     raw_det: dict[str, np.ndarray],
     *,
@@ -144,12 +219,21 @@ def filter_window_aware(
     head_nms_iou: float = DEFAULT_HEAD_NMS_IOU,
     head_nms_ioa: float = DEFAULT_HEAD_NMS_IOA,
     person_nms_iou: float = DEFAULT_PERSON_NMS_IOU,
+    keep_person_mask: Sequence[bool] | np.ndarray | None = None,
+    clutter_head_ioa_thr: float = DEFAULT_CLUTTER_HEAD_IOA,
+    extra_head_conf: float | None = DEFAULT_EXTRA_HEAD_CONF,
 ) -> FilteredDetections:
     """Apply window-aware cardinality cap + head-anchored 1-to-1 person selection.
 
     Steps:
+    0. Optional pre-truncation clutter gate (when ``keep_person_mask`` is
+       provided): drops rejected clutter persons and any stray heads whose
+       intersection-over-head-area with a rejected clutter box is
+       ``>= clutter_head_ioa_thr``.
     1. Head NMS (``iou >= 0.40`` or ``ioa >= 0.60``) to remove nested double-head
-       boxes, capped at ``max_people``.
+       boxes, capped at ``max_people``. When ``max_people > 2``, rank ``>= 2``
+       extra heads also require ``score >= extra_head_conf`` (default ``0.45``)
+       while keeping ``head_thr`` (``0.35``) for the primary two dyad heads.
     2. Light Person NMS (``iou >= 0.80``, NO ``ioa`` containment suppression so
        a child nested inside a hugging parent box survives).
     3. 1-to-1 Hungarian head-anchored person matching eliminating CrowdHuman
@@ -166,15 +250,34 @@ def filter_window_aware(
         head_nms_iou: IoU threshold for head NMS.
         head_nms_ioa: IoA containment threshold for head NMS.
         person_nms_iou: IoU threshold for light exact-duplicate person NMS.
+        keep_person_mask: Optional boolean mask aligned with person rows in
+            ``raw_det`` (or full-length ``raw_det["boxes"]``) from SigLIP 2
+            clutter gating; applied BEFORE ``max_people`` truncation.
+        clutter_head_ioa_thr: Intersection-over-head-area threshold for
+            dropping stray head boxes inside rejected clutter person boxes.
+        extra_head_conf: Stricter confidence floor for rank ``>= 2`` heads when
+            ``max_people > 2`` (default ``0.45``). Pass ``None`` to disable.
 
     Returns:
         :class:`FilteredDetections` ``(person_boxes, person_scores, head_boxes, head_scores)``.
     """
+    if max_people <= 0:
+        empty_b = np.zeros((0, 4), dtype=np.float32)
+        empty_s = np.zeros((0,), dtype=np.float32)
+        return FilteredDetections(empty_b, empty_s, empty_b.copy(), empty_s.copy())
+
+    if keep_person_mask is not None:
+        raw_det = apply_clutter_gate_to_detections(
+            raw_det,
+            keep_person_mask,
+            head_ioa_thr=clutter_head_ioa_thr,
+        )
+
     boxes = np.asarray(raw_det["boxes"], dtype=np.float32).reshape(-1, 4)
     scores = np.asarray(raw_det["scores"], dtype=np.float32).reshape(-1)
     labels = np.asarray(raw_det["labels"], dtype=np.int64).reshape(-1)
 
-    if max_people <= 0 or len(boxes) == 0:
+    if len(boxes) == 0:
         empty_b = np.zeros((0, 4), dtype=np.float32)
         empty_s = np.zeros((0,), dtype=np.float32)
         return FilteredDetections(empty_b, empty_s, empty_b.copy(), empty_s.copy())
@@ -187,6 +290,13 @@ def filter_window_aware(
     # 1. Head NMS (kills nested double-head boxes) + window cardinality cap.
     if len(hb):
         hk = nms_boxes(hb, hs, iou_thr=head_nms_iou, ioa_thr=head_nms_ioa)[:max_people]
+        if max_people > 2 and extra_head_conf is not None and len(hk) > 2:
+            extra_thr = float(extra_head_conf)
+            hk = [
+                idx
+                for rank, idx in enumerate(hk)
+                if rank < 2 or float(hs[idx]) >= extra_thr
+            ]
         hb, hs = hb[hk], hs[hk]
 
     # 2. Light Person NMS (exact duplicates only; never IoA-kill a child inside a hug).
@@ -749,25 +859,16 @@ def build_awiros_state_dict(raw: dict[str, Any]) -> dict[str, Any]:
     return hf_sd
 
 
-def load_awiros_rtdetrv4s(
-    weights_path: str | Path,
-    device: str = "cuda",
-) -> Any:
-    """Load Awiros CrowdHuman RT-DETRv4-S into ``transformers.DFineForObjectDetection``.
+def resolve_awiros_weights_path(weights_path: str | Path) -> Path:
+    """Resolve an Awiros RT-DETRv4-S ``.safetensors`` file from a path or directory.
 
-    Args:
-        weights_path: Path to ``best_stg2.safetensors`` (or a directory
-            containing it).
-        device: Torch device string (``"cuda"``, ``"cuda:0"``, ``"cpu"``, ...).
-
-    Returns:
-        Evaluated ``DFineForObjectDetection`` model on ``device`` with SiLU
-        activations patched across all decoder MLPs.
+    When given a directory (for example a cloned repository containing both
+    ``rf-detr*`` and ``rt-detrv4s*`` checkpoints), prefers
+    ``best_stg2.safetensors`` directly inside the directory, then
+    ``*rt-detrv4s*/best_stg2.safetensors``, then any
+    ``*rt-detrv4s*/*.safetensors``, before falling back to other
+    ``.safetensors`` files.
     """
-    import torch.nn as nn
-    from safetensors.torch import load_file
-    from transformers import DFineConfig, DFineForObjectDetection, HGNetV2Config
-
     ckpt = Path(weights_path)
     if ckpt.is_dir():
         candidate = ckpt / "best_stg2.safetensors"
@@ -785,6 +886,29 @@ def load_awiros_rtdetrv4s(
             ckpt = matches[0]
     if not ckpt.exists():
         raise FileNotFoundError(f"Awiros RT-DETRv4-S weights not found: {ckpt}")
+    return ckpt
+
+
+def load_awiros_rtdetrv4s(
+    weights_path: str | Path,
+    device: str = "cuda",
+) -> Any:
+    """Load Awiros CrowdHuman RT-DETRv4-S into ``transformers.DFineForObjectDetection``.
+
+    Args:
+        weights_path: Path to ``best_stg2.safetensors`` (or a directory
+            containing it).
+        device: Torch device string (``"cuda"``, ``"cuda:0"``, ``"cpu"``, ...).
+
+    Returns:
+        Evaluated ``DFineForObjectDetection`` model on ``device`` with SiLU
+        activations patched across all decoder MLPs.
+    """
+    ckpt = resolve_awiros_weights_path(weights_path)
+
+    import torch.nn as nn
+    from safetensors.torch import load_file
+    from transformers import DFineConfig, DFineForObjectDetection, HGNetV2Config
 
     raw = load_file(str(ckpt))
     hg_cfg = HGNetV2Config(

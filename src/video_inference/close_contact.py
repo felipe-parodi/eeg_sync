@@ -65,6 +65,7 @@ DEFAULT_BONE_RATIO_THRESH = 1.8
 DEFAULT_VEL_BODY_H_THRESH = 0.6
 DEFAULT_RTS_SIGMA = 3.0
 DEFAULT_RTS_Q_ACC = 18.0
+DEFAULT_MIN_SEED_HEIGHT_RATIO = 0.45
 
 
 @dataclass
@@ -93,6 +94,91 @@ class Sam2WindowResult:
     timing: dict[str, float | int]
 
 
+def ensure_body_seed_box(
+    box: Sequence[float] | np.ndarray,
+    img_w: int,
+    img_h: int,
+    *,
+    head_box: Sequence[float] | np.ndarray | None = None,
+    partner_box: Sequence[float] | np.ndarray | None = None,
+    min_height_ratio: float = DEFAULT_MIN_SEED_HEIGHT_RATIO,
+) -> np.ndarray:
+    """Expand a head-only/partial SAM 2.1 seed box to a safe body-proportion floor.
+
+    During lap-hug or storybook occlusions, a detector can emit a tiny head-only
+    person box. Seeding SAM 2.1 with that box traps the mask on the head. This
+    helper checks the box height/width against optional ``partner_box`` height
+    (``min_height_ratio * partner_h``), optional ``head_box`` proportions
+    (``>= 3.0 * head_h``, ``>= 1.8 * head_w``), or a compact head-sized
+    standalone fallback, expanding downward from the top edge and outward
+    around the horizontal center, clamped to ``[0, img_w] x [0, img_h]``.
+
+    Boxes that already meet the floor are returned unchanged (clamped to bounds).
+
+    Args:
+        box: Seed box ``(x1, y1, x2, y2)`` in pixels.
+        img_w: Frame width in pixels.
+        img_h: Frame height in pixels.
+        head_box: Optional matched head box ``(x1, y1, x2, y2)`` in pixels.
+        partner_box: Optional partner/adult person box ``(x1, y1, x2, y2)`` in
+            pixels used to scale the minimum body height floor.
+        min_height_ratio: Minimum ratio of seed box height to ``partner_box``
+            height (default ``0.45``).
+
+    Returns:
+        ``(4,)`` float32 ``xyxy`` box clamped to ``[0, img_w] x [0, img_h]``.
+    """
+    if img_w <= 0 or img_h <= 0:
+        raise ValueError(f"Expected positive image size, got ({img_w}, {img_h}).")
+
+    b = np.asarray(box, dtype=np.float64).reshape(4)
+    x1, x2 = min(float(b[0]), float(b[2])), max(float(b[0]), float(b[2]))
+    y1, y2 = min(float(b[1]), float(b[3])), max(float(b[1]), float(b[3]))
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+
+    ratio = max(0.0, float(min_height_ratio))
+    target_h = bh
+    target_w = bw
+
+    if partner_box is not None:
+        pb = np.asarray(partner_box, dtype=np.float64).reshape(4)
+        partner_h = abs(float(pb[3]) - float(pb[1]))
+        if partner_h > 1.0:
+            target_h = max(target_h, ratio * partner_h)
+
+    if head_box is not None:
+        hb = np.asarray(head_box, dtype=np.float64).reshape(4)
+        hx1, hx2 = min(float(hb[0]), float(hb[2])), max(float(hb[0]), float(hb[2]))
+        hy1, hy2 = min(float(hb[1]), float(hb[3])), max(float(hb[1]), float(hb[3]))
+        head_w = max(1.0, hx2 - hx1)
+        head_h = max(1.0, hy2 - hy1)
+        target_h = max(target_h, 3.0 * head_h)
+        target_w = max(target_w, 1.8 * head_w)
+        if target_h > bh or target_w > bw:
+            y1 = min(y1, hy1)
+
+    if partner_box is None and head_box is None:
+        if bh < 1.5 * bw and bh < 0.25 * float(img_h):
+            target_h = max(target_h, 2.8 * bh)
+            target_w = max(target_w, 1.5 * bw)
+
+    if target_h > bh:
+        target_w = max(target_w, 0.55 * target_h)
+        y2 = max(y2, y1 + target_h)
+
+    if target_w > bw:
+        cx = 0.5 * (x1 + x2)
+        x1 = min(x1, cx - 0.5 * target_w)
+        x2 = max(x2, cx + 0.5 * target_w)
+
+    x1 = float(np.clip(x1, 0.0, float(img_w)))
+    x2 = float(np.clip(x2, 0.0, float(img_w)))
+    y1 = float(np.clip(y1, 0.0, float(img_h)))
+    y2 = float(np.clip(y2, 0.0, float(img_h)))
+    return np.array([x1, y1, x2, y2], dtype=np.float32)
+
+
 def build_seed_prompts(
     boxes_by_obj: Mapping[int, Sequence[float]],
     keypoints_by_obj: Mapping[int, np.ndarray] | None = None,
@@ -100,6 +186,9 @@ def build_seed_prompts(
     obj_ids: Sequence[int] | None = None,
     min_point_dist_px: float = 16.0,
     kp_conf_thr: float = 0.35,
+    image_size: tuple[int, int] | None = None,
+    head_boxes_by_obj: Mapping[int, Sequence[float]] | None = None,
+    min_body_height_ratio: float = DEFAULT_MIN_SEED_HEIGHT_RATIO,
 ) -> tuple[
     list[list[list[float]]],
     list[list[list[list[float]]]],
@@ -120,6 +209,13 @@ def build_seed_prompts(
             collide.
         kp_conf_thr: Minimum keypoint confidence for head/shoulder/hip prompt
             points.
+        image_size: Optional ``(img_w, img_h)``; when provided, applies
+            :func:`ensure_body_seed_box` to each seed box so head-only partial
+            boxes are expanded to a safe body-proportion floor.
+        head_boxes_by_obj: Optional mapping ``obj_id -> (x1, y1, x2, y2)`` head
+            boxes forwarded to :func:`ensure_body_seed_box` when ``image_size``
+            is set.
+        min_body_height_ratio: Ratio forwarded to :func:`ensure_body_seed_box`.
 
     Returns:
         ``(input_boxes, input_points, input_labels)`` shaped for
@@ -140,6 +236,23 @@ def build_seed_prompts(
         box = [float(v) for v in boxes_by_obj[oid]]
         if len(box) != 4:
             raise ValueError(f"Expected 4 box coordinates for obj_id={oid}, got {box}.")
+        if image_size is not None:
+            img_w, img_h = int(image_size[0]), int(image_size[1])
+            others = [boxes_by_obj[other] for other in ordered_ids if other != oid]
+            partner = (
+                max(others, key=lambda b: abs(float(b[3]) - float(b[1])))
+                if others
+                else None
+            )
+            hbox = None if head_boxes_by_obj is None else head_boxes_by_obj.get(oid)
+            box = ensure_body_seed_box(
+                box,
+                img_w,
+                img_h,
+                head_box=hbox,
+                partner_box=partner,
+                min_height_ratio=min_body_height_ratio,
+            ).tolist()
         obj_boxes.append(box)
         pts: list[list[float]] = []
         kps = None if keypoints_by_obj is None else keypoints_by_obj.get(oid)

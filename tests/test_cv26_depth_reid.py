@@ -88,7 +88,7 @@ def test_siglip2_clutter_bank_scoring_and_default_threshold() -> None:
 
 
 def test_siglip2_backend_and_hybrid_reid_mocked() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     # 8 prompts total: 2 person + 2 role + 2 bank_pos + 4 bank_neg = 10 prompts
     class _FakeProcessor:
@@ -314,7 +314,7 @@ def test_da3_metric_formula_and_focal_length() -> None:
 
 
 def test_build_da3_state_dict_maps_all_402_depth_weights() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     # Synthesize minimal DA3METRIC-LARGE raw state dict with exact key names & shapes
     raw: dict[str, torch.Tensor] = {
@@ -386,7 +386,7 @@ def test_build_da3_state_dict_maps_all_402_depth_weights() -> None:
 
 
 def test_predict_metric_depth_batch_mocked() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     class _FakeDA3:
         def parameters(self):

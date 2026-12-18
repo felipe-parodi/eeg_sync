@@ -16,12 +16,14 @@ import pytest
 from video_inference.awiros_head import (
     HEAD_CLASS_ID,
     PERSON_CLASS_ID,
+    apply_clutter_gate_to_detections,
     detect_persons_and_heads,
     filter_window_aware,
     find_close_contact_windows,
     iou_ioa,
     max_people_for_timestamp,
     nms_boxes,
+    resolve_awiros_weights_path,
 )
 from video_inference.close_contact import (
     ANAT_BONES,
@@ -29,6 +31,7 @@ from video_inference.close_contact import (
     apply_crop_partner_dimming,
     build_seed_prompts,
     compute_reference_bone_lengths,
+    ensure_body_seed_box,
     fuse_bidirectional_masks,
     masks_to_boxes,
     rts_kalman_smooth_joint,
@@ -158,7 +161,7 @@ def test_iou_ioa_and_nms_boxes() -> None:
 
 
 def test_detect_persons_and_heads_mocked_model() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     class _FakeDetr:
         def parameters(self):
@@ -306,7 +309,7 @@ def test_fuse_bidirectional_masks_mutually_exclusive_with_distractor() -> None:
 
 
 def test_run_bidirectional_sam2_mocked() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     calls = {"init": [], "prop": []}
 
@@ -369,7 +372,7 @@ def test_run_bidirectional_sam2_mocked() -> None:
 
 
 def test_mask_gated_vitpose_dimming_and_heatmap_suppression() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     # Crop-space partner dimming: eroded partner mask moves alpha=0.25 toward ImageNet mean.
     img = np.full((60, 60, 3), 240, dtype=np.uint8)
@@ -593,9 +596,9 @@ def test_compute_reference_bone_lengths_and_table_cli(tmp_path: Path) -> None:
 
 def test_run_bidirectional_sam2_copies_obj_ids_and_supports_asymmetric_end() -> None:
     """Regression test: HF Sam2VideoModel mutates obj_ids in-place during pass 1."""
-    from types import SimpleNamespace
+    torch = pytest.importorskip("torch")
 
-    import torch
+    from types import SimpleNamespace
 
     from video_inference.close_contact import run_bidirectional_sam2
 
@@ -678,11 +681,9 @@ def test_rts_smooth_scales_velocity_by_frame_height_and_clamps_boundary() -> Non
 
 
 def test_load_awiros_rtdetrv4s_prefers_rtdetrv4s_over_rfdetr(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    """Repo dir with ckpts/rf-detr* and ckpts/rt-detrv4s* must select rt-detrv4s."""
-    from video_inference import awiros_head
-
+    """Pure-Python path resolution prefers rt-detrv4s over rf-detr without torch/safetensors."""
     rf_dir = tmp_path / "ckpts" / "rf-detr-nano"
     rt_dir = tmp_path / "ckpts" / "rt-detrv4s-cradiov4-so400m"
     rf_dir.mkdir(parents=True)
@@ -691,17 +692,197 @@ def test_load_awiros_rtdetrv4s_prefers_rtdetrv4s_over_rfdetr(
     target = rt_dir / "best_stg2.safetensors"
     target.write_bytes(b"rt")
 
-    loaded: list[str] = []
+    assert resolve_awiros_weights_path(tmp_path) == target
+    assert resolve_awiros_weights_path(target) == target
 
-    def fake_load_file(path: str):
-        loaded.append(path)
-        raise RuntimeError("sentinel-stop-after-path-resolution")
+    # Direct best_stg2.safetensors inside a directory takes priority.
+    direct = tmp_path / "best_stg2.safetensors"
+    direct.write_bytes(b"direct")
+    assert resolve_awiros_weights_path(tmp_path) == direct
 
-    import safetensors.torch
+    # Missing file or empty directory raises FileNotFoundError cleanly.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        resolve_awiros_weights_path(empty_dir)
+    with pytest.raises(FileNotFoundError):
+        resolve_awiros_weights_path(tmp_path / "does_not_exist.safetensors")
 
-    monkeypatch.setattr(safetensors.torch, "load_file", fake_load_file)
-    try:
-        awiros_head.load_awiros_rtdetrv4s(tmp_path, device="cpu")
-    except RuntimeError as exc:
-        assert "sentinel-stop-after-path-resolution" in str(exc)
-    assert loaded == [str(target)]
+
+def test_clutter_gate_before_max2_rescues_child_and_drops_stray_head() -> None:
+    """High-scoring coat clutter (0.72) is dropped BEFORE max=2 so child (0.59) survives."""
+    parent_box = [100.0, 80.0, 260.0, 440.0]
+    coat_box = [700.0, 60.0, 860.0, 400.0]  # high-scoring teal/wall coat clutter
+    child_box = [320.0, 200.0, 430.0, 410.0]  # real child with lower score (0.59)
+
+    parent_head = [150.0, 85.0, 205.0, 145.0]
+    stray_coat_head = [745.0, 90.0, 805.0, 150.0]  # 100% inside coat_box (ioa=1.0)
+    child_head = [345.0, 205.0, 395.0, 255.0]
+
+    raw = {
+        "boxes": np.array(
+            [
+                parent_box,
+                coat_box,
+                child_box,
+                parent_head,
+                stray_coat_head,
+                child_head,
+            ],
+            dtype=np.float32,
+        ),
+        "scores": np.array([0.90, 0.72, 0.59, 0.88, 0.65, 0.80], dtype=np.float32),
+        "labels": np.array(
+            [
+                PERSON_CLASS_ID,
+                PERSON_CLASS_ID,
+                PERSON_CLASS_ID,
+                HEAD_CLASS_ID,
+                HEAD_CLASS_ID,
+                HEAD_CLASS_ID,
+            ],
+            dtype=np.int64,
+        ),
+    }
+
+    # Direct helper drops coat person AND its contained stray head (ioa=1.0 >= 0.50).
+    gated_raw = apply_clutter_gate_to_detections(
+        raw, keep_person_mask=[True, False, True], head_ioa_thr=0.50
+    )
+    assert len(gated_raw["boxes"]) == 4  # 2 real persons + 2 real heads
+    assert not any(np.allclose(b, coat_box) for b in gated_raw["boxes"])
+    assert not any(np.allclose(b, stray_coat_head) for b in gated_raw["boxes"])
+    assert any(np.allclose(b, child_box) for b in gated_raw["boxes"])
+
+    # In filter_window_aware(max_people=2): without clutter gate, when child head is
+    # missed, the 0.72 coat steals slot #2 from the 0.59 child.
+    raw_no_child_head = {
+        "boxes": raw["boxes"][:5],
+        "scores": raw["scores"][:5],
+        "labels": raw["labels"][:5],
+    }
+    ungated = filter_window_aware(raw_no_child_head, max_people=2)
+    assert any(np.allclose(b, coat_box, atol=1.0) for b in ungated.person_boxes)
+    assert not any(np.allclose(b, child_box, atol=1.0) for b in ungated.person_boxes)
+
+    # With keep_person_mask applied BEFORE max_people=2: coat + stray head are dropped
+    # first, so the 0.59 child survives into slot #2 and no stray coat head remains!
+    gated = filter_window_aware(
+        raw_no_child_head,
+        max_people=2,
+        keep_person_mask=[True, False, True],
+    )
+    assert len(gated.person_boxes) == 2
+    assert any(np.allclose(b, parent_box, atol=1.0) for b in gated.person_boxes)
+    assert any(np.allclose(b, child_box, atol=1.0) for b in gated.person_boxes)
+    assert not any(np.allclose(b, coat_box, atol=1.0) for b in gated.person_boxes)
+    assert len(gated.head_boxes) == 1
+    assert np.allclose(gated.head_boxes[0], parent_head, atol=1.0)
+
+    # Full-length mask aligned with raw["boxes"] also works, and bad length raises.
+    gated_full = filter_window_aware(
+        raw, max_people=2, keep_person_mask=[True, False, True, True, True, True]
+    )
+    assert len(gated_full.person_boxes) == 2 and len(gated_full.head_boxes) == 2
+    with pytest.raises(ValueError, match="keep_person_mask"):
+        apply_clutter_gate_to_detections(raw, keep_person_mask=[True, False])
+
+
+def test_filter_window_aware_extra_head_conf_suppresses_rank2_ghost() -> None:
+    """Inside extra_person_windows (max_people=4), rank>=2 heads require extra_head_conf."""
+    raw = {
+        "boxes": np.array(
+            [
+                [100, 80, 260, 440],  # P0 parent
+                [320, 190, 440, 420],  # P1 child
+                [150, 85, 205, 145],  # H0 parent (0.88, rank 0)
+                [
+                    350,
+                    195,
+                    400,
+                    245,
+                ],  # H1 child (0.38, rank 1 -> kept by head_thr=0.35!)
+                [360, 340, 392, 372],  # H2 knee ghost (0.36, rank 2 -> dropped < 0.45!)
+            ],
+            dtype=np.float32,
+        ),
+        "scores": np.array([0.92, 0.84, 0.88, 0.38, 0.36], dtype=np.float32),
+        "labels": np.array(
+            [
+                PERSON_CLASS_ID,
+                PERSON_CLASS_ID,
+                HEAD_CLASS_ID,
+                HEAD_CLASS_ID,
+                HEAD_CLASS_ID,
+            ],
+            dtype=np.int64,
+        ),
+    }
+
+    res4 = filter_window_aware(raw, max_people=4, head_thr=0.35, extra_head_conf=0.45)
+    assert len(res4.head_boxes) == 2
+    # Both dyad heads survive (including 0.38 child head!), while 0.36 rank-2 knee ghost is dropped.
+    assert res4.head_scores.tolist() == pytest.approx([0.88, 0.38], abs=1e-5)
+
+    # When all 3 real people are present (parent 0.88, child 0.72, experimenter 0.62)
+    # plus a 0.36 knee ghost (rank 3), all 3 real heads survive and the ghost is dropped.
+    raw_with_exp = {
+        "boxes": np.vstack([raw["boxes"], np.array([[640, 70, 700, 130]], np.float32)]),
+        "scores": np.array([0.92, 0.84, 0.88, 0.72, 0.36, 0.62], dtype=np.float32),
+        "labels": np.append(raw["labels"], np.int64(HEAD_CLASS_ID)),
+    }
+    res4_exp = filter_window_aware(
+        raw_with_exp, max_people=4, head_thr=0.35, extra_head_conf=0.45
+    )
+    assert len(res4_exp.head_boxes) == 3
+    assert res4_exp.head_scores.tolist() == pytest.approx([0.88, 0.72, 0.62], abs=1e-5)
+
+    # Disabling extra_head_conf restores the 0.36 head when explicitly requested.
+    res4_none = filter_window_aware(raw, max_people=4, extra_head_conf=None)
+    assert len(res4_none.head_boxes) == 3
+
+
+def test_ensure_body_seed_box_expands_partial_and_preserves_full() -> None:
+    """Head-only partial seed boxes expand downward/outward to a clamped body floor."""
+    parent_box = np.array([200.0, 80.0, 420.0, 440.0], dtype=np.float32)  # h=360
+    head_only = np.array([280.0, 180.0, 340.0, 245.0], dtype=np.float32)  # 60x65
+    head_box = np.array([282.0, 182.0, 338.0, 240.0], dtype=np.float32)  # 56x58
+
+    # With partner_box: height >= 0.45 * 360 = 162, expanded downward from y1=180.
+    exp_partner = ensure_body_seed_box(
+        head_only, 960, 540, partner_box=parent_box, min_height_ratio=0.45
+    )
+    assert exp_partner[1] == pytest.approx(180.0)
+    assert (exp_partner[3] - exp_partner[1]) >= 0.45 * 360.0 - 1e-3
+    assert (exp_partner[2] - exp_partner[0]) > (head_only[2] - head_only[0])
+
+    # With head_box: height >= 3.0 * 58 = 174 and width >= 1.8 * 56 = 100.8.
+    exp_head = ensure_body_seed_box(head_only, 960, 540, head_box=head_box)
+    assert (exp_head[3] - exp_head[1]) >= 3.0 * 58.0 - 1e-3
+    assert (exp_head[2] - exp_head[0]) >= 1.8 * 56.0 - 1e-3
+
+    # Standalone (no partner/head): tiny head-only square expands, full body untouched.
+    exp_standalone = ensure_body_seed_box(head_only, 960, 540)
+    assert (exp_standalone[3] - exp_standalone[1]) >= 2.8 * 65.0 - 1e-3
+
+    full_child = np.array([300.0, 180.0, 420.0, 400.0], dtype=np.float32)  # 120x220
+    kept_full = ensure_body_seed_box(
+        full_child, 960, 540, head_box=head_box, partner_box=parent_box
+    )
+    assert np.allclose(kept_full, full_child)
+
+    # Clamping near image boundaries stays inside [0, img_w] x [0, img_h].
+    near_edge = np.array([10.0, 470.0, 60.0, 520.0], dtype=np.float32)
+    clamped = ensure_body_seed_box(near_edge, 960, 540, partner_box=parent_box)
+    assert 0.0 <= clamped[0] <= clamped[2] <= 960.0
+    assert 0.0 <= clamped[1] <= clamped[3] <= 540.0
+
+    # Wiring into build_seed_prompts: opt-in via image_size expands child partial seed.
+    in_boxes, _, _ = build_seed_prompts(
+        {0: parent_box.tolist(), 1: head_only.tolist()},
+        obj_ids=[0, 1],
+        image_size=(960, 540),
+        head_boxes_by_obj={1: head_box.tolist()},
+    )
+    assert np.allclose(in_boxes[0][0], parent_box)
+    assert (in_boxes[0][1][3] - in_boxes[0][1][1]) >= 174.0 - 1e-3
