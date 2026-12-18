@@ -48,6 +48,7 @@ data/output/<session_id>/
     ├── pose_metrics_summary.json         # ← `video-pose-metrics`: per block, incl. coverage
     ├── pose_metrics_proximity.csv
     ├── pose_metrics_sync.csv
+    ├── pose_metrics_task_sync_chance.csv # ← synchrony chance level per task (parts joined)
     ├── pose_metrics_xcorr.csv
     ├── pose_proximity.png / pose_synchrony.png (+ .svg)
     ├── gaze_metrics_summary.json         # ← `video-gaze-metrics`: per block, with chance levels
@@ -207,11 +208,11 @@ that camera's own clock.
 | `body_scale_n_frames` | Frames behind the ruler (the smaller of the parent's and the child's confident-torso counts); the normalized distance is left empty below 50 (10 s). |
 | `sync_chance_sd`, `sync_chance_n_shifts` | Spread of the reference level across shifts, and how many shifts it averages (each shift counts equally and is evaluated at the same windows as the real value). |
 | `metrics_version` | Version of the metric definitions the numbers were computed with, stored with each block's metrics (re-generating a report does not change it; `2026-11-16 or earlier` for runs from before it was stored). |
-| `sync_chance_mean`, `sync_minus_chance` | A time-shift reference level: the same measure with the child's movement shifted in time, averaged over shifts every 10 s from 20 s up to 20 s short of the block length, thinned evenly to at most 10 (since 2026-11-25; one rule for all block lengths). With fewer than 3 possible shifts (under about 60 s of data) there is no reference and both columns are empty. In the task table the reference is weighted by each part's windows, and left empty if any part with windows has none. `sync_minus_chance` is the real value minus the reference; it is descriptive, not a significance test. Windows where either person's movement is flat or unmeasured are left out, not counted as 0. On usable 1011v4-1020v4 task rows it averaged +0.17. |
+| `sync_chance_mean`, `sync_minus_chance` | A time-shift reference level: the same measure with the child's movement shifted in time, averaged over shifts every 10 s from 20 s up to 20 s short of the block length, thinned evenly to at most 10 (since 2026-11-25; one rule for all block lengths). With fewer than 3 possible shifts (under about 60 s of data) there is no reference and both columns are empty. In the task table the reference is the task's own (since 2026-12-17): the same procedure over all parts of the task at once, at exactly the task's pooled windows, so a part too short for its own reference still has one through its task. A task with at least 10 windows always has a reference. `sync_minus_chance` is the real value minus the reference; it is descriptive, not a significance test. Windows where either person's movement is flat or unmeasured are left out, not counted as 0. On usable 1011v4-1020v4 task rows it averaged +0.17. |
 | `xcorr_mean/std`, `lag_mean_s/std_s`, `xcorr_n_windows` | *Superseded* (kept so older tables still line up). Movement synchrony in 5 s windows. Windows sit inside unbroken stretches where both people are tracked and never cross a gap; stretches shorter than 5 s give no window. |
 | `xcorr_chance_mean`, `xcorr_minus_chance` | *Superseded.* The same torso-speed score with the child's movement shifted 60 s (half the usable data when shorter), i.e. the level expected by chance, and the real score minus it. Synchrony is meaningful only when `xcorr_minus_chance` is clearly above 0. |
 
-Frame-level tables: `pose_metrics_proximity.csv` (with `parent_torso_px`, `child_torso_px` per frame), `pose_metrics_sync.csv` (one row per 20 s window: `segment_id`, `window_start_s`, `window_end_s`, `sync_r`, `block`) and the superseded `pose_metrics_xcorr.csv`.
+Frame-level tables: `pose_metrics_proximity.csv` (with `parent_torso_px`, `child_torso_px` per frame), `pose_metrics_sync.csv` (one row per 20 s window: `segment_id`, `window_start_s`, `window_end_s`, `sync_r`, `block`), `pose_metrics_task_sync_chance.csv` (one row per task: `task`, `parts`, `sync_n_windows`, `sync_chance_mean`, `sync_chance_sd`, `sync_chance_n_shifts`; the reference used in the task table) and the superseded `pose_metrics_xcorr.csv`.
 
 `video-gaze-metrics` writes `gaze_metrics_summary.json`: per block, `n_frames`
 and `<category>_pct` for every category (summing to 100). It also writes
@@ -235,8 +236,9 @@ block:
 windows (`grocery_part1`, `grocery_part2`, ...) is rejoined by pooling, not
 averaging: distance mean/median/sd are recomputed from all per-frame
 distances; movement synchrony pools the 20 s windows of all parts (windows
-never cross the gaps between parts) and weights the parts' chance levels by
-their window counts; gaze shares and convergence are weighted by gaze frames;
+never cross the gaps between parts), and its chance level is computed once
+over the whole task, with the child's movement shifted across all parts
+(`pose_metrics_task_sync_chance.csv`); gaze shares and convergence are weighted by gaze frames;
 coverage sums frame counts. Extra columns: `task`, `n_parts`, `parts`,
 `task_start_s`, `task_end_s`, `duration_s` (analysed time, gaps excluded).
 

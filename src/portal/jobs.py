@@ -1948,7 +1948,9 @@ A list of objects, one per block, with `proximity_mean/std/median/n_frames`
 and `sync_mean/std`, `sync_n_windows`, `sync_chance_mean`, `sync_minus_chance`
 (movement synchrony; only the part above chance reflects the interaction),
 the superseded `xcorr_*` / `lag_*` columns, plus the tracking coverage columns
-described under "Start here".
+described under "Start here". A piece too short for its own chance level
+has none here; its task still has one (`task_metrics.csv`, computed over all
+pieces of the task, in `pose_metrics_task_sync_chance.csv`).
 
 ### Figures and video
 

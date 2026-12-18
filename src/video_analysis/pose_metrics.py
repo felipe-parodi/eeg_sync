@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -74,7 +75,27 @@ MIN_RULER_FRAMES = 50
 # 2026-11-25: torso-normalized distance, one chance-shift rule for all block
 # lengths (>= 3 shifts, at the real windows), flat windows left out, verdict
 # fails closed.
-METRICS_VERSION = "2026-11-25"
+# 2026-12-17: a split task's synchrony chance level is computed once over the
+# whole task (child shifted across all pieces), not averaged from the pieces,
+# so a piece too short for its own no longer leaves the task without one.
+METRICS_VERSION = "2026-12-17"
+
+# Per camera: one synchrony chance level per task (pieces joined).
+TASK_SYNC_CHANCE_CSV = "pose_metrics_task_sync_chance.csv"
+TASK_SYNC_CHANCE_COLUMNS = [
+    "task",
+    "parts",
+    "sync_n_windows",
+    "sync_chance_mean",
+    "sync_chance_sd",
+    "sync_chance_n_shifts",
+]
+_PART_SUFFIX = re.compile(r"_part\d+$")
+
+
+def task_name(block: str) -> str:
+    """Task a block belongs to: the block name without a ``_partN`` suffix."""
+    return _PART_SUFFIX.sub("", str(block))
 
 
 # ---------------------------------------------------------------------------
@@ -344,13 +365,105 @@ def compute_per_block_metrics(
     xcorr_df = pd.concat(all_xcorr, ignore_index=True) if all_xcorr else pd.DataFrame()
 
     sync_df = pd.concat(all_sync, ignore_index=True) if all_sync else pd.DataFrame()
+    task_chance = compute_task_sync_chance(
+        pose_df, blocks, sync_df, parent_id, child_id
+    )
 
     return {
         "proximity_df": proximity_df,
         "xcorr_df": xcorr_df,
         "sync_df": sync_df,
         "block_stats": block_stats,
+        "task_sync_chance": task_chance,
     }
+
+
+def _window_keys(windows: pd.DataFrame) -> list[float]:
+    """Sorted window start times, rounded, to compare two sets of windows."""
+    if windows.empty or "window_start_s" not in windows:
+        return []
+    return sorted(round(float(t), 6) for t in windows["window_start_s"])
+
+
+def compute_task_sync_chance(
+    pose_df: pd.DataFrame,
+    blocks: List[SessionBlock],
+    sync_df: pd.DataFrame,
+    parent_id: int = 0,
+    child_id: int = 1,
+) -> pd.DataFrame:
+    """Synchrony chance level per task, over all of the task's pieces at once.
+
+    A task split by extra-person windows (``<task>_part1``, ``_part2``, ...)
+    pools the synchrony windows of every piece, so its chance level is
+    computed the same way: ``compute_movement_sync`` on the frames of all the
+    pieces together. The gaps between pieces keep the windows inside each
+    piece, and the child's movement is shifted across the whole task, so
+    every real window has a reference, including windows of a piece too short
+    for a chance level of its own. For a task with one piece this is the
+    piece's own chance level.
+
+    The task's real windows must be exactly the pieces' windows; when they
+    are not (pieces that touch would merge into one run), the chance level is
+    left missing rather than paired with different windows.
+
+    Args:
+        pose_df: Pose DataFrame for the whole camera.
+        blocks: Session blocks (pieces) for this camera.
+        sync_df: Per-piece synchrony windows (``block`` column), as returned
+            by ``compute_per_block_metrics``.
+        parent_id: Track ID for the parent.
+        child_id: Track ID for the child.
+
+    Returns:
+        One row per task with windows: ``TASK_SYNC_CHANCE_COLUMNS``.
+    """
+    tasks: Dict[str, List[SessionBlock]] = {}
+    for block in blocks:
+        tasks.setdefault(task_name(block.name), []).append(block)
+    rows: List[Dict[str, Any]] = []
+    for task, parts in tasks.items():
+        names = [b.name for b in parts]
+        if sync_df.empty or "block" not in sync_df:
+            continue
+        piece_windows = sync_df[sync_df["block"].isin(names)]
+        if piece_windows.empty:
+            continue
+        in_task = pd.Series(False, index=pose_df.index)
+        for block in parts:
+            in_task |= (pose_df["timestamp_s"] >= block.start_s) & (
+                pose_df["timestamp_s"] <= block.end_s
+            )
+        real, chance = compute_movement_sync(pose_df[in_task], parent_id, child_id)
+        row: Dict[str, Any] = {
+            "task": task,
+            "parts": ";".join(names),
+            "sync_n_windows": int(len(piece_windows)),
+            "sync_chance_mean": float("nan"),
+            "sync_chance_sd": float("nan"),
+            "sync_chance_n_shifts": 0,
+        }
+        if _window_keys(real) == _window_keys(piece_windows):
+            row.update(chance_summary(chance))
+        rows.append(row)
+    return pd.DataFrame(rows, columns=TASK_SYNC_CHANCE_COLUMNS)
+
+
+def save_task_sync_chance(camera_dir: Path, table: pd.DataFrame) -> Path:
+    """Write ``pose_metrics_task_sync_chance.csv`` (header only when empty).
+
+    Args:
+        camera_dir: Camera output folder.
+        table: Output of ``compute_task_sync_chance``.
+
+    Returns:
+        The written path.
+    """
+    path = Path(camera_dir) / TASK_SYNC_CHANCE_CSV
+    out = table if not table.empty else pd.DataFrame(columns=TASK_SYNC_CHANCE_COLUMNS)
+    out.to_csv(path, index=False)
+    print(f"[pose-metrics] wrote {path} ({len(out)} rows)")
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +807,7 @@ def main() -> None:
             (camera_dir / f"pose_proximity{suffix}").unlink(missing_ok=True)
 
     save_sync_outputs(camera_dir, results["sync_df"], results["block_stats"], blocks)
+    save_task_sync_chance(camera_dir, results["task_sync_chance"])
 
 
 if __name__ == "__main__":

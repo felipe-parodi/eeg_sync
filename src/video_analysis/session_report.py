@@ -17,18 +17,19 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from video_analysis.pose_metrics import (  # noqa: F401 (METRICS_VERSION re-exported)
+from video_analysis.pose_metrics import (  # noqa: F401 (re-exported names)
     METRICS_VERSION,
     MIN_SYNC_WINDOWS,
+    TASK_SYNC_CHANCE_CSV,
     body_scaled_proximity,
     quality_verdict,
+    task_name,
 )
 
 SESSION_METRICS_CSV = "session_metrics.csv"
@@ -116,12 +117,43 @@ def collect_session_rows(session_dir: Path) -> pd.DataFrame:
     return table[lead + [c for c in table.columns if c not in lead]]
 
 
-_PART_SUFFIX = re.compile(r"_part\d+$")
+def _task_chance(
+    table: pd.DataFrame, task: str, names: list[str], n_windows: int
+) -> dict[str, Any] | None:
+    """The task's own chance level from ``pose_metrics_task_sync_chance.csv``.
 
+    Used only when the row was made from exactly these pieces and windows
+    (a file from an earlier run with other pieces is ignored).
 
-def task_name(block: str) -> str:
-    """Task a block belongs to: the block name without a ``_partN`` suffix."""
-    return _PART_SUFFIX.sub("", str(block))
+    Args:
+        table: The camera's task chance table (may be empty).
+        task: Task name.
+        names: The task's pieces, in order.
+        n_windows: The task's pooled window count.
+
+    Returns:
+        ``sync_chance_mean``, ``sync_chance_sd`` and ``sync_chance_n_shifts``,
+        or None when there is no matching, finite chance level.
+    """
+    if table.empty or not {"task", "parts", "sync_chance_mean"} <= set(table):
+        return None
+    match = table[(table["task"].astype(str) == task)]
+    match = match[match["parts"].astype(str) == ";".join(names)]
+    if "sync_n_windows" in match:
+        n_win = pd.to_numeric(match["sync_n_windows"], errors="coerce")
+        match = match[n_win == n_windows]
+    if len(match) != 1:
+        return None
+    row = match.iloc[0]
+    chance = pd.to_numeric(pd.Series([row["sync_chance_mean"]]), errors="coerce")[0]
+    if pd.isna(chance):
+        return None
+    found: dict[str, Any] = {"sync_chance_mean": float(chance)}
+    if "sync_chance_sd" in row and pd.notna(row["sync_chance_sd"]):
+        found["sync_chance_sd"] = float(row["sync_chance_sd"])
+    if "sync_chance_n_shifts" in row and pd.notna(row["sync_chance_n_shifts"]):
+        found["sync_chance_n_shifts"] = int(row["sync_chance_n_shifts"])
+    return found
 
 
 def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
@@ -144,9 +176,11 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
       (``pose_metrics_proximity.csv``), so a median is never an average of
       part medians;
     - movement synchrony: the 20 s windows of all parts pooled
-      (``pose_metrics_sync.csv``); the chance level is the parts' chance
-      levels weighted by their window counts; windows never cross the gaps
-      between parts;
+      (``pose_metrics_sync.csv``); windows never cross the gaps between
+      parts. The chance level is the task's own, computed over all parts at
+      once (``pose_metrics_task_sync_chance.csv``). Outputs made before that
+      file existed fall back to the parts' chance levels weighted by their
+      window counts, left missing when a part with windows has none;
     - gaze shares, their chance levels and convergence: weighted by each
       part's gaze frame count;
     - coverage: frame counts summed.
@@ -207,12 +241,23 @@ def collect_task_rows(session_dir: Path) -> pd.DataFrame:
                 row["sync_mean"] = float(windows.mean())
                 row["sync_std"] = float(windows.std())
                 row["sync_n_windows"] = int(len(windows))
-                # Chance weighted by each part's windows, only when every
-                # part that has windows also has a chance level; otherwise
-                # the subtraction would mix supports, so leave it missing.
                 row["sync_chance_mean"] = float("nan")
                 row["sync_minus_chance"] = float("nan")
-                if {"sync_chance_mean", "sync_n_windows"} <= set(parts.columns):
+                own = _task_chance(
+                    _read_csv(camera_dir / TASK_SYNC_CHANCE_CSV),
+                    str(task),
+                    names,
+                    row["sync_n_windows"],
+                )
+                if own is not None:
+                    row.update(own)
+                    row["sync_minus_chance"] = (
+                        row["sync_mean"] - own["sync_chance_mean"]
+                    )
+                # Older outputs: chance weighted by each part's windows, only
+                # when every part with windows has one; otherwise the
+                # subtraction would mix supports, so leave it missing.
+                elif {"sync_chance_mean", "sync_n_windows"} <= set(parts.columns):
                     n_win = pd.to_numeric(parts["sync_n_windows"], errors="coerce")
                     with_windows = parts[n_win.fillna(0) > 0]
                     if with_windows["sync_chance_mean"].notna().all():
