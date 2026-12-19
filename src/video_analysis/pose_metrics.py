@@ -25,6 +25,7 @@ from gaze_analysis.synchrony import (
     compute_movement_xcorr_chance,
     compute_torso_proximity,
 )
+from video_inference.visibility import VISIBILITY_VERSION
 
 # ---------------------------------------------------------------------------
 # Nature journal style
@@ -78,7 +79,10 @@ MIN_RULER_FRAMES = 50
 # 2026-12-17: a split task's synchrony chance level is computed once over the
 # whole task (child shifted across all pieces), not averaged from the pieces,
 # so a piece too short for its own no longer leaves the task without one.
-METRICS_VERSION = "2026-12-17"
+# 2026-12-18: calibrated multi-cue visibility promoted into pose confidence,
+# adaptive-offset torso centroid (prevents vertical jumps when hips occlude),
+# and bridged-inferred velocity guard in whole-body movement synchrony.
+METRICS_VERSION = "2026-12-18"
 
 # Per camera: one synchrony chance level per task (pieces joined).
 TASK_SYNC_CHANCE_CSV = "pose_metrics_task_sync_chance.csv"
@@ -366,6 +370,7 @@ def compute_per_block_metrics(
                 quality_verdict(empty_stats)
             )
             empty_stats["metrics_version"] = METRICS_VERSION
+            empty_stats["visibility_version"] = VISIBILITY_VERSION
             block_stats.append(empty_stats)
             continue
 
@@ -422,6 +427,7 @@ def compute_per_block_metrics(
                 )
         stats["quality_verdict"], stats["quality_reasons"] = quality_verdict(stats)
         stats["metrics_version"] = METRICS_VERSION
+        stats["visibility_version"] = VISIBILITY_VERSION
         block_stats.append(stats)
 
     proximity_df = (

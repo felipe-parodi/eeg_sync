@@ -783,9 +783,14 @@ def test_portal_phase2_close_contact_writes_rts_cpu_step_and_readme_wording(
     in_idx = cc.argv.index("--pose-input")
     assert cc.argv[in_idx + 1] == "pose_3d_refined.csv"
 
+    vis = by_name["score visibility camera_a"]
+    vis_in_idx = vis.argv.index("--pose-input")
+    assert vis.argv[vis_in_idx + 1] == "pose_3d_rts.csv"
+    assert vis.argv[vis.argv.index("--output") + 1] == "pose_3d_vis.csv"
+
     interp = by_name["interpolate tracks camera_a"]
     interp_in_idx = interp.argv.index("--pose-input")
-    assert interp.argv[interp_in_idx + 1] == "pose_3d_rts.csv"
+    assert interp.argv[interp_in_idx + 1] == "pose_3d_vis.csv"
 
     readme = build_results_readme(cfg)
     assert "left undrawn" in readme

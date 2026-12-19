@@ -305,6 +305,8 @@ def compute_depth_weight(
     timestamps: np.ndarray | None = None,
     conf: np.ndarray | None = None,
     z_ref_m: np.ndarray | None = None,
+    heatmap_weight: np.ndarray | None = None,
+    vit_peak: np.ndarray | None = None,
     ref_conf_thr: float = 0.35,
     temporal_half_window_s: float = 0.6,
 ) -> np.ndarray:
@@ -314,7 +316,12 @@ def compute_depth_weight(
     keypoints (``kp_000..006``, ``conf >= 0.35``), temporally median-filtered
     over ``±0.6 s`` when ``timestamps`` are supplied.
 
-    - Foreground occluder (``dz < 0``): ``e_fg = max(0, -dz - 0.20) / 0.25``
+    - Foreground occluder (``dz < 0``): ``e_fg = max(0, -dz - tau_fg) / 0.25``
+      where ``tau_fg = 0.20 m`` by default, relaxed to ``0.60 m`` on limbs
+      (``kp_007..016``) when ViTPose reports a sharp, confident unimodal peak
+      (``heatmap_weight >= 0.70`` and ``vit_peak >= 0.65``) so physically
+      visible seated side-profile knees/ankles/reaching arms projecting
+      ``0.35–0.56 m`` closer than the torso are not falsely erased.
     - Background bleed (``dz > 0``): ``e_bg = max(0, dz - tau_bg) / 0.35``
       with ``tau_bg = 0.30 m`` for hips/upper body and ``0.55 m`` for
       knees/ankles (``kp_13..16``).
@@ -350,6 +357,19 @@ def compute_depth_weight(
 
     tau_bg = np.full(17, 0.30, dtype=np.float64)
     tau_bg[[13, 14, 15, 16]] = 0.55
+    tau_fg = np.full((n_rows, 17), 0.20, dtype=np.float64)
+    if heatmap_weight is not None and vit_peak is not None:
+        w_hm_arr = np.asarray(heatmap_weight, dtype=np.float64)
+        vp_arr = np.asarray(vit_peak, dtype=np.float64)
+        sharp_limb = (
+            np.isfinite(w_hm_arr)
+            & np.isfinite(vp_arr)
+            & (w_hm_arr >= 0.70)
+            & (vp_arr >= 0.65)
+        )
+        limb_cols = np.zeros(17, dtype=bool)
+        limb_cols[7:17] = True
+        tau_fg = np.where(sharp_limb & limb_cols[None, :], 0.60, tau_fg)
 
     valid = (
         np.isfinite(z_kp)
@@ -358,7 +378,7 @@ def compute_depth_weight(
         & (z_ref[:, None] > 0.0)
     )
     dz = np.where(valid, z_kp - z_ref[:, None], 0.0)
-    e_fg = np.maximum(0.0, (-dz) - 0.20) / 0.25
+    e_fg = np.maximum(0.0, (-dz) - tau_fg) / 0.25
     e_bg = np.maximum(0.0, dz - tau_bg[None, :]) / 0.35
     exceed = np.maximum(e_fg, e_bg)
     w_calc = np.exp(-1.5 * (exceed**2))
@@ -874,8 +894,10 @@ def compute_kinematic_gate(
     joint_bone_len: dict[int, float] = {
         7: priors["uarm"],
         8: priors["uarm"],
-        9: priors["farm"],
-        10: priors["farm"],
+        # Wrists swing over full arm reach (uarm + farm); using toddler forearm
+        # alone (~15-20 px) clipped genuine page-turning/reaching wrist motion.
+        9: priors["uarm"] + priors["farm"],
+        10: priors["uarm"] + priors["farm"],
         13: priors["thigh"],
         14: priors["thigh"],
         15: priors["shin"],
@@ -1576,13 +1598,16 @@ def score_pose_visibility(
         w_edge, oob_t = compute_frame_edge_weight(xy, resolved_img_size)
         w_box = compute_bbox_containment_weight(xy, boxes)
 
-        # Tier 2: Depth occlusion
+        # Tier 2: Depth occlusion (sharp unimodal ViTPose limbs get relaxed
+        # foreground tolerance so seated side-profile legs aren't falsely erased)
         w_depth = (
             compute_depth_weight(
                 kp_depth,
                 timestamps=timestamps,
                 conf=base_peak,
                 z_ref_m=z_ref_pre if has_z_ref_pre else None,
+                heatmap_weight=w_hm if np.any(has_vit) else None,
+                vit_peak=vit_peak if np.any(has_vit) else None,
             )
             if has_depth
             else np.ones((n_t, 17), dtype=np.float64)
@@ -1702,18 +1727,40 @@ def score_pose_visibility(
 # ---------------------------------------------------------------------------
 
 
+def _parse_image_size(raw: str | None) -> tuple[int, int] | None:
+    """Parse ``WxH`` (or ``W,H``) image size text into ``(width, height)``."""
+    if not raw:
+        return None
+    text = str(raw).strip().lower().replace(",", "x")
+    parts = [p.strip() for p in text.split("x") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"Expected --image-size WxH (e.g. 960x540), got {raw!r}.")
+    w, h = int(parts[0]), int(parts[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"--image-size dimensions must be positive, got {w}x{h}.")
+    return (w, h)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI parser for ``python -m video_inference.visibility``."""
     parser = argparse.ArgumentParser(
-        prog="video-visibility",
+        prog="video-score-visibility",
         description="Compute calibrated multi-cue per-keypoint visibility scores.",
     )
     parser.add_argument("--camera-dir", type=Path, required=True)
     parser.add_argument("--pose-input", default="pose_3d_refined.csv")
     parser.add_argument("--tracks-input", default="tracks_2d_filtered.csv")
-    parser.add_argument("--pose-output", default="pose_3d_vis.csv")
+    parser.add_argument(
+        "--pose-output",
+        "--output",
+        dest="pose_output",
+        default="pose_3d_vis.csv",
+        help="Output CSV path (relative to --camera-dir or absolute).",
+    )
     parser.add_argument(
         "--vitpose-cues",
+        "--visibility-cues",
+        dest="vitpose_cues",
         default="intermediate/visibility_cues.npz",
         help="Optional ViTPose heatmap cues sidecar (relative to camera-dir or absolute).",
     )
@@ -1733,6 +1780,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional SAM 2.1 mask cues sidecar .npz for Tier-3 mask gating.",
     )
     parser.add_argument(
+        "--image-size",
+        default=None,
+        help="Optional frame size as WxH (e.g. 960x540); falls back to frames/ when omitted.",
+    )
+    parser.add_argument(
         "--promote-to-confidence",
         action="store_true",
         default=False,
@@ -1741,12 +1793,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_path(camera_dir: Path, raw: str | Path) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else (camera_dir / p)
+
+
 def _resolve_optional_path(camera_dir: Path, raw: str | None) -> Path | None:
     if not raw:
         return None
-    p = Path(raw)
-    if not p.is_absolute():
-        p = camera_dir / p
+    p = _resolve_path(camera_dir, raw)
     return p if p.is_file() else None
 
 
@@ -1756,12 +1811,12 @@ def main(argv: list[str] | None = None) -> None:
 
     args = build_arg_parser().parse_args(argv)
     camera_dir = Path(args.camera_dir)
-    pose_df = pd.read_csv(camera_dir / args.pose_input)
-    tracks_path = camera_dir / args.tracks_input
+    pose_df = pd.read_csv(_resolve_path(camera_dir, args.pose_input))
+    tracks_path = _resolve_path(camera_dir, args.tracks_input)
     tracks_df = pd.read_csv(tracks_path) if tracks_path.is_file() else None
 
-    img_size: tuple[int, int] | None = None
-    if (camera_dir / "frames").is_dir():
+    img_size = _parse_image_size(args.image_size)
+    if img_size is None and (camera_dir / "frames").is_dir():
         img_size = frame_image_size(camera_dir, (0, 0))
         if img_size == (0, 0):
             img_size = None
@@ -1781,7 +1836,8 @@ def main(argv: list[str] | None = None) -> None:
         mask_cues=mask_path,
         promote_to_confidence=args.promote_to_confidence,
     )
-    out_path = camera_dir / args.pose_output
+    out_path = _resolve_path(camera_dir, args.pose_output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     scored.to_csv(out_path, index=False)
 
     vis_share = (

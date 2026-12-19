@@ -37,10 +37,36 @@ from gaze_analysis.head_bbox import extract_head_bboxes
 
 # COCO torso keypoints: left/right shoulder (5,6) + left/right hip (11,12)
 _TORSO_KEYPOINTS = ["kp_005", "kp_006", "kp_011", "kp_012"]
+TORSO_CENTROID_CONF_MIN = 0.30
+TORSO_OFFSET_STRONG_CONF_MIN = 0.50
+TORSO_OFFSET_MIN_FRAMES = 5
+
+
+def _score_column(df: pd.DataFrame) -> str | None:
+    """Return ``'visibility_score'`` if present, else ``'keypoint_confidence'``."""
+    if "visibility_score" in df.columns:
+        return "visibility_score"
+    if "keypoint_confidence" in df.columns:
+        return "keypoint_confidence"
+    return None
 
 
 def _torso_centroid(pose_df: pd.DataFrame, track_id: int) -> pd.DataFrame:
-    """Compute per-frame torso centroid for one person.
+    """Compute per-frame torso centroid for one person using adaptive offset.
+
+    Gates each torso keypoint (``kp_005, kp_006, kp_011, kp_012``) using
+    ``visibility_score`` if present else ``keypoint_confidence`` (``>= 0.30``;
+    backward-compatible fallback when a synthetic DataFrame has no confidence
+    column). Computes a per-track ``median_torso_offset = median(mid_hip -
+    mid_shoulder)`` from frames where all 4 torso joints pass ``>= 0.50``
+    (falling back to ``>= 0.30`` when fewer than 5 strong frames exist):
+
+    - All 4 joints pass: 4-joint centroid ``(cx, cy)``.
+    - Shoulders pass, one or both hips fail: ``mid_shoulder + 0.5 * offset``.
+    - Hips pass, one or both shoulders fail: ``mid_hip - 0.5 * offset``.
+    - Remaining frames with passing torso joints fall back cleanly to available
+      joints (shifted by ``±0.5 * offset`` when only a single shoulder or single
+      hip is visible and an offset is known).
 
     Args:
         pose_df: Pose DataFrame with keypoint_name, x_m, y_m columns.
@@ -49,22 +75,194 @@ def _torso_centroid(pose_df: pd.DataFrame, track_id: int) -> pd.DataFrame:
     Returns:
         DataFrame with frame_idx, timestamp_s, cx, cy columns.
     """
+    empty = pd.DataFrame(columns=["frame_idx", "timestamp_s", "cx", "cy"])
+    if pose_df.empty:
+        return empty
+
     subset = pose_df[
         (pose_df["track_id"] == track_id)
         & (pose_df["keypoint_name"].isin(_TORSO_KEYPOINTS))
-    ].copy()
+    ]
+    if subset.empty:
+        return empty
 
-    grouped = (
-        subset.groupby("frame_idx", sort=True)
-        .agg(
-            timestamp_s=("timestamp_s", "first"),
-            cx=("x_m", "mean"),
-            cy=("y_m", "mean"),
-        )
-        .reset_index()
+    dedup = subset.drop_duplicates(subset=["frame_idx", "keypoint_name"], keep="first")
+    frames = np.sort(dedup["frame_idx"].unique())
+    ts_arr = (
+        dedup.groupby("frame_idx", sort=True)["timestamp_s"]
+        .first()
+        .reindex(frames)
+        .to_numpy(dtype=float)
     )
 
-    return grouped
+    def _pivot_float(col: str) -> np.ndarray:
+        tbl = dedup.pivot(index="frame_idx", columns="keypoint_name", values=col)
+        return tbl.reindex(index=frames, columns=_TORSO_KEYPOINTS).to_numpy(dtype=float)
+
+    x = _pivot_float("x_m")
+    y = _pivot_float("y_m")
+    finite_xy = np.isfinite(x) & np.isfinite(y)
+
+    score_col = _score_column(dedup)
+    if score_col is not None:
+        scores = _pivot_float(score_col)
+    else:
+        scores = np.where(finite_xy, 1.0, np.nan)
+
+    if "interpolated" in dedup.columns:
+        interp_num = dedup["interpolated"].fillna(False).astype(bool).astype(float)
+        interp_tbl = dedup.assign(_interp_f=interp_num).pivot(
+            index="frame_idx", columns="keypoint_name", values="_interp_f"
+        )
+        interp_arr = interp_tbl.reindex(
+            index=frames, columns=_TORSO_KEYPOINTS
+        ).to_numpy(dtype=float)
+        is_interp = np.isfinite(interp_arr) & (interp_arr > 0.5)
+    else:
+        is_interp = np.zeros_like(finite_xy, dtype=bool)
+
+    if "vis_state" in dedup.columns:
+        state_tbl = dedup.pivot(
+            index="frame_idx", columns="keypoint_name", values="vis_state"
+        ).reindex(index=frames, columns=_TORSO_KEYPOINTS)
+        raw_states = state_tbl.to_numpy(dtype=object)
+        states = np.where(pd.isna(raw_states), "", raw_states.astype(str))
+        state_blocked = np.isin(states, ["occluded", "out_of_frame"])
+        state_inferred = is_interp & (states == "inferred")
+    else:
+        state_blocked = np.zeros_like(finite_xy, dtype=bool)
+        state_inferred = np.zeros_like(finite_xy, dtype=bool)
+
+    obs_ok = finite_xy & (~is_interp) & (~state_blocked)
+    obs_pass30 = obs_ok & np.isfinite(scores) & (scores >= TORSO_CENTROID_CONF_MIN)
+    obs_pass50 = obs_ok & np.isfinite(scores) & (scores >= TORSO_OFFSET_STRONG_CONF_MIN)
+
+    pass30 = (
+        finite_xy
+        & (~state_blocked)
+        & ((np.isfinite(scores) & (scores >= TORSO_CENTROID_CONF_MIN)) | state_inferred)
+    )
+
+    all4_50 = obs_pass50.all(axis=1)
+    all4_30_obs = obs_pass30.all(axis=1)
+    mid_sho_x = 0.5 * (x[:, 0] + x[:, 1])
+    mid_sho_y = 0.5 * (y[:, 0] + y[:, 1])
+    mid_hip_x = 0.5 * (x[:, 2] + x[:, 3])
+    mid_hip_y = 0.5 * (y[:, 2] + y[:, 3])
+
+    has_offset = False
+    off_x_arr = np.zeros(len(frames), dtype=float)
+    off_y_arr = np.zeros(len(frames), dtype=float)
+    ref_mask = (
+        all4_50
+        if int(all4_50.sum()) >= TORSO_OFFSET_MIN_FRAMES
+        else (
+            all4_30_obs
+            if bool(all4_30_obs.any())
+            else np.zeros(len(frames), dtype=bool)
+        )
+    )
+    if bool(ref_mask.any()):
+        ref_ts = ts_arr[ref_mask]
+        ref_dx = mid_hip_x[ref_mask] - mid_sho_x[ref_mask]
+        ref_dy = mid_hip_y[ref_mask] - mid_sho_y[ref_mask]
+        glob_x = float(np.median(ref_dx))
+        glob_y = float(np.median(ref_dy))
+        # Locally interpolate torso offset between bracketing 4-joint frames so
+        # crouched/leaning/cropped hip dropouts inherit the local posture offset
+        # instead of an upright global median, smoothly decaying to the global
+        # median only across gaps > 2 s (tau = 5 s).
+        valid_ts = np.isfinite(ts_arr) & np.all(np.isfinite(ref_ts))
+        if ref_ts.size >= 2 and bool(valid_ts.all()):
+            order = np.argsort(ref_ts, kind="mergesort")
+            sorted_ts = ref_ts[order]
+            sorted_dx = ref_dx[order]
+            sorted_dy = ref_dy[order]
+            local_x = np.interp(ts_arr, sorted_ts, sorted_dx)
+            local_y = np.interp(ts_arr, sorted_ts, sorted_dy)
+            pos = np.searchsorted(sorted_ts, ts_arr, side="left")
+            d_right = np.where(
+                pos < sorted_ts.size,
+                np.abs(sorted_ts[np.minimum(pos, sorted_ts.size - 1)] - ts_arr),
+                np.inf,
+            )
+            d_left = np.where(
+                pos > 0,
+                np.abs(ts_arr - sorted_ts[np.maximum(pos - 1, 0)]),
+                np.inf,
+            )
+            d_near = np.minimum(d_left, d_right)
+            alpha = np.exp(-np.maximum(0.0, d_near - 2.0) / 5.0)
+            off_x_arr = alpha * local_x + (1.0 - alpha) * glob_x
+            off_y_arr = alpha * local_y + (1.0 - alpha) * glob_y
+        else:
+            off_x_arr[:] = glob_x
+            off_y_arr[:] = glob_y
+        has_offset = True
+
+    n_frames = len(frames)
+    cx = np.full(n_frames, np.nan, dtype=float)
+    cy = np.full(n_frames, np.nan, dtype=float)
+
+    sho_pass = pass30[:, 0] & pass30[:, 1]
+    hip_pass = pass30[:, 2] & pass30[:, 3]
+    n_sho = pass30[:, 0].astype(int) + pass30[:, 1].astype(int)
+    n_hip = pass30[:, 2].astype(int) + pass30[:, 3].astype(int)
+    n_pass = n_sho + n_hip
+
+    # 1. All 4 torso joints pass: 4-joint centroid.
+    all4 = sho_pass & hip_pass
+    cx[all4] = 0.25 * (x[all4, 0] + x[all4, 1] + x[all4, 2] + x[all4, 3])
+    cy[all4] = 0.25 * (y[all4, 0] + y[all4, 1] + y[all4, 2] + y[all4, 3])
+
+    # 2. Both shoulders pass, one or both hips fail: mid_shoulder + 0.5 * offset.
+    sho_only = sho_pass & (~hip_pass)
+    if has_offset and sho_only.any():
+        cx[sho_only] = mid_sho_x[sho_only] + 0.5 * off_x_arr[sho_only]
+        cy[sho_only] = mid_sho_y[sho_only] + 0.5 * off_y_arr[sho_only]
+
+    # 3. Both hips pass, one or both shoulders fail: mid_hip - 0.5 * offset.
+    hip_only = (~sho_pass) & hip_pass
+    if has_offset and hip_only.any():
+        cx[hip_only] = mid_hip_x[hip_only] - 0.5 * off_x_arr[hip_only]
+        cy[hip_only] = mid_hip_y[hip_only] - 0.5 * off_y_arr[hip_only]
+
+    # 4. Single shoulder (no hips) or single hip (no shoulders) when offset known.
+    one_sho_only = (n_sho == 1) & (n_hip == 0)
+    if has_offset and one_sho_only.any():
+        sx = np.where(pass30[one_sho_only, 0], x[one_sho_only, 0], x[one_sho_only, 1])
+        sy = np.where(pass30[one_sho_only, 0], y[one_sho_only, 0], y[one_sho_only, 1])
+        cx[one_sho_only] = sx + 0.5 * off_x_arr[one_sho_only]
+        cy[one_sho_only] = sy + 0.5 * off_y_arr[one_sho_only]
+
+    one_hip_only = (n_sho == 0) & (n_hip == 1)
+    if has_offset and one_hip_only.any():
+        hx = np.where(pass30[one_hip_only, 2], x[one_hip_only, 2], x[one_hip_only, 3])
+        hy = np.where(pass30[one_hip_only, 2], y[one_hip_only, 2], y[one_hip_only, 3])
+        cx[one_hip_only] = hx - 0.5 * off_x_arr[one_hip_only]
+        cy[one_hip_only] = hy - 0.5 * off_y_arr[one_hip_only]
+
+    # 5. Fallback for remaining frames with passing torso joints (e.g. 1 shoulder
+    #    + 1 hip side profile, or no 4-joint reference frames available).
+    fallback = (n_pass > 0) & (~np.isfinite(cx))
+    if fallback.any():
+        p_mask = pass30[fallback]
+        cnt = p_mask.sum(axis=1).astype(float)
+        cx[fallback] = np.where(p_mask, x[fallback], 0.0).sum(axis=1) / cnt
+        cy[fallback] = np.where(p_mask, y[fallback], 0.0).sum(axis=1) / cnt
+
+    keep = np.isfinite(cx) & np.isfinite(cy)
+    if not keep.any():
+        return empty
+
+    return pd.DataFrame(
+        {
+            "frame_idx": frames[keep],
+            "timestamp_s": ts_arr[keep],
+            "cx": cx[keep],
+            "cy": cy[keep],
+        }
+    )
 
 
 TORSO_RULER_CONF_MIN = 0.5
@@ -84,15 +282,18 @@ def _torso_length(pose_df: pd.DataFrame, track_id: int) -> pd.DataFrame:
 
     Returns:
         DataFrame with frame_idx and torso_length_px. Frames are left out
-        unless all four torso keypoints are present with confidence >=
-        ``TORSO_RULER_CONF_MIN`` (no torso is built from fewer joints).
+        unless all four torso keypoints are present with visibility/confidence
+        >= ``TORSO_RULER_CONF_MIN`` (no torso is built from fewer joints).
     """
     subset = pose_df[
         (pose_df["track_id"] == track_id)
         & (pose_df["keypoint_name"].isin(_TORSO_KEYPOINTS))
     ]
-    if "keypoint_confidence" in subset.columns:
-        subset = subset[subset["keypoint_confidence"] >= TORSO_RULER_CONF_MIN]
+    if "vis_state" in subset.columns:
+        subset = subset[~subset["vis_state"].isin(["occluded", "out_of_frame"])]
+    score_col = _score_column(subset)
+    if score_col is not None:
+        subset = subset[subset[score_col] >= TORSO_RULER_CONF_MIN]
     wide = subset.pivot_table(
         index="frame_idx", columns="keypoint_name", values=["x_m", "y_m"]
     ).dropna()
@@ -495,6 +696,7 @@ def compute_movement_xcorr_chance(
 SYNC_COLUMNS = ["segment_id", "window_start_s", "window_end_s", "sync_r"]
 SYNC_WINDOW_S = 20.0
 SYNC_CONF_MIN = 0.3
+SYNC_MAX_BRIDGE_GAP_S = 1.0
 # Chance level: shifts every 10 s (>= 20 s from zero and a full turn), at
 # most 10, and none when fewer than 3 fit.
 SYNC_SHIFT_STEP_S = 10.0
@@ -504,7 +706,9 @@ SYNC_MIN_SHIFTS = 3
 def _keypoint_arrays(
     pose_df: pd.DataFrame, track_id: int, frames: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """x, y and confidence per frame (rows) and keypoint (columns) for one person.
+    """x, y and visibility/confidence per frame (rows) and keypoint (columns).
+
+    Prefers ``visibility_score`` when present, otherwise ``keypoint_confidence``.
 
     Args:
         pose_df: Pose DataFrame (pose_3d schema).
@@ -514,40 +718,158 @@ def _keypoint_arrays(
     Returns:
         Three (len(frames), n_keypoints) arrays; missing entries are NaN.
     """
-    sub = pose_df[pose_df["track_id"] == track_id]
+    x, y, score, _, _ = _keypoint_grids(pose_df, track_id, frames)
+    return x, y, score
+
+
+def _keypoint_grids(pose_df: pd.DataFrame, track_id: int, frames: np.ndarray) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Extract x, y, score, and optional ``interpolated`` / ``vis_state`` grids."""
+    sub = pose_df[pose_df["track_id"] == track_id].drop_duplicates(
+        subset=["frame_idx", "keypoint_name"], keep="first"
+    )
     names = sorted(pose_df["keypoint_name"].unique())
 
-    def grid(column: str) -> np.ndarray:
-        table = sub.pivot_table(
-            index="frame_idx", columns="keypoint_name", values=column, aggfunc="first"
-        )
+    def grid_float(column: str) -> np.ndarray:
+        table = sub.pivot(index="frame_idx", columns="keypoint_name", values=column)
         return table.reindex(index=frames, columns=names).to_numpy(dtype=float)
 
-    return grid("x_m"), grid("y_m"), grid("keypoint_confidence")
+    x = grid_float("x_m")
+    y = grid_float("y_m")
+    score_col = _score_column(pose_df)
+    if score_col is not None:
+        score = grid_float(score_col)
+    else:
+        score = np.where(np.isfinite(x) & np.isfinite(y), 1.0, np.nan)
+
+    interp_grid: np.ndarray | None = None
+    if "interpolated" in pose_df.columns:
+        interp_num = sub["interpolated"].fillna(False).astype(bool).astype(float)
+        interp_tbl = sub.assign(_interp_f=interp_num).pivot(
+            index="frame_idx", columns="keypoint_name", values="_interp_f"
+        )
+        raw_i = interp_tbl.reindex(index=frames, columns=names).to_numpy(dtype=float)
+        interp_grid = np.isfinite(raw_i) & (raw_i > 0.5)
+
+    state_grid: np.ndarray | None = None
+    if "vis_state" in pose_df.columns:
+        state_tbl = sub.pivot(
+            index="frame_idx", columns="keypoint_name", values="vis_state"
+        ).reindex(index=frames, columns=names)
+        raw_s = state_tbl.to_numpy(dtype=object)
+        state_grid = np.where(pd.isna(raw_s), "", raw_s.astype(str))
+
+    return x, y, score, interp_grid, state_grid
+
+
+def _valid_inferred_bridge_mask(
+    valid_obs: np.ndarray,
+    finite_xy: np.ndarray,
+    interpolated: np.ndarray,
+    vis_state: np.ndarray,
+    t: np.ndarray,
+    max_bridge_gap_s: float,
+) -> np.ndarray:
+    """Identify short (<= ``max_bridge_gap_s``) interior ``inferred`` bridges.
+
+    A bridged run of ``(interpolated=True, vis_state=='inferred')`` rows is
+    accepted only when flanked on BOTH sides by valid confident observations
+    within ``max_bridge_gap_s``. Rows with ``vis_state == 'occluded'`` or
+    ``'out_of_frame'`` are never included.
+    """
+    n, n_kps = valid_obs.shape
+    out = np.zeros((n, n_kps), dtype=bool)
+    if n < 3 or max_bridge_gap_s <= 0:
+        return out
+
+    cand = finite_xy & (~valid_obs) & interpolated & (vis_state == "inferred")
+    if not cand.any():
+        return out
+
+    diffs = np.diff(t)
+    pos_diffs = diffs[diffs > 0]
+    step = float(np.median(pos_diffs)) if pos_diffs.size else 0.0
+
+    for k in range(n_kps):
+        col = cand[:, k]
+        if not col.any():
+            continue
+        i = 0
+        while i < n:
+            if not col[i]:
+                i += 1
+                continue
+            start = i
+            while i < n and col[i]:
+                i += 1
+            end = i
+            if start > 0 and end < n and valid_obs[start - 1, k] and valid_obs[end, k]:
+                missing_span = float(t[end] - t[start - 1]) - step
+                if missing_span <= max_bridge_gap_s + 1e-6:
+                    out[start:end, k] = True
+    return out
 
 
 def _body_energy(
-    x: np.ndarray, y: np.ndarray, conf: np.ndarray, t: np.ndarray, conf_min: float
+    x: np.ndarray,
+    y: np.ndarray,
+    conf: np.ndarray,
+    t: np.ndarray,
+    conf_min: float,
+    *,
+    interpolated: np.ndarray | None = None,
+    vis_state: np.ndarray | None = None,
+    max_bridge_gap_s: float = SYNC_MAX_BRIDGE_GAP_S,
 ) -> np.ndarray:
     """Mean keypoint speed per frame, over keypoints tracked confidently.
 
-    Speed is a central difference in time within one gap-free run, using only
-    positions with confidence >= ``conf_min``: a speed is kept only when every
-    position it is computed from is confident (or present). A frame with no
-    usable keypoint takes the run's mean energy; a run with no usable
-    keypoint at all is all NaN (unmeasured, not motionless).
+    Speed is a central difference in time within one gap-free run, using all
+    keypoints (upper and lower body) whose visibility/confidence is
+    ``>= conf_min``. Short (``<= max_bridge_gap_s``) interior bridged runs with
+    ``interpolated=True`` and ``vis_state == "inferred"`` flanked by valid
+    confident endpoints are also retained so a single bridged frame does not
+    blank three consecutive velocity frames, while ``occluded`` /
+    ``out_of_frame`` / low-confidence rows are strictly blanked before
+    differencing so they never leak into adjacent frames.
+
+    A frame with no usable keypoint takes the run's mean energy; a run with no
+    usable keypoint at all is all NaN (unmeasured, not motionless).
 
     Returns:
         Motion energy per frame, in pixels per second.
     """
     if len(t) < 2:
         return np.full(len(t), np.nan)
+    finite_xy = np.isfinite(x) & np.isfinite(y)
+    valid_obs = finite_xy & np.isfinite(conf) & (conf >= conf_min)
+    if vis_state is not None:
+        blocked = np.isin(vis_state, ["occluded", "out_of_frame"])
+        valid_obs = valid_obs & (~blocked)
+
+    if interpolated is not None and vis_state is not None:
+        valid_bridge = _valid_inferred_bridge_mask(
+            valid_obs,
+            finite_xy,
+            interpolated.astype(bool),
+            vis_state,
+            t,
+            max_bridge_gap_s,
+        )
+        reliable = valid_obs | valid_bridge
+    else:
+        reliable = valid_obs
+
     # Blank unreliable positions before differencing, so a low-confidence
-    # glitch cannot leak into the speed of its confident neighbours.
-    unreliable = ~(conf >= conf_min)
-    x = np.where(unreliable, np.nan, x)
-    y = np.where(unreliable, np.nan, y)
-    speed = np.hypot(np.gradient(x, t, axis=0), np.gradient(y, t, axis=0))
+    # or occluded glitch cannot leak into the speed of its confident neighbours.
+    unreliable = ~reliable
+    x_clean = np.where(unreliable, np.nan, x)
+    y_clean = np.where(unreliable, np.nan, y)
+    speed = np.hypot(np.gradient(x_clean, t, axis=0), np.gradient(y_clean, t, axis=0))
     speed[unreliable | ~np.isfinite(speed)] = np.nan
     valid = np.isfinite(speed)
     counts = valid.sum(axis=1)
@@ -663,8 +985,8 @@ def compute_movement_sync(
 
     dt = _frame_interval(pose_df)
     window_frames = max(3, int(round(window_s / dt)))
-    px, py, pc = _keypoint_arrays(pose_df, parent_track_id, frames)
-    cx, cy, cc = _keypoint_arrays(pose_df, child_track_id, frames)
+    px, py, pc, pi, ps = _keypoint_grids(pose_df, parent_track_id, frames)
+    cx, cy, cc, ci, cs = _keypoint_grids(pose_df, child_track_id, frames)
 
     run_ids: list[int] = []
     times: list[np.ndarray] = []
@@ -678,8 +1000,28 @@ def compute_movement_sync(
         ts = t_all[sel]
         run_ids.append(int(run_id))
         times.append(ts)
-        parent.append(_body_energy(px[sel], py[sel], pc[sel], ts, conf_min))
-        child.append(_body_energy(cx[sel], cy[sel], cc[sel], ts, conf_min))
+        parent.append(
+            _body_energy(
+                px[sel],
+                py[sel],
+                pc[sel],
+                ts,
+                conf_min,
+                interpolated=pi[sel] if pi is not None else None,
+                vis_state=ps[sel] if ps is not None else None,
+            )
+        )
+        child.append(
+            _body_energy(
+                cx[sel],
+                cy[sel],
+                cc[sel],
+                ts,
+                conf_min,
+                interpolated=ci[sel] if ci is not None else None,
+                vis_state=cs[sel] if cs is not None else None,
+            )
+        )
     if not run_ids:
         return empty, empty.copy()
 

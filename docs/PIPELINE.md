@@ -32,8 +32,10 @@ EEG files →  eeg-sync  →  sync_results.json  (offsets for joining EEG ↔ vi
 | 3 (legacy) | Block-filter | `video-filter-tracks` | `tracks_2d.csv`, `pose_3d.csv` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv` |
 | 3b | Annotate (optional) | `video-annotate-tracks` | `tracks_2d.csv`, `frames/` | `track_corrections.json` |
 | 3c | Apply corrections | `video-correct-tracks` | `track_corrections.json`, `tracks_2d.csv`, `pose_3d.csv` | `tracks_2d_corrected.csv`, `pose_3d_corrected.csv` |
-| 3d | Keypoint refinement | `video-refine-keypoints` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv`, `frames/` | `pose_3d_refined.csv`, `keypoint_refinement_summary.json` |
+| 3d | Keypoint refinement | `video-refine-keypoints` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv`, `frames/` | `pose_3d_refined.csv`, `intermediate/visibility_cues.npz`, `keypoint_refinement_summary.json` |
 | 3e | Close-contact refine (opt-in) | `video-refine-close-contact` | `pose_3d_refined.csv`, `tracks_2d_filtered.csv` | `pose_3d_rts.csv`, `close_contact_rts_summary.json` |
+| 3f | Shared depth cache (opt-in) | `python -m gaze_analysis.depth_metric` | `frames/` (DA3METRIC-LARGE weights) | `intermediate/depth_cache.npz` |
+| 3g | Visibility scoring | `video-score-visibility` | `pose_3d_rts.csv` / `pose_3d_refined.csv` / `pose_3d_filtered.csv`, `tracks_2d_filtered.csv`, optional `visibility_cues.npz` & `depth_cache.npz` | `pose_3d_vis.csv` |
 | 4 | Interpolate (optional) | `video-interpolate` | `tracks_2d*.csv`, `pose_3d*.csv` | `tracks_2d_interpolated.csv`, `pose_3d_interpolated.csv` |
 | 4b | Smooth | `video-smooth` | `tracks_2d*.csv`, `pose_3d*.csv` | `tracks_2d_smooth.csv`, `pose_3d_smooth.csv`, `smoothing_summary.json` |
 | 5a | Pose metrics | `video-pose-metrics` | `pose_3d*.csv`, `session_config.json` | `pose_metrics_*.png`, per-block CSVs |
@@ -47,7 +49,7 @@ EEG files →  eeg-sync  →  sync_results.json  (offsets for joining EEG ↔ vi
 | 6b | 3D viz | `video-visualize-3d` | `pose_3d*.csv` | PNG snapshots, optional `.mp4` |
 | — | EEG sync (separate) | `eeg-sync` | OpenBCI files, video(s) | `sync_results.json`, optional `sync_timeline.png` |
 
-`*.csv` means "any of the suffix chain": `tracks_2d.csv` → `_filtered.csv` → `_corrected.csv` → `_smooth.csv`. Most downstream CLIs take `--tracks-input` / `--pose-input` so you choose which stage's output to feed in.
+`*.csv` means "any of the suffix chain": `tracks_2d.csv` → `_filtered.csv` → `_corrected.csv` → `_interpolated.csv` → `_smooth.csv` (and for pose: `_filtered.csv` → `_refined.csv` → optional `_rts.csv` → `_vis.csv` → `_interpolated.csv` → `_smooth.csv`). Most downstream CLIs take `--tracks-input` / `--pose-input` so you choose which stage's output to feed in.
 
 ---
 
@@ -126,7 +128,7 @@ video-assoc \
 # -> tracks_2d_filtered.csv, pose_3d_filtered.csv, two_person_summary.json
 
 video-refine-keypoints --camera-dir <camera_dir>
-# -> pose_3d_refined.csv (ViTPose-Large keypoints, gated against the YOLO ones)
+# -> pose_3d_refined.csv + intermediate/visibility_cues.npz (ViTPose-Large keypoints + heatmap uncertainty cues)
 ```
 
 (`python -m video_inference.offline_assoc` and `python -m video_inference.topdown_refine` are equivalent module entry points.)
@@ -157,6 +159,37 @@ video-refine-close-contact \
 ```
 
 Writes `pose_3d_rts.csv` and `close_contact_rts_summary.json` (tuning flags: `--bone-ratio-thresh`, `--vel-body-h-thresh`, `--sigma`, `--q-acc`).
+
+### Shared depth cache (opt-in) — `python -m gaze_analysis.depth_metric`
+
+When local `DA3METRIC-LARGE` weights are installed and CV26 is enabled, the portal computes a compact `float16` per-frame depth cache **once** per camera and shares it with both `video-score-visibility` (Tier-2 depth occlusion) and `video-gaze-metrics --depth-gate` (3D partner-gaze gating):
+
+```bash
+python -m gaze_analysis.depth_metric \
+  --camera-dir <camera_dir> \
+  --frames-dir <camera_dir>/frames \
+  --output <camera_dir>/intermediate/depth_cache.npz \
+  --depth-model models/hf_models/DA3METRIC-LARGE \
+  --device auto
+```
+
+### Multi-cue visibility scoring — `video-score-visibility`
+
+Pure-CPU calibrated visibility scoring (`python -m video_inference.visibility`, `VISIBILITY_VERSION = "1.0.0"`). Combines Tier 1 cues (ViTPose heatmap uncertainty, cross-model disagreement, frame-edge OOB kill, lower-body bbox containment, 5-pillar toddler-safe kinematic gate) with optional Tier 2 (`intermediate/depth_cache.npz`) and Tier 3 (SAM 2.1 mask cues). Works cleanly with zero ML weights or GPU.
+
+```bash
+video-score-visibility \
+  --camera-dir <camera_dir> \
+  --pose-input pose_3d_refined.csv \
+  --tracks-input tracks_2d_filtered.csv \
+  --output pose_3d_vis.csv \
+  --visibility-cues intermediate/visibility_cues.npz \
+  --depth-cache intermediate/depth_cache.npz \
+  --image-size 960x540 \
+  --promote-to-confidence
+```
+
+Writes `pose_3d_vis.csv` with additive `visibility_score`, `vis_state` (`visible`, `inferred`, `occluded`, `out_of_frame`), and `raw_keypoint_confidence` columns. Passing `--promote-to-confidence` (portal default) copies `visibility_score` into `keypoint_confidence` while preserving the original score in `raw_keypoint_confidence`.
 
 ### Per-camera outputs
 
@@ -246,7 +279,7 @@ Writes `tracks_2d_corrected.csv`, `pose_3d_corrected.csv`. Use these as inputs t
 
 ## Stage 4 — `video-interpolate` (optional)
 
-Fills short gaps (at most `--max-gap-seconds`, default 1 s) by straight-line interpolation at the extracted frame times listed in `frames/frame_index.csv`. Longer gaps stay empty, and filling never crosses from one block into another. Filled rows are flagged `interpolated`.
+Fills short gaps (at most `--max-gap-seconds`, default 1 s) by straight-line interpolation at the extracted frame times listed in `frames/frame_index.csv`. Longer gaps stay empty, and filling never crosses from one block into another. Pose bridging requires both bracketing endpoints to have visibility/confidence `>= --min-endpoint-conf` (default `0.30`); occluded endpoints emit finite nearest-observation rows with confidence `0.0` and `vis_state = "occluded"`, while valid bridged rows get `fill_confidence = 0.0`, `interpolated = True`, and `vis_state = "inferred"`. Preserves `visibility_score`, `vis_state`, and `raw_keypoint_confidence`.
 
 ```bash
 video-interpolate \
@@ -260,7 +293,7 @@ video-interpolate \
 
 ## Stage 4b — `video-smooth`
 
-Confidence-gated bidirectional EMA. Keypoints above `--conf-gate` pass through untouched; below get smoothed with time constant `--tau`. A second knob, `--conf-threshold` (default 0.3), controls which raw keypoints get NaN-infilled before smoothing — usually safe to leave at the default. The recommended cleanup before metrics.
+Zero-bleed visibility-weighted bidirectional EMA. Uses `visibility_score` when present (otherwise `keypoint_confidence`): visible observed keypoints above `--conf-gate` pass through untouched; un-infilled `occluded` / `out_of_frame` frames get weight `0.0` and split the EMA so they cause zero bleed into adjacent visible frames; short (`<= 1 s`) valid low-confidence dips are infilled (never inflating confidence) and smoothly filtered with time constant `--tau`. The recommended cleanup before metrics.
 
 ```bash
 video-smooth \
@@ -290,7 +323,7 @@ video-pose-metrics \
   --xcorr-max-lag 2.0
 ```
 
-Pass `--camera-id`: each camera uses its own blocks (`session_blocks_by_camera` in `session_config.json`, falling back to `session_blocks`). Writes `pose_metrics_summary.json` (per block, including tracking coverage: `frames_with_both`, `coverage_both`, `low_coverage`), `pose_metrics_proximity.csv`, `pose_metrics_xcorr.csv`, and plots.
+Pass `--camera-id`: each camera uses its own blocks (`session_blocks_by_camera` in `session_config.json`, falling back to `session_blocks`). Writes `pose_metrics_summary.json` (per block, stamped with `metrics_version` = `METRICS_VERSION` and `visibility_version`, including tracking coverage `frames_with_both`/`coverage_both`/`low_coverage` and additive visibility diagnostics `upper_body_vis_*`/`lower_body_vis_*`/`hip_vis_*`), `pose_metrics_proximity.csv`, `pose_metrics_sync.csv`, `pose_metrics_task_sync_chance.csv`, `pose_metrics_xcorr.csv`, and plots.
 
 ---
 
@@ -338,6 +371,8 @@ video-gaze-metrics \
 Optional flags:
 
 - `--depth-gate`: opt-in 3D metric depth gating (DA3METRIC-LARGE) to filter false-positive partner-gaze hits where the gaze target depth differs from the partner's depth beyond the threshold (default `0.20` m).
+- `--depth-cache <path>`: reuse a precomputed `intermediate/depth_cache.npz` (shared with `video-score-visibility`) so `DA3METRIC-LARGE` never runs a second time.
+- `--save-depth-cache <path>`: save freshly predicted depth maps into `intermediate/depth_cache.npz` when running DA3 directly.
 
 > **Defaults**: `video-gaze-metrics` and `video-gaze-snapshots` default to `--pose-input pose_3d_smooth.csv` and `--tracks-input tracks_2d_smooth.csv`. Pass them explicitly if you want to evaluate an earlier stage in the suffix chain.
 
@@ -383,10 +418,16 @@ video-gaze-snapshots \
 video-visualize \
   --camera-dir data/output/P001c/camera_a \
   --output-video data/output/P001c/camera_a/overlay.mp4 \
-  --tracks-input tracks_2d_smooth.csv \
-  --pose-input pose_3d_smooth.csv \
+  --tracks-csv tracks_2d_smooth.csv \
+  --pose-csv pose_3d_smooth.csv \
+  --visibility-mode clean \
   --output-fps 12
 ```
+
+Visibility display options:
+- `--visibility-mode clean` *(default, portal view)*: hides `occluded` / `out_of_frame` keypoints rather than drawing guessed limbs, and renders short (`<= 1 s`) `inferred` / `interpolated` bridges muted with dashed bones and hollow rings.
+- `--visibility-mode debug` (or `--show-occluded` shortcut): also renders occluded keypoints as faint dashed rings and bones for technical QA.
+- `--keypoint-conf-thresh <float>`: optional flat threshold overriding per-region visibility gating (`0.0` draws every keypoint).
 
 `video-visualize-3d` renders 3D skeletons in matplotlib (headless), as PNG snapshots + optional MP4:
 

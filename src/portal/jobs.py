@@ -791,6 +791,24 @@ def probe_camera_frame_sizes(config: PortalJobConfig) -> dict[str, list[int]]:
     return sizes
 
 
+def _camera_image_size(config: PortalJobConfig, camera_id: str) -> tuple[int, int]:
+    """Return ``(width, height)`` for ``camera_id`` from recorded or probed frames."""
+    recorded = config.frame_sizes_by_camera.get(camera_id)
+    if (
+        recorded is not None
+        and len(recorded) >= 2
+        and int(recorded[0]) > 0
+        and int(recorded[1]) > 0
+    ):
+        return int(recorded[0]), int(recorded[1])
+    from gaze_analysis.config import frame_image_size
+
+    return frame_image_size(
+        config.session_output_dir / camera_id,
+        (int(config.image_width), int(config.image_height)),
+    )
+
+
 def write_session_config(config: PortalJobConfig) -> None:
     """Write the session_config.json consumed by downstream CLIs.
 
@@ -1226,6 +1244,8 @@ def build_phase2_steps(
 
         offline = (camera_dir / DETECTION_CACHE_RELPATH).exists()
         refine = offline and config.refine_keypoints
+        has_da3 = cv26["da3"] is not None
+        depth_cache_rel = "intermediate/depth_cache.npz"
         pose_after_roles = "pose_3d_refined.csv" if refine else "pose_3d_filtered.csv"
         if offline:
             # Re-solve parent/child over the whole recording with the anchors.
@@ -1318,6 +1338,58 @@ def build_phase2_steps(
                     )
                 )
                 pose_after_roles = "pose_3d_rts.csv"
+        if has_da3:
+            # Compute DA3METRIC-LARGE depth once per camera and cache compact
+            # float16 maps for both visibility scoring and depth-gated gaze.
+            steps.append(
+                CommandStep(
+                    gpu_heavy=True,
+                    name=f"depth cache {camera_id}",
+                    argv=[
+                        python,
+                        "-m",
+                        "gaze_analysis.depth_metric",
+                        "--camera-dir",
+                        str(camera_dir),
+                        "--frames-dir",
+                        str(camera_dir / "frames"),
+                        "--output",
+                        str(camera_dir / depth_cache_rel),
+                        "--depth-model",
+                        str(cv26["da3"]),
+                        "--device",
+                        config.device,
+                    ],
+                )
+            )
+        cam_w, cam_h = _camera_image_size(config, camera_id)
+        vis_argv = [
+            python,
+            "-m",
+            "video_inference.visibility",
+            "--camera-dir",
+            str(camera_dir),
+            "--pose-input",
+            pose_after_roles,
+            "--tracks-input",
+            "tracks_2d_filtered.csv",
+            "--output",
+            "pose_3d_vis.csv",
+            "--visibility-cues",
+            "intermediate/visibility_cues.npz",
+            "--image-size",
+            f"{cam_w}x{cam_h}",
+            "--promote-to-confidence",
+        ]
+        if has_da3:
+            vis_argv.extend(["--depth-cache", depth_cache_rel])
+        steps.append(
+            CommandStep(
+                gpu_heavy=False,
+                name=f"score visibility {camera_id}",
+                argv=vis_argv,
+            )
+        )
         steps.extend(
             [
                 # Fill short detection gaps before smoothing: reindex each
@@ -1339,7 +1411,7 @@ def build_phase2_steps(
                         "--tracks-input",
                         "tracks_2d_filtered.csv",
                         "--pose-input",
-                        pose_after_roles,
+                        "pose_3d_vis.csv",
                         "--tracks-output",
                         "tracks_2d_interpolated.csv",
                         "--pose-output",
@@ -1449,10 +1521,12 @@ def build_phase2_steps(
                 "--tracks-input",
                 "tracks_2d_smooth.csv",
             ]
-            if cv26["da3"] is not None:
+            if has_da3:
                 gaze_metrics_argv.extend(
                     [
                         "--depth-gate",
+                        "--depth-cache",
+                        depth_cache_rel,
                         "--depth-model",
                         str(cv26["da3"]),
                         "--device",
@@ -1515,7 +1589,7 @@ def build_phase2_steps(
                         ],
                     ),
                     CommandStep(
-                        gpu_heavy=bool(cv26["da3"] is not None),
+                        gpu_heavy=False,
                         name=f"gaze metrics {camera_id}",
                         argv=gaze_metrics_argv,
                     ),
@@ -1668,6 +1742,18 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
         "track_refine",
         "Refining close-contact body positions.",
         "refining close-contact body positions",
+    ),
+    (
+        "depth cache",
+        "track_refine",
+        "Estimating scene depth.",
+        "estimating scene depth",
+    ),
+    (
+        "score visibility",
+        "track_refine",
+        "Checking which body parts are visible.",
+        "checking which body parts are visible",
     ),
     (
         "interpolate tracks",
@@ -2324,6 +2410,7 @@ The other CSVs are earlier stages kept for transparency and debugging:
 | 1. raw | `tracks_2d.csv` | `pose_3d.csv` | Every detection from every tracked person, before role assignment. |
 | 2. filtered | `tracks_2d_filtered.csv` | `pose_3d_filtered.csv` | The parent and the child, identified across the whole recording using your anchor labels. |
 | 2b. refined | | `pose_3d_refined.csv` | Same people, keypoints re-estimated by a stronger pose model (ViTPose-Large) for steadier joints. Present for new jobs. |
+| 2c. visibility | | `pose_3d_vis.csv` | Calibrated per-keypoint visibility scores (`visibility_score`, `vis_state`, `raw_keypoint_confidence`) so occluded or out-of-frame limbs are clearly flagged before smoothing and metrics. |
 | 3. interpolated | `tracks_2d_interpolated.csv` | `pose_3d_interpolated.csv` | Short detection gaps (1 s or less, inside one block) linearly filled so boxes/joints do not flicker. Longer gaps are left completely empty. Only real video frame times are filled. Filled rows are flagged in the `interpolated` column. |
 | 4. smooth | `tracks_2d_smooth.csv` | `pose_3d_smooth.csv` | Stage 3 + temporal EMA smoothing. **Use these.** |
 
@@ -2356,7 +2443,10 @@ directly observed — useful if you want to analyze only observed frames.
 | `keypoint_name` | str | `kp_000`…`kp_016`, the 17 COCO body keypoints (see below). |
 | `x_m,y_m` | float | Keypoint position in **image pixels** (top-left origin). The `_m` suffix is a naming artifact; these are 2D pixel coordinates, not meters. |
 | `z_m` | float | Always `0`. The pose model is 2D; this is a placeholder column for pipeline compatibility, not a depth estimate. |
-| `keypoint_confidence` | float | Per-keypoint confidence, 0–1. Low-confidence joints are less reliable. |
+| `keypoint_confidence` | float | Per-keypoint calibrated visibility/confidence, 0–1. Low-confidence joints are less reliable. |
+| `visibility_score` | float | Calibrated per-keypoint visibility score, 0–1 (from stage 2c onward). |
+| `vis_state` | str | `visible`, `inferred` (short `<= 1 s` bridged gap), `occluded`, or `out_of_frame` (from stage 2c onward). |
+| `raw_keypoint_confidence` | float | Original detector confidence before visibility calibration (from stage 2c onward). |
 | `interpolated` | bool | `True` if this keypoint was gap-filled or low-confidence-infilled rather than observed (stage 3+ only). |
 
 COCO-17 keypoint order (`kp_000`→nose, increasing index):

@@ -710,22 +710,45 @@ def test_cv26_wiring_auto_enables_with_weights_and_falls_back_cleanly(
     assert cc_step.gpu_heavy is False
     assert cc_step.optional is False
     assert cc_step.argv[cc_step.argv.index("--pose-output") + 1] == "pose_3d_rts.csv"
+
+    assert "depth cache camera_a" in cv26_by_name
+    depth_step = cv26_by_name["depth cache camera_a"]
+    assert "gaze_analysis.depth_metric" in depth_step.argv
+    assert depth_step.gpu_heavy is True
+
+    vis_step = cv26_by_name["score visibility camera_a"]
+    assert vis_step.argv[vis_step.argv.index("--pose-input") + 1] == "pose_3d_rts.csv"
+    assert vis_step.argv[vis_step.argv.index("--output") + 1] == "pose_3d_vis.csv"
+    assert (
+        vis_step.argv[vis_step.argv.index("--depth-cache") + 1]
+        == "intermediate/depth_cache.npz"
+    )
+    assert "--promote-to-confidence" in vis_step.argv
+
     interp_step = cv26_by_name["interpolate tracks camera_a"]
     assert (
         interp_step.argv[interp_step.argv.index("--pose-input") + 1]
-        == "pose_3d_rts.csv"
+        == "pose_3d_vis.csv"
     )
     assert describe_step("close contact camera_a")["stage"] == "track_refine"
+    assert describe_step("depth cache camera_a")["stage"] == "track_refine"
+    assert describe_step("score visibility camera_a")["stage"] == "track_refine"
     assert (
         cv26_names.index("refine keypoints camera_a")
         < cv26_names.index("close contact camera_a")
+        < cv26_names.index("depth cache camera_a")
+        < cv26_names.index("score visibility camera_a")
         < cv26_names.index("interpolate tracks camera_a")
     )
 
     gaze_step = cv26_by_name["gaze metrics camera_a"]
     assert "--depth-gate" in gaze_step.argv
+    assert (
+        gaze_step.argv[gaze_step.argv.index("--depth-cache") + 1]
+        == "intermediate/depth_cache.npz"
+    )
     assert "--depth-model" in gaze_step.argv
-    assert gaze_step.gpu_heavy is True
+    assert gaze_step.gpu_heavy is False
 
     # PORTAL_CV26_ENABLED=0 force-disables everything even when weights exist
     monkeypatch.setenv("PORTAL_CV26_ENABLED", "0")
@@ -734,6 +757,8 @@ def test_cv26_wiring_auto_enables_with_weights_and_falls_back_cleanly(
     off_by_name = {s.name: s for s in off_steps}
     assert "--siglip2-clutter-gate" not in off_by_name["filter tracks camera_a"].argv
     assert "close contact camera_a" not in off_by_name
+    assert "depth cache camera_a" not in off_by_name
+    assert "--depth-cache" not in off_by_name["score visibility camera_a"].argv
     assert "--depth-gate" not in off_by_name["gaze metrics camera_a"].argv
 
 

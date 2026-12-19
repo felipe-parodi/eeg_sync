@@ -409,15 +409,19 @@ def test_build_processing_steps_passes_explicit_pipeline_inputs(tmp_path: Path) 
     names = [step.name for step in steps]
     joined = "\n".join(" ".join(step.argv) for step in steps)
 
-    assert names[:5] == [
+    expected_prefix = [
         "pose inference",
         "filter tracks camera_a",
+        *(["depth cache camera_a"] if "depth cache camera_a" in names else []),
+        "score visibility camera_a",
         "interpolate tracks camera_a",
         "smooth tracks camera_a",
         "pose metrics camera_a",
     ]
-    # The interpolate step reads the filtered CSVs (gap-fill happens here).
+    assert names[: len(expected_prefix)] == expected_prefix
+    # Visibility scores the filtered pose and feeds pose_3d_vis.csv into interpolation.
     assert "--pose-input pose_3d_filtered.csv" in joined
+    assert "--pose-input pose_3d_vis.csv" in joined
     assert "--tracks-input tracks_2d_filtered.csv" in joined
     assert "--pose-input pose_3d_smooth.csv" in joined
     assert "--tracks-csv tracks_2d_smooth.csv" in joined
@@ -647,19 +651,25 @@ def test_build_phase2_interpolates_between_filter_and_smooth(tmp_path: Path) -> 
     steps = build_phase2_steps(config)
     names = [s.name for s in steps]
 
-    # Interpolation runs after the filter assigns roles and before smoothing,
-    # so the gap-fill operates on the parent/child tracks and feeds the EMA.
+    # Visibility runs after the filter assigns roles and feeds pose_3d_vis.csv
+    # into interpolation, which then feeds the EMA smoother.
     assert (
         names.index("filter tracks camera_a")
+        < names.index("score visibility camera_a")
         < names.index("interpolate tracks camera_a")
         < names.index("smooth tracks camera_a")
     )
 
     by_name = {s.name: s.argv for s in steps}
+    vis_argv = by_name["score visibility camera_a"]
+    assert "pose_3d_filtered.csv" in vis_argv
+    assert "pose_3d_vis.csv" in vis_argv
+    assert "--promote-to-confidence" in vis_argv
+
     interp_argv = by_name["interpolate tracks camera_a"]
-    # Reads the filtered CSVs, writes the interpolated CSVs at the analysis fps.
+    # Reads filtered tracks + visibility-scored pose, writes interpolated CSVs at analysis fps.
     assert "tracks_2d_filtered.csv" in interp_argv
-    assert "pose_3d_filtered.csv" in interp_argv
+    assert "pose_3d_vis.csv" in interp_argv
     assert "tracks_2d_interpolated.csv" in interp_argv
     assert "pose_3d_interpolated.csv" in interp_argv
     assert "8.0" in interp_argv  # --target-fps matches config.frame_rate
@@ -1008,6 +1018,7 @@ def test_build_phase2_refines_keypoints_after_offline_association(
     assert (
         names.index("filter tracks camera_a")
         < names.index("refine keypoints camera_a")
+        < names.index("score visibility camera_a")
         < names.index("interpolate tracks camera_a")
     )
     by_name = {s.name: s.argv for s in steps}
@@ -1017,7 +1028,8 @@ def test_build_phase2_refines_keypoints_after_offline_association(
         if "close contact camera_a" in by_name
         else "pose_3d_refined.csv"
     )
-    assert expected_pose_in in by_name["interpolate tracks camera_a"]
+    assert expected_pose_in in by_name["score visibility camera_a"]
+    assert "pose_3d_vis.csv" in by_name["interpolate tracks camera_a"]
 
     cfg.refine_keypoints = False
     names_off = [s.name for s in build_phase2_steps(cfg)]

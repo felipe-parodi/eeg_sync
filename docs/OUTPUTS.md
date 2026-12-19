@@ -16,16 +16,21 @@ data/output/<session_id>/
     │   └── frame_000001.jpg, ...
     ├── intermediate/
     │   ├── inference_raw.json            # backend's raw output (pre-tracking)
-    │   └── detections.npz                # offline tracker: every detection + ReID embedding (+ optional clutter_scores, window_names)
+    │   ├── detections.npz                # offline tracker: every detection + ReID embedding (+ optional clutter_scores, window_names, rle_sigma)
+    │   ├── visibility_cues.npz           # ← `video-refine-keypoints`: ViTPose 64×48 heatmap uncertainty cues + cross-model disagreement
+    │   └── depth_cache.npz               # ← optional `gaze_analysis.depth_metric`: compact float16 DA3METRIC-LARGE maps shared by visibility + gaze
     │
     ├── tracks_2d.csv                     # ← raw output of `video-infer`
     ├── pose_3d.csv
     │
-    ├── tracks_2d_filtered.csv            # ← after `video-filter-tracks` or `offline_assoc`
+    ├── tracks_2d_filtered.csv            # ← after `video-filter-tracks` or `video-assoc`
     ├── pose_3d_filtered.csv
-    ├── two_person_summary.json           # ← `offline_assoc`: frames with parent / child / both
-    ├── pose_3d_refined.csv               # ← `topdown_refine`: ViTPose-refined keypoints
+    ├── two_person_summary.json           # ← `video-assoc`: frames with parent / child / both
+    ├── pose_3d_refined.csv               # ← `video-refine-keypoints`: ViTPose-refined keypoints
     ├── keypoint_refinement_summary.json
+    ├── pose_3d_rts.csv                   # ← optional `video-refine-close-contact`: close-contact RTS-smoothed keypoints
+    ├── close_contact_rts_summary.json
+    ├── pose_3d_vis.csv                   # ← `video-score-visibility`: calibrated multi-cue visibility + promoted confidence
     │
     ├── track_corrections.json            # ← after `video-annotate-tracks`
     ├── tracks_2d_corrected.csv           # ← after `video-correct-tracks`
@@ -102,6 +107,37 @@ Written by `video-infer run --tracker-backend offline` (read by `video-assoc`). 
 | `image_size` | `(2,)` | Frame `(width, height)` in pixels. |
 | `clutter_scores` *(optional)* | `(N,)` | SigLIP 2 person-vs-clutter bank probability (`P(person_bank)`) when clutter scoring is enabled. Omitted in legacy/OSNet-only caches. |
 | `window_names` *(optional)* | `(F,)` | Per-frame analysis window name (`str`) so association never links tracklets across disconnected windows. Omitted in legacy caches. |
+| `rle_sigma` *(optional)* | `(N, 17, 2)` | `float16` per-keypoint YOLO26 RLE uncertainty `(sigma_x, sigma_y)` when available. |
+
+---
+
+## `intermediate/visibility_cues.npz`
+
+Written by `video-refine-keypoints` (`src/video_inference/topdown_refine.py`) and read by `video-score-visibility` (`src/video_inference/visibility.py`). Stores ViTPose-Large 64×48 heatmap uncertainty cues and cross-model disagreement per tracked `(frame_idx, track_id)`:
+
+| Array | Shape | Notes |
+|---|---|---|
+| `frame_idx`, `track_id` | `(M,)` | Frame index and canonical track ID (`0=parent`, `1=child`). |
+| `vit_peak` | `(M, 17)` | Peak ViTPose heatmap value per keypoint (`float32`). |
+| `hess_curv` | `(M, 17)` | Local DARK Hessian curvature at the heatmap peak (sharp peaks have high curvature). |
+| `mass_5x5` | `(M, 17)` | Fraction of positive heatmap mass inside the 5×5 neighborhood around the peak. |
+| `second_peak_ratio` | `(M, 17)` | Ratio of secondary peak to primary peak (catches bimodal / partner-bleed heatmaps). |
+| `entropy_relu` | `(M, 17)` | Normalized entropy of positive heatmap mass. |
+| `hm_border_dist` | `(M, 17)` | Distance in heatmap cells from the peak to the nearest crop border. |
+| `d_yv` | `(M, 17)` | Euclidean pixel disagreement between YOLO and ViTPose predictions per keypoint. |
+| `image_size` | `(2,)` | Source frame `(width, height)` in pixels. |
+
+---
+
+## `intermediate/depth_cache.npz`
+
+Written once per camera by `python -m gaze_analysis.depth_metric` (when local `DA3METRIC-LARGE` weights exist and CV26 is enabled) and shared by BOTH `video-score-visibility` (Tier-2 asymmetric depth occlusion) and `video-gaze-metrics --depth-gate` (3D partner-gaze gating) so `DA3METRIC-LARGE` runs once per camera:
+
+| Array | Shape | Notes |
+|---|---|---|
+| `frame_idx` | `(K,)` | Sorted frame indices (`int32`). |
+| `depth_maps` | `(K, H_c, W_c)` | Compact `float16` metric depth maps in metres, downsampled to at most `max_width = 240` px preserving aspect ratio. |
+| `orig_size` | `(2,)` | Source frame `(width, height)` in pixels used to scale coordinates cleanly back to `depth_maps`. |
 
 ---
 
@@ -137,13 +173,22 @@ Per-keypoint pose data. **Despite the name, columns hold whatever the backend pr
 | `track_label` | string | |
 | `keypoint_name` | string | `kp_000`..`kp_016` — COCO-17 ordering: `0=nose, 1=L-eye, 2=R-eye, 3=L-ear, 4=R-ear, 5=L-shoulder, 6=R-shoulder, 7=L-elbow, 8=R-elbow, 9=L-wrist, 10=R-wrist, 11=L-hip, 12=R-hip, 13=L-knee, 14=R-knee, 15=L-ankle, 16=R-ankle`. |
 | `x_m`, `y_m`, `z_m` | float | Coordinates. For 2D backends these are pixels in the compressed-video frame and `z_m=0.0` everywhere. For 3D backends, metres in camera space. |
-| `keypoint_confidence` | float | `0..1`. |
+| `keypoint_confidence` | float | `0..1`. From `pose_3d_vis.csv` onward (when run with `--promote-to-confidence`, the portal default), holds the calibrated `visibility_score` while the detector's original score is kept in `raw_keypoint_confidence`. |
+
+Additive columns present from `pose_3d_vis.csv` onward (preserved through `pose_3d_interpolated.csv` and `pose_3d_smooth.csv`; older runs without these columns remain fully readable):
+
+| Column | Type | Description |
+|---|---|---|
+| `visibility_score` | float | Calibrated multi-cue per-keypoint visibility in `[0, 1]` combining Tier 1 (heatmap uncertainty, cross-model disagreement, frame-edge OOB kill, lower-body bbox containment, 5-pillar toddler-safe kinematic gate) plus optional Tier 2 (DA3 depth occlusion) and Tier 3 (SAM 2.1 mask containment). |
+| `vis_state` | string | Categorical visibility state: `visible` (score ≥ 0.30), `inferred` (valid short `<= 1 s` bridged/infilled gap between visible endpoints), `occluded`, or `out_of_frame`. |
+| `raw_keypoint_confidence` | float | Original pre-calibration detector confidence (`0..1`) preserved losslessly when `--promote-to-confidence` updates `keypoint_confidence`. |
+| `interpolated` | bool | Added from `pose_3d_interpolated.csv` onward: `True` when the row was short-gap bridged (`<= 1 s`) or short-infilled rather than directly observed. |
 
 Constraints:
 - No duplicate `(frame_idx, track_id, keypoint_name)`.
-- All coordinates finite.
+- All coordinates finite (lossless coordinates even on `occluded` / `out_of_frame` rows).
 
-Smoothing-stage files (`pose_3d_smooth.csv`) share the same schema; only values change.
+Downstream pose files in the suffix chain — `pose_3d_filtered.csv` → `pose_3d_refined.csv` → (optional `pose_3d_rts.csv`) → `pose_3d_vis.csv` → `pose_3d_interpolated.csv` → `pose_3d_smooth.csv` — share this schema; each stage writes a new file without overwriting earlier ones.
 
 ---
 
@@ -176,7 +221,7 @@ Written by `gaze-synchrony`. One row per frame (parent and child collapsed into 
 |---|---|---|
 | `frame_idx` | int | |
 | `timestamp_s` | float | |
-| `torso_distance_px` | float | Euclidean distance between parent and child torso centroids (mean of shoulders + hips), in compressed-frame pixels. |
+| `torso_distance_px` | float | Euclidean distance between parent and child torso centroids in compressed-frame pixels. Torso centroids use visibility/confidence-gated `adaptive_offset`: 4-joint shoulder+hip mean when all four pass (`>= 0.30`), or `mid_shoulder + 0.5 * median(mid_hip - mid_shoulder)` when hips are occluded (and symmetric `mid_hip - 0.5 * offset` when shoulders are occluded), eliminating vertical centroid jumps on hip dropout. |
 | `gaze_category` | string | One of the categories below. |
 | `gaze_convergence_score` | float | Overlap of the parent's and child's gaze heatmaps after removing their background (`0` = disjoint, `1` = identical). |
 
@@ -222,10 +267,12 @@ that camera's own clock.
 | `body_scale_px`, `proximity_scaled_mean/median` | **Torso-normalized distance.** The ruler `body_scale_px` is the average of the parent's and the child's median torso length (mid-shoulder to mid-hip, pixels), measured once per camera over all frames with both people tracked, using only frames where all four torso joints have confidence >= 0.5. `proximity_scaled_*` is the torso distance divided by it. It is not a physical distance. One ruler per camera keeps the contrast between tasks the same as in pixels. In 1011-1020 it reduced the overall difference between the two camera views (median A/B ratio of task medians 1.45 in pixels, 0.97 normalized; 9 dyad-tasks with >= 120 s on both cameras) but not the spread around it, because it cannot correct viewing angle, people moving nearer or farther, or lens distortion: a 2D camera does not see distance toward or away from itself. In 1018 grocery, frame-by-frame distance from the two cameras correlated at best r = 0.40 (best offset 23 s). Use one camera per dyad and include camera as a fixed effect. Runs before 2026-11-25 lack these columns until pose metrics are re-run. |
 | `valid_seconds_both`, `n_segments`, `longest_segment_s` | Seconds with both people tracked, the number of unbroken stretches of such frames, and the longest one. |
 | `quality_verdict`, `quality_reasons` | Data check and recommended inclusion rule: `insufficient` (both people tracked < 2 min), `check` (coverage < 50% or fewer than 10 synchrony windows; synchrony is then not shown in the report), else `usable`. Basis (1011-1020): a 2 min sample ranks dyads' distance like the full task at r = 0.85; 10 synchrony windows give r ~ 0.87 (3 windows r = 0.66). Always also check the overlay clips. Thresholds are `MIN_VALID_SECONDS`, `LOW_COVERAGE_THRESHOLD`, `MIN_SYNC_WINDOWS` in `src/video_analysis/pose_metrics.py`. Also in `task_metrics.csv`, from pooled values. |
-| `sync_mean/std`, `sync_n_windows` | **Movement synchrony (the reported measure).** Each person's whole-body motion energy (mean speed of keypoints with confidence >= 0.3) is correlated between parent and child at lag 0 in 20 s windows (50% overlap) inside unbroken stretches where both are tracked. |
+| `sync_mean/std`, `sync_n_windows` | **Movement synchrony (the reported measure).** Each person's whole-body motion energy (mean speed across all 17 keypoints with `visibility_score` / `keypoint_confidence >= 0.30`, preserving visible legs and retaining valid short `<= 1 s` `inferred` bridges across confident endpoints while blanking `occluded`/`out_of_frame` joints) is correlated between parent and child at lag 0 in 20 s windows (50% overlap) inside unbroken stretches where both are tracked. |
+| `upper_body_vis_parent`, `upper_body_vis_child`, `lower_body_vis_parent`, `lower_body_vis_child`, `hip_vis_parent`, `hip_vis_child` | Additive per-region visibility diagnostics (shares in `[0, 1]` over both-tracked frames: upper body `kp_000..010`, lower body `kp_011..016`, hips `kp_011..012`). Purely descriptive — never alters `quality_verdict`. Pooled weighted by `frames_with_both` into `task_metrics.csv` and used for calm inline notes in `report.html`. |
 | `body_scale_n_frames` | Frames behind the ruler (the smaller of the parent's and the child's confident-torso counts); the normalized distance is left empty below 50 (10 s). |
 | `sync_chance_sd`, `sync_chance_n_shifts` | Spread of the reference level across shifts, and how many shifts it averages (each shift counts equally and is evaluated at the same windows as the real value). |
-| `metrics_version` | Version of the metric definitions the numbers were computed with, stored with each block's metrics (re-generating a report does not change it; `2026-11-16 or earlier` for runs from before it was stored). |
+| `metrics_version` | Version of the metric definitions (`METRICS_VERSION`, currently `2026-12-18`), stored with each block's metrics so tables never silently mix definitions (`2026-11-16 or earlier` for runs from before it was stored). |
+| `visibility_version` | Version of the visibility calibration schema (`VISIBILITY_VERSION`, currently `1.0.0`), stamped alongside `metrics_version` in `pose_metrics_summary.json`, `session_metrics.csv`, and `run_info.json`. |
 | `sync_chance_mean`, `sync_minus_chance` | A time-shift reference level: the same measure with the child's movement shifted in time, averaged over shifts every 10 s from 20 s up to 20 s short of the block length, thinned evenly to at most 10 (since 2026-11-25; one rule for all block lengths). With fewer than 3 possible shifts (under about 60 s of data) there is no reference and both columns are empty. In the task table the reference is the task's own (since 2026-12-17): the same procedure over all parts of the task at once, at exactly the task's pooled windows, so a part too short for its own reference still has one through its task. A task with at least 10 windows always has a reference. `sync_minus_chance` is the real value minus the reference; it is descriptive, not a significance test. Windows where either person's movement is flat or unmeasured are left out, not counted as 0. On usable 1011v4-1020v4 task rows it averaged +0.17. |
 | `xcorr_mean/std`, `lag_mean_s/std_s`, `xcorr_n_windows` | *Superseded* (kept so older tables still line up). Movement synchrony in 5 s windows. Windows sit inside unbroken stretches where both people are tracked and never cross a gap; stretches shorter than 5 s give no window. |
 | `xcorr_chance_mean`, `xcorr_minus_chance` | *Superseded.* The same torso-speed score with the child's movement shifted 60 s (half the usable data when shorter), i.e. the level expected by chance, and the real score minus it. Synchrony is meaningful only when `xcorr_minus_chance` is clearly above 0. |
@@ -263,7 +310,7 @@ optional `excluded_seconds` (total seconds removed from the task by
 `extra_person_windows_by_camera`, populated when `session_config.json` includes
 `input_blocks_by_camera` and `extra_person_windows_by_camera`).
 
-Every row carries `metrics_version` (currently `2026-11-16`; rows from older runs show `before-2026-11-16`). Do not pool rows with different versions: re-process older sessions instead.
+Every row carries `metrics_version` (currently `2026-12-18`; rows from older runs show earlier dates or `before-2026-11-16`) and `session_metrics.csv` also carries `visibility_version` (`1.0.0`) plus the additive visibility diagnostic columns (`upper_body_vis_*`, `lower_body_vis_*`, `hip_vis_*`, also pooled into `task_metrics.csv`). Do not pool rows with different `metrics_version` values: let portal refresh recalculate or re-process older sessions instead.
 
 `data/output/all_sessions_metrics.csv` stacks every session's block
 table, and `all_sessions_task_metrics.csv` every session's task table
@@ -303,7 +350,7 @@ table against these labels.
 
 | File | Produced by | Use |
 |---|---|---|
-| `overlay.mp4` / `overlay_<block>.mp4` | `video-visualize` (portal: first and last 30 s of each block) | Watch the pose tracking play back over the original frames. The fastest way to spot a swap or a missed detection. Encoded as browser-compatible H.264 MP4 via `ffmpeg` (`libx264`, `yuv420p`, `+faststart`), falling back to OpenCV `mp4v` if `ffmpeg` is unavailable. |
+| `overlay.mp4` / `overlay_<block>.mp4` | `video-visualize` (portal: first and last 30 s of each block) | Watch the pose tracking play back over the original frames. The fastest way to spot a swap or a missed detection. Supports `--visibility-mode clean` (default: hides occluded/out-of-frame limbs and draws short `<= 1 s` bridged gaps muted with dashed bones and hollow rings) and `--visibility-mode debug` (or `--show-occluded`: also draws occluded joints as faint dashed rings/bones for QA). Encoded as browser-compatible H.264 MP4 via `ffmpeg` (`libx264`, `yuv420p`, `+faststart`), falling back to OpenCV `mp4v` if `ffmpeg` is unavailable. |
 | `viz_3d/*.png` (+ optional `skeleton.mp4`) | `video-visualize-3d` | Confirm 3D pose looks plausible (limb lengths constant, no jitter to infinity). |
 | `block_checks/<block>_sample_*.png` | `video-gaze-snapshots` | Confirm gaze heatmaps land in plausible places (e.g. on a toy during joint attention). |
 | `synchrony_dashboard.png` | `gaze-plot` | Summary across the whole session, shaded by block: distance, movement synchrony windows with chance (the earlier cross-correlation panels for runs without `pose_metrics_sync.csv`), gaze categories, gaze convergence. |
@@ -321,7 +368,7 @@ For troubleshooting and planning, every portal job writes a run record:
 results zip), plus one line per job in `data/output/portal_runs.jsonl`,
 which survives portal restarts. Fields: job and session id, state (`complete` /
 `failed`), submission and upload-finished times, code (`git_commit`,
-`metrics_version`, pose and gaze model, frame rate), GPUs, per video (file
+`metrics_version`, `visibility_version`, pose and gaze model, frame rate), GPUs, per video (file
 name, size, length, source fps, achieved frame rate, frames extracted), tasks
 submitted and pieces skipped, durations in seconds (`upload`, `phase1`,
 `label_wait` = waiting for the parent labels, `phase2`, `processing` =
