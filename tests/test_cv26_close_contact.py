@@ -946,3 +946,123 @@ def test_rts_smooth_scales_bone_gate_across_perspective_shift() -> None:
     sm_bad, stats_bad = rts_smooth_keypoints(kps_bad, boxes=boxes)
     assert stats_bad["bone_outliers"] >= 3
     assert abs(float(sm_bad[20, 0, 9, 0]) - float(kps[20, 0, 9, 0])) < 20.0
+
+
+def test_compute_reference_bone_lengths_p85_and_torso_floor_for_profile_turns() -> None:
+    """Profile-to-frontal turns use p85 + 0.22*med_h floor so frontal shoulders are never rejected."""
+    n_frames = 30
+    med_h = 300.0
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    boxes = np.zeros((n_frames, 1, 4), dtype=np.float32)
+
+    for t in range(n_frames):
+        boxes[t, 0] = [200.0, 100.0, 340.0, 100.0 + med_h]
+        # Default clean joints
+        for k in range(17):
+            kps[t, 0, k] = [270.0, 120.0 + 15.0 * k, 0.90]
+        # Sideways profile for 23/30 frames (foreshortened 20 px shoulders / 18 px hips);
+        # turns front-facing on frames 23..29 (110 px shoulders, 80 px hips, conf=0.90).
+        sho_half = 10.0 if t < 23 else 55.0
+        hip_half = 9.0 if t < 23 else 40.0
+        kps[t, 0, 5] = [270.0 - sho_half, 170.0, 0.90]
+        kps[t, 0, 6] = [270.0 + sho_half, 170.0, 0.90]
+        kps[t, 0, 11] = [270.0 - hip_half, 270.0, 0.90]
+        kps[t, 0, 12] = [270.0 + hip_half, 270.0, 0.90]
+        # Keep limbs attached to torso so only horizontal torso spans change.
+        kps[t, 0, 7] = [270.0 - sho_half, 220.0, 0.90]
+        kps[t, 0, 8] = [270.0 + sho_half, 220.0, 0.90]
+        kps[t, 0, 9] = [270.0 - sho_half, 265.0, 0.90]
+        kps[t, 0, 10] = [270.0 + sho_half, 265.0, 0.90]
+        kps[t, 0, 13] = [270.0 - hip_half, 330.0, 0.90]
+        kps[t, 0, 14] = [270.0 + hip_half, 330.0, 0.90]
+        kps[t, 0, 15] = [270.0 - hip_half, 390.0, 0.90]
+        kps[t, 0, 16] = [270.0 + hip_half, 390.0, 0.90]
+
+    ref = compute_reference_bone_lengths(kps, boxes=boxes)
+    # 85th percentile picks up the un-foreshortened frontal span (~110 px), not 20 px median!
+    assert ref[(0, 5, 6)] >= 100.0
+    assert ref[(0, 11, 12)] >= 75.0
+
+    # Even on a 100% profile clip with 15 px shoulders, horizontal torso floor is 0.22 * med_h.
+    kps_all_profile = kps.copy()
+    kps_all_profile[:, 0, 5, 0] = 262.5
+    kps_all_profile[:, 0, 6, 0] = 277.5
+    kps_all_profile[:, 0, 11, 0] = 263.0
+    kps_all_profile[:, 0, 12, 0] = 277.0
+    ref_profile = compute_reference_bone_lengths(kps_all_profile, boxes=boxes)
+    assert ref_profile[(0, 5, 6)] == pytest.approx(0.22 * med_h, abs=1e-4)
+    assert ref_profile[(0, 11, 12)] == pytest.approx(0.22 * med_h, abs=1e-4)
+
+    # Full RTS pass on the profile->frontal turn has ZERO false bone rejections!
+    sm, stats = rts_smooth_keypoints(kps, boxes=boxes)
+    assert stats["bone_outliers"] == 0
+    assert float(abs(sm[25, 0, 6, 0] - kps[25, 0, 6, 0])) < 5.0
+
+
+def test_rts_smooth_closeup_width_scale_and_offframe_confidence() -> None:
+    """Cropped close-up scales by width ratio and off-frame joints keep low confidence."""
+    n_frames = 30
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    boxes = np.zeros((n_frames, 1, 4), dtype=np.float32)
+
+    for t in range(n_frames):
+        if t < 4:
+            # Lens-cropped foreground close-up: legs cropped off bottom -> bh=360 (2.0x med_h),
+            # but bw=380 (4.22x med_w) reveals the true optical close-up scale!
+            boxes[t, 0] = [200.0, 120.0, 580.0, 480.0]
+            sho_half = (
+                90.0  # 180 px shoulder span (> 1.8 * 45 * 2.0 = 162, < 1.8 * 45 * 4.22)
+            )
+            hip_half = 70.0
+            dy_torso = 150.0
+        else:
+            # Seated further back: med_h=180, med_w=90.
+            boxes[t, 0] = [345.0, 220.0, 435.0, 400.0]
+            sho_half = 22.5  # 45 px shoulder span (0.25 * med_h)
+            hip_half = 18.0
+            dy_torso = 60.0
+
+        cx = 390.0
+        y_sho = 250.0
+        kps[t, 0, 0] = [cx, y_sho - 30.0, 0.90]
+        for k in (1, 2, 3, 4):
+            kps[t, 0, k] = [cx + (k - 2.5) * 4.0, y_sho - 35.0, 0.90]
+        kps[t, 0, 5] = [cx - sho_half, y_sho, 0.85]
+        kps[t, 0, 6] = [cx + sho_half, y_sho, 0.85]
+        kps[t, 0, 7] = [cx - sho_half, y_sho + 0.5 * dy_torso, 0.85]
+        kps[t, 0, 8] = [cx + sho_half, y_sho + 0.5 * dy_torso, 0.85]
+        kps[t, 0, 9] = [cx - sho_half, y_sho + 0.9 * dy_torso, 0.85]
+        kps[t, 0, 10] = [cx + sho_half, y_sho + 0.9 * dy_torso, 0.85]
+        kps[t, 0, 11] = [cx - hip_half, y_sho + dy_torso, 0.85]
+        kps[t, 0, 12] = [cx + hip_half, y_sho + dy_torso, 0.85]
+        # Joint 13 (L knee): valid on t=6..24 EXCEPT interior gap t=13..15; missing at boundaries.
+        if 6 <= t <= 24 and not (13 <= t <= 15):
+            kps[t, 0, 13] = [cx - hip_half, y_sho + dy_torso + 35.0, 0.85]
+        else:
+            kps[t, 0, 13] = [cx - hip_half, y_sho + dy_torso + 35.0, 0.02]
+        # Joint 14 (R knee): valid everywhere
+        kps[t, 0, 14] = [cx + hip_half, y_sho + dy_torso + 35.0, 0.85]
+        # Joint 15 (L ankle): NEVER visible off-frame (raw conf 0.02 everywhere)
+        kps[t, 0, 15] = [cx - hip_half, y_sho + dy_torso + 70.0, 0.02]
+        # Joint 16 (R ankle): only 2 sporadic valid frames (< 3)
+        kps[t, 0, 16] = [
+            cx + hip_half,
+            y_sho + dy_torso + 70.0,
+            0.80 if t in (10, 12) else 0.01,
+        ]
+
+    sm, stats = rts_smooth_keypoints(kps, boxes=boxes)
+    # 1. Width-based scale_t prevents false rejection of close-up shoulders!
+    assert stats["bone_outliers"] == 0
+
+    # 2. Never-visible off-frame joint (kp 15) stays genuinely low-confidence (NOT 0.35)!
+    assert float(sm[:, 0, 15, 2].max()) < 0.05
+
+    # 3. Joint with < 3 valid frames (kp 16) does NOT promote bridged frame t=11 to 0.35!
+    assert float(sm[11, 0, 16, 2]) < 0.05
+
+    # 4. Joint 13: leading (t=0..5) and trailing (t=25..29) missing frames stay at raw 0.02,
+    #    while interior bridged gap (t=13..15) IS promoted to 0.35!
+    assert float(sm[:6, 0, 13, 2].max()) < 0.05
+    assert float(sm[25:, 0, 13, 2].max()) < 0.05
+    assert float(sm[13:16, 0, 13, 2].min()) == pytest.approx(0.35, abs=1e-5)

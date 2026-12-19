@@ -95,14 +95,61 @@ def raw_to_metric_depth(
     return (coeff * np.exp(raw)).astype(np.float32)
 
 
+def _erode_binary_mask(mask: np.ndarray, erode_px: int) -> np.ndarray:
+    """Erode a 2D boolean mask by ``erode_px`` pixels, keeping raw mask if empty."""
+    m = np.asarray(mask, dtype=bool)
+    radius = int(erode_px)
+    if m.ndim != 2 or radius <= 0 or not m.any():
+        return m
+    from scipy.ndimage import binary_erosion
+
+    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+    struct = (xx * xx + yy * yy) <= (radius * radius)
+    eroded = binary_erosion(m, structure=struct, border_value=1)
+    return eroded if eroded.any() else m
+
+
+def _prepare_person_mask(
+    mask: np.ndarray | None,
+    img_h: int,
+    img_w: int,
+    erode_px: int,
+) -> np.ndarray | None:
+    """Validate, resize if needed, and erode a person mask; return ``None`` if empty."""
+    if mask is None:
+        return None
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"Expected 2D person mask (H, W), got shape {m.shape}.")
+    if not m.any():
+        return None
+    if m.shape != (img_h, img_w):
+        import cv2
+
+        m = (
+            cv2.resize(
+                m.astype(np.uint8), (img_w, img_h), interpolation=cv2.INTER_NEAREST
+            )
+            > 0
+        )
+        if not m.any():
+            return None
+    return _erode_binary_mask(m, erode_px)
+
+
 def sample_depth_patch(
     depth_map: np.ndarray,
     x_px: float,
     y_px: float,
     *,
     radius_px: int = 4,
+    mask: np.ndarray | None = None,
 ) -> float:
-    """Sample robust median positive depth in a square patch around ``(x_px, y_px)``."""
+    """Sample robust median positive depth in a square patch around ``(x_px, y_px)``.
+
+    When ``mask`` is provided (2D boolean array matching ``depth_map``), only
+    pixels inside ``mask`` contribute to the patch median.
+    """
     dmap = np.asarray(depth_map, dtype=np.float32)
     if (
         dmap.ndim != 2
@@ -114,11 +161,14 @@ def sample_depth_patch(
     cx = int(np.clip(round(float(x_px)), 0, img_w - 1))
     cy = int(np.clip(round(float(y_px)), 0, img_h - 1))
     rad = max(0, int(radius_px))
-    patch = dmap[
-        max(0, cy - rad) : min(img_h, cy + rad + 1),
-        max(0, cx - rad) : min(img_w, cx + rad + 1),
-    ]
-    valid = patch[np.isfinite(patch) & (patch > 0.0)]
+    y0, y1 = max(0, cy - rad), min(img_h, cy + rad + 1)
+    x0, x1 = max(0, cx - rad), min(img_w, cx + rad + 1)
+    patch = dmap[y0:y1, x0:x1]
+    keep = np.isfinite(patch) & (patch > 0.0)
+    if mask is not None:
+        m_arr = np.asarray(mask, dtype=bool)
+        keep = keep & m_arr[y0:y1, x0:x1]
+    valid = patch[keep]
     if valid.size == 0:
         return float("nan")
     return float(np.median(valid))
@@ -152,9 +202,23 @@ def _torso_point_and_depth(
     *,
     kp_conf_thr: float,
     patch_radius_px: int,
+    person_mask: np.ndarray | None = None,
+    erode_px: int = 2,
 ) -> tuple[float, float, float]:
-    """Return ``(u_px, v_px, z_m)`` for one person's torso (keypoints with box fallback)."""
-    pts: list[tuple[float, float]] = []
+    """Return ``(u_px, v_px, z_m)`` for one person's torso.
+
+    When a non-empty ``person_mask`` is provided, erodes it by ``erode_px``
+    (falling back to the raw mask if erosion empties it), samples depth only at
+    confident torso keypoints that lie inside the eroded mask (intersecting each
+    sampling patch with the eroded mask), and falls back to the median depth of
+    the eroded mask's vertical torso band (``y_min + 0.15*h`` to
+    ``y_min + 0.65*h``) if no torso keypoint lands inside the mask. Falls back
+    to unmasked sampling only when ``person_mask`` is absent or empty.
+    """
+    img_h, img_w = depth_map.shape[:2]
+    eroded = _prepare_person_mask(person_mask, img_h, img_w, erode_px)
+
+    all_pts: list[tuple[float, float]] = []
     zs: list[float] = []
     if kps is not None:
         arr = np.asarray(kps, dtype=np.float64).reshape(-1, 3)
@@ -165,14 +229,68 @@ def _torso_point_and_depth(
                 and arr[k, 2] >= kp_conf_thr
             ):
                 px, py = float(arr[k, 0]), float(arr[k, 1])
-                pts.append((px, py))
-                z_val = sample_depth_patch(depth_map, px, py, radius_px=patch_radius_px)
+                all_pts.append((px, py))
+                if eroded is not None:
+                    ix, iy = int(round(px)), int(round(py))
+                    if not (0 <= ix < img_w and 0 <= iy < img_h and eroded[iy, ix]):
+                        continue
+                    z_val = sample_depth_patch(
+                        depth_map,
+                        px,
+                        py,
+                        radius_px=patch_radius_px,
+                        mask=eroded,
+                    )
+                else:
+                    z_val = sample_depth_patch(
+                        depth_map, px, py, radius_px=patch_radius_px
+                    )
                 if math.isfinite(z_val):
                     zs.append(z_val)
 
-    if pts:
-        u_px = float(np.mean([p[0] for p in pts]))
-        v_px = float(np.mean([p[1] for p in pts]))
+    if eroded is not None:
+        if zs:
+            u_px = float(np.mean([p[0] for p in all_pts]))
+            v_px = float(np.mean([p[1] for p in all_pts]))
+            return u_px, v_px, float(np.median(zs))
+
+        # No torso keypoint yielded valid masked depth -> vertical torso band of eroded mask.
+        ys_m, xs_m = np.nonzero(eroded)
+        y_min = int(ys_m.min())
+        y_max = int(ys_m.max())
+        h_m = float(y_max - y_min + 1)
+        y_lo = y_min + 0.15 * h_m
+        y_hi = y_min + 0.65 * h_m
+        in_band = (ys_m >= y_lo) & (ys_m <= y_hi)
+        band_ys = ys_m[in_band] if in_band.any() else ys_m
+        band_xs = xs_m[in_band] if in_band.any() else xs_m
+        band_vals = depth_map[band_ys, band_xs]
+        valid_band = band_vals[np.isfinite(band_vals) & (band_vals > 0.0)]
+        if valid_band.size == 0:
+            all_vals = depth_map[ys_m, xs_m]
+            valid_band = all_vals[np.isfinite(all_vals) & (all_vals > 0.0)]
+
+        if all_pts:
+            u_px = float(np.mean([p[0] for p in all_pts]))
+            v_px = float(np.mean([p[1] for p in all_pts]))
+        elif (
+            box is not None
+            and len(box) == 4
+            and all(math.isfinite(float(v)) for v in box)
+        ):
+            x1, y1, x2, y2 = (float(v) for v in box)
+            u_px = 0.5 * (x1 + x2)
+            v_px = y1 + 0.45 * (y2 - y1)
+        else:
+            u_px = float(np.mean(band_xs))
+            v_px = float(np.mean(band_ys))
+
+        z_m = float(np.median(valid_band)) if valid_band.size > 0 else float("nan")
+        return u_px, v_px, z_m
+
+    if all_pts:
+        u_px = float(np.mean([p[0] for p in all_pts]))
+        v_px = float(np.mean([p[1] for p in all_pts]))
         z_m = (
             float(np.median(zs))
             if zs
@@ -197,6 +315,9 @@ def compute_torso_distance_3d(
     *,
     parent_box: Sequence[float] | None = None,
     child_box: Sequence[float] | None = None,
+    parent_mask: np.ndarray | None = None,
+    child_mask: np.ndarray | None = None,
+    erode_px: int = 2,
     fx: float | None = None,
     fy: float | None = None,
     cx: float | None = None,
@@ -210,6 +331,9 @@ def compute_torso_distance_3d(
     Samples robust median depth across confident COCO torso keypoints
     (shoulders 5/6, hips 11/12; falls back to body-box center), back-projects
     both torsos with pinhole intrinsics, and computes 3D Euclidean distance.
+    When ``parent_mask`` / ``child_mask`` are provided, depth sampling is
+    restricted to the eroded binary person mask (with a vertical torso-band
+    fallback when all torso keypoints lie behind an occluder).
 
     Args:
         depth_map: 2D metric depth map ``(H, W)`` in meters.
@@ -218,6 +342,10 @@ def compute_torso_distance_3d(
         child_kps: Child ``(17, 3)`` keypoints ``(x, y, conf)``, or ``None``.
         parent_box: Optional fallback ``(x1, y1, x2, y2)`` box for parent.
         child_box: Optional fallback ``(x1, y1, x2, y2)`` box for child.
+        parent_mask: Optional 2D boolean/binary SAM mask for parent.
+        child_mask: Optional 2D boolean/binary SAM mask for child.
+        erode_px: Erosion radius in pixels applied to non-empty masks before
+            sampling depth (default ``2``; ``0`` disables erosion).
         fx: Horizontal focal length in pixels (inferred from ``hfov_deg`` if omitted).
         fy: Vertical focal length in pixels (defaults to ``fx``).
         cx: Principal point X in pixels (defaults to ``W / 2``).
@@ -242,6 +370,8 @@ def compute_torso_distance_3d(
         parent_box,
         kp_conf_thr=kp_conf_thr,
         patch_radius_px=patch_radius_px,
+        person_mask=parent_mask,
+        erode_px=erode_px,
     )
     cu, cv, cz = _torso_point_and_depth(
         dmap,
@@ -249,6 +379,8 @@ def compute_torso_distance_3d(
         child_box,
         kp_conf_thr=kp_conf_thr,
         patch_radius_px=patch_radius_px,
+        person_mask=child_mask,
+        erode_px=erode_px,
     )
 
     p_xyz = backproject_pixel_3d(pu, pv, pz, fx=fx_val, fy=fy_val, cx=cx_val, cy=cy_val)

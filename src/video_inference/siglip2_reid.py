@@ -54,6 +54,9 @@ class SigLIP2Scores:
             shape ``(N,)`` float32.
         is_clutter: Boolean mask where ``p_person_bank < clutter_bank_thr``,
             shape ``(N,)`` bool.
+        pos_minus_neg_margin: Optional ``max(pos_logit) - max(neg_logit)``
+            clutter-bank logit margin, shape ``(N,)`` float32 (default ``None``
+            for backward compatibility).
     """
 
     embeddings: np.ndarray
@@ -61,6 +64,7 @@ class SigLIP2Scores:
     p_person_2p: np.ndarray
     p_adult: np.ndarray
     is_clutter: np.ndarray
+    pos_minus_neg_margin: np.ndarray | None = None
 
 
 def l2_normalize(arr: np.ndarray, eps: float = 1e-12) -> np.ndarray:
@@ -101,13 +105,30 @@ def score_clutter_bank_from_logits(
 
 
 def is_clutter_score(
-    p_person_bank: np.ndarray,
+    p_person_bank: np.ndarray | float,
+    margin: np.ndarray | float | None = None,
     *,
     clutter_bank_thr: float = DEFAULT_CLUTTER_BANK_THR,
-) -> np.ndarray:
-    """Return True for crops below the SigLIP 2 clutter bank threshold."""
+    bank_thr: float | None = None,
+    min_margin: float | None = None,
+) -> np.ndarray | bool:
+    """Return True for crops flagged as clutter by bank probability or logit margin.
+
+    Accepts either a scalar float (returning ``bool``) or an array (returning
+    a boolean ``np.ndarray``). ``bank_thr`` overrides ``clutter_bank_thr`` when
+    specified. When both ``margin`` and ``min_margin`` are provided, a crop is
+    also flagged as clutter if ``margin < min_margin``.
+    """
+    thr = float(clutter_bank_thr if bank_thr is None else bank_thr)
+    scalar = np.ndim(p_person_bank) == 0 and (margin is None or np.ndim(margin) == 0)
     probs = np.asarray(p_person_bank, dtype=np.float32)
-    return probs < float(clutter_bank_thr)
+    flagged = probs < thr
+    if margin is not None and min_margin is not None:
+        m_arr = np.asarray(margin, dtype=np.float32)
+        flagged = flagged | (m_arr < float(min_margin))
+    if scalar:
+        return bool(flagged)
+    return np.asarray(flagged, dtype=bool)
 
 
 def combine_hybrid_embeddings(
@@ -304,6 +325,7 @@ class SigLIP2Backend:
                 p_person_2p=np.zeros((0,), dtype=np.float32),
                 p_adult=np.zeros((0,), dtype=np.float32),
                 is_clutter=np.zeros((0,), dtype=bool),
+                pos_minus_neg_margin=np.zeros((0,), dtype=np.float32),
             )
 
         self._ensure_text_prompts()
@@ -356,15 +378,21 @@ class SigLIP2Backend:
         r_exp = np.exp(r_logits - r_logits.max(axis=1, keepdims=True))
         p_adult = (r_exp[:, 0] / r_exp.sum(axis=1)).astype(np.float32)
 
-        p_bank = score_clutter_bank_from_logits(
-            bank_logits, n_pos=len(BANK_POS_PROMPTS)
-        )
+        n_bank_pos = len(BANK_POS_PROMPTS)
+        p_bank = score_clutter_bank_from_logits(bank_logits, n_pos=n_bank_pos)
+        pos_minus_neg = (
+            bank_logits[:, :n_bank_pos].max(axis=1)
+            - bank_logits[:, n_bank_pos:].max(axis=1)
+        ).astype(np.float32)
         return SigLIP2Scores(
             embeddings=embs,
             p_person_bank=p_bank,
             p_person_2p=p_2p,
             p_adult=p_adult,
-            is_clutter=is_clutter_score(p_bank, clutter_bank_thr=thr),
+            is_clutter=np.asarray(
+                is_clutter_score(p_bank, clutter_bank_thr=thr), dtype=bool
+            ),
+            pos_minus_neg_margin=pos_minus_neg,
         )
 
     def _boxes_to_pil_crops(

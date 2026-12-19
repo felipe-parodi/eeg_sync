@@ -753,6 +753,9 @@ def run_mask_gated_vitpose(
 # ---------------------------------------------------------------------------
 
 
+_HORIZONTAL_TORSO_BONES: frozenset[tuple[int, int]] = frozenset({(5, 6), (11, 12)})
+
+
 def compute_reference_bone_lengths(
     kps: np.ndarray,
     boxes: np.ndarray | None = None,
@@ -760,7 +763,7 @@ def compute_reference_bone_lengths(
     *,
     conf_thr: float = 0.30,
 ) -> dict[tuple[int, int, int], float]:
-    """Compute per-person clip median COCO-17 bone lengths with anatomical floor."""
+    """Compute per-person clip 85th-percentile normalized COCO-17 bone lengths with anatomical floor."""
     kps_arr = np.asarray(kps, dtype=np.float32)
     n_frames, n_people = kps_arr.shape[0], kps_arr.shape[1]
     if present is None:
@@ -773,10 +776,16 @@ def compute_reference_bone_lengths(
     ref: dict[tuple[int, int, int], float] = {}
     for p in range(n_people):
         heights: list[float] = []
+        widths: list[float] = []
         if boxes is not None:
             for t in range(n_frames):
                 if present_arr[t, p] and np.isfinite(boxes[t, p]).all():
-                    heights.append(float(boxes[t, p, 3] - boxes[t, p, 1]))
+                    bh = float(boxes[t, p, 3] - boxes[t, p, 1])
+                    bw = float(boxes[t, p, 2] - boxes[t, p, 0])
+                    if bh > 1.0:
+                        heights.append(bh)
+                    if bw > 1.0:
+                        widths.append(bw)
         if not heights:
             for t in range(n_frames):
                 if not present_arr[t, p]:
@@ -790,6 +799,32 @@ def compute_reference_bone_lengths(
                     if span > 1.0:
                         heights.append(span * 1.2)
         med_h = float(np.median(heights)) if heights else 120.0
+        med_w = float(np.median(widths)) if widths else max(0.5 * med_h, 1.0)
+        frame_scale = np.ones(n_frames, dtype=np.float64)
+        if boxes is not None:
+            for t in range(n_frames):
+                if present_arr[t, p] and np.isfinite(boxes[t, p]).all():
+                    bh = float(boxes[t, p, 3] - boxes[t, p, 1])
+                    bw = float(boxes[t, p, 2] - boxes[t, p, 0])
+                    frame_scale[t] = max(
+                        1.0,
+                        bh / max(med_h, 1.0),
+                        bw / max(med_w, 1.0),
+                    )
+        else:
+            for t in range(n_frames):
+                if not present_arr[t, p]:
+                    continue
+                vis = np.isfinite(kps_arr[t, p, :, 1]) & (
+                    kps_arr[t, p, :, 2] >= conf_thr
+                )
+                if int(vis.sum()) >= 2:
+                    span = float(
+                        kps_arr[t, p, vis, 1].max() - kps_arr[t, p, vis, 1].min()
+                    )
+                    if span > 1.0:
+                        frame_scale[t] = max(1.0, (span * 1.2) / max(med_h, 1.0))
+
         for u, v in ANAT_BONES:
             lens: list[float] = []
             for t in range(n_frames):
@@ -802,9 +837,11 @@ def compute_reference_bone_lengths(
                     and ku[2] >= conf_thr
                     and kv[2] >= conf_thr
                 ):
-                    lens.append(float(np.hypot(ku[0] - kv[0], ku[1] - kv[1])))
-            med = float(np.median(lens)) if len(lens) >= 5 else 0.22 * med_h
-            ref[(p, u, v)] = max(med, 0.08 * med_h)
+                    raw_len = float(np.hypot(ku[0] - kv[0], ku[1] - kv[1]))
+                    lens.append(raw_len / float(frame_scale[t]))
+            ref_len = float(np.percentile(lens, 85)) if len(lens) >= 5 else 0.22 * med_h
+            floor_frac = 0.22 if (u, v) in _HORIZONTAL_TORSO_BONES else 0.08
+            ref[(p, u, v)] = max(ref_len, floor_frac * med_h)
     return ref
 
 
@@ -1004,10 +1041,14 @@ def rts_smooth_keypoints(
 
     for p in range(n_people):
         heights: list[float] = []
+        widths: list[float] = []
         if boxes_arr is not None:
             for t in range(n_frames):
                 if present_arr[t, p] and np.isfinite(boxes_arr[t, p]).all():
                     heights.append(float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1]))
+                    bw = float(boxes_arr[t, p, 2] - boxes_arr[t, p, 0])
+                    if bw > 1.0:
+                        widths.append(bw)
         if not heights:
             for t in range(n_frames):
                 if not present_arr[t, p]:
@@ -1018,13 +1059,18 @@ def rts_smooth_keypoints(
                     if span > 1.0:
                         heights.append(span * 1.2)
         med_h = float(np.median(heights)) if heights else 120.0
+        med_w = float(np.median(widths)) if widths else max(0.5 * med_h, 1.0)
         frame_h = np.full(n_frames, med_h, dtype=np.float64)
+        frame_w = np.full(n_frames, med_w, dtype=np.float64)
         if boxes_arr is not None:
             for t in range(n_frames):
                 if present_arr[t, p] and np.isfinite(boxes_arr[t, p]).all():
                     bh = float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1])
                     if bh > 1.0:
                         frame_h[t] = max(med_h, bh)
+                    bw = float(boxes_arr[t, p, 2] - boxes_arr[t, p, 0])
+                    if bw > 1.0:
+                        frame_w[t] = max(med_w, bw)
         else:
             for t in range(n_frames):
                 if not present_arr[t, p]:
@@ -1079,7 +1125,11 @@ def rts_smooth_keypoints(
         for t in range(n_frames):
             if not present_arr[t, p]:
                 continue
-            scale_t = max(1.0, float(frame_h[t]) / max(med_h, 1.0))
+            scale_t = max(
+                1.0,
+                float(frame_h[t]) / max(med_h, 1.0),
+                float(frame_w[t]) / max(med_w, 1.0),
+            )
             for u, v in ANAT_BONES:
                 if u >= n_joints or v >= n_joints:
                     continue
@@ -1159,7 +1209,7 @@ def rts_smooth_keypoints(
                         xy[0] = float(np.clip(xy[0], min(x1, x2), max(x1, x2)))
                         xy[1] = float(np.clip(xy[1], min(y1, y2), max(y1, y2)))
                     kps_out[t, p, k, :2] = xy
-                    if not valid[t, k]:
+                    if not valid[t, k] and len(valid_idx) >= 3 and first_v < t < last_v:
                         kps_out[t, p, k, 2] = max(float(arr[t, p, k, 2]), 0.35)
 
     if squeeze_person:
