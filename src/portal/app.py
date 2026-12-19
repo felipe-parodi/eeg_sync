@@ -14,6 +14,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -53,6 +54,7 @@ from .jobs import (
     ExclusionWindow,
     PortalJobConfig,
     SessionBlock,
+    bundle_result_zip,
     describe_step,
     failed_status,
     final_upload_path_for,
@@ -101,6 +103,15 @@ LOGIN_FAILURES: dict[str, list[float]] = {}
 # This is intentionally process-local. Run the portal as a single uvicorn
 # worker; multiple workers would each have their own GPU job lock.
 JOB_RUN_LOCK = threading.Lock()
+_JOB_QUEUE_COND = threading.Condition()
+_JOB_QUEUE: deque[tuple[int, Path]] = deque()
+_JOB_QUEUE_NEXT_TICKET = 0
+_JOB_QUEUE_ACTIVE_TICKET: int | None = None
+# Guards on-demand results zip rebuilds so concurrent downloads do not race.
+_ZIP_BUILD_LOCK = threading.Lock()
+# Thread-safe mtime+size cache for portal_jobs/*/status.json reads.
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 # Held while a labels submission checks the job is waiting and marks it
 # queued, so two quick submits can never both start phase 2.
 ANNOTATION_SUBMIT_LOCK = threading.Lock()
@@ -223,14 +234,73 @@ def restart_due() -> bool:
     return True
 
 
+def _invalidate_status_cache(job_dir: Path) -> None:
+    """Drop one job's cached ``status.json`` entry if present."""
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.pop(job_dir / "status.json", None)
+
+
+def _read_status_cached(
+    job_dir: Path, stat_result: os.stat_result | None = None
+) -> dict[str, Any]:
+    """Read ``status.json`` with a thread-safe ``(st_mtime_ns, st_size)`` cache."""
+    status_path = job_dir / "status.json"
+    if stat_result is None:
+        try:
+            stat_result = status_path.stat()
+        except OSError:
+            with _STATUS_CACHE_LOCK:
+                _STATUS_CACHE.pop(status_path, None)
+            return read_status(job_dir)
+    key_mtime = stat_result.st_mtime_ns
+    key_size = stat_result.st_size
+    with _STATUS_CACHE_LOCK:
+        cached = _STATUS_CACHE.get(status_path)
+        if cached is not None and cached[0] == key_mtime and cached[1] == key_size:
+            return dict(cached[2])
+    payload = read_status(job_dir)
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[status_path] = (key_mtime, key_size, dict(payload))
+    return payload
+
+
+def _has_valid_job_config(job_dir: Path) -> bool:
+    """Return True when ``job_config.json`` is a valid JSON object with a session_id."""
+    config_path = job_dir / "job_config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and bool(payload.get("session_id"))
+
+
+def _is_phase2_queued_job(job_dir: Path, status: dict[str, Any]) -> bool:
+    """Return True when a cleanly queued job is waiting to run phase 2."""
+    if status.get("phase") == 2:
+        return True
+    if str(status.get("current_step") or "") == "phase 2 queued":
+        return True
+    if str(status.get("stage") or "") in {"track_refine", "measure", "report"}:
+        return True
+    anchors_root = job_dir / "anchors"
+    return anchors_root.is_dir() and any(anchors_root.glob("*/anchors.json"))
+
+
 def tidy_jobs_on_startup() -> dict[str, int]:
     """Keep job folders across restarts and clean up what cannot continue.
 
     - Every job folder is kept, so finished and failed jobs stay listed.
-    - Jobs that were uploading, queued or running are marked failed with a
-      plain "the portal was restarted" message (their work stopped).
-    - Uploaded videos are kept only for jobs waiting for parent labels (phase
-      2 needs them); others, and uploads without a job folder, are removed.
+    - Cleanly queued jobs that have a valid ``job_config.json`` are preserved
+      in ``state="queued"`` (along with their uploaded videos) so
+      :func:`reenqueue_queued_jobs` can resume them in FIFO order.
+    - Other jobs that were uploading, queued without config, or running are
+      marked failed with a plain "the portal was restarted" message (their
+      work stopped).
+    - Uploaded videos are kept only for jobs waiting for parent labels or
+      preserved queued jobs; others, and uploads without a job folder, are
+      removed.
 
     Returns:
         Counts: ``kept`` job folders, ``interrupted`` jobs, ``uploads_removed``.
@@ -241,6 +311,9 @@ def tidy_jobs_on_startup() -> dict[str, int]:
         summary["kept"] += 1
         status = read_status(job_dir)
         state = str(status.get("state", ""))
+        if state == "queued" and _has_valid_job_config(job_dir):
+            keep_uploads.add(job_dir.name)
+            continue
         if state in ACTIVE_STATES:
             write_status(
                 job_dir,
@@ -254,6 +327,7 @@ def tidy_jobs_on_startup() -> dict[str, int]:
                     "error": f"Interrupted by a portal restart (state was {state}).",
                 },
             )
+            _invalidate_status_cache(job_dir)
             summary["interrupted"] += 1
         elif state == "awaiting_annotation":
             keep_uploads.add(job_dir.name)
@@ -263,6 +337,45 @@ def tidy_jobs_on_startup() -> dict[str, int]:
                 shutil.rmtree(upload_dir, ignore_errors=True)
                 summary["uploads_removed"] += 1
     return summary
+
+
+def reenqueue_queued_jobs() -> list[str]:
+    """Re-enqueue cleanly queued jobs that survived a portal restart (FIFO).
+
+    Scans ``JOB_ROOT`` oldest-first for jobs still in ``state="queued"`` with
+    a valid ``job_config.json`` and dispatches them sequentially on a daemon
+    recovery thread so each job enters the FIFO queue in submission order.
+
+    Returns:
+        Ordered list of recovered job IDs.
+    """
+    recoverable: list[tuple[Path, bool]] = []
+    for job_dir in sorted(_job_dirs(), key=lambda p: p.name):
+        status = read_status(job_dir)
+        if str(status.get("state", "")) != "queued":
+            continue
+        if not _has_valid_job_config(job_dir):
+            continue
+        recoverable.append((job_dir, _is_phase2_queued_job(job_dir, status)))
+
+    if not recoverable:
+        return []
+
+    job_ids = [job_dir.name for job_dir, _ in recoverable]
+
+    def _run_recovered() -> None:
+        for job_dir, is_phase2 in recoverable:
+            job_id = job_dir.name
+            if is_phase2:
+                resume_portal_job_phase2_background(job_id, job_dir)
+            else:
+                run_chunked_portal_job(job_id, UPLOAD_ROOT / job_id, job_dir)
+
+    thread = threading.Thread(
+        target=_run_recovered, name="queued-job-recovery", daemon=True
+    )
+    thread.start()
+    return job_ids
 
 
 def clear_restart_request() -> None:
@@ -384,6 +497,12 @@ async def portal_lifespan(_: FastAPI) -> AsyncIterator[None]:
     if summary["interrupted"]:
         print(
             f"Marked {summary['interrupted']} job(s) interrupted by the restart.",
+            flush=True,
+        )
+    recovered_jobs = reenqueue_queued_jobs()
+    if recovered_jobs:
+        print(
+            f"Re-enqueued {len(recovered_jobs)} queued job(s) from before restart.",
             flush=True,
         )
     start_metrics_refresh()
@@ -1202,25 +1321,108 @@ def _config_from_chunked_upload(
     )
 
 
+def _queue_position_locked(ticket: int) -> int:
+    """Return 1-based waiting position for ``ticket`` (caller holds ``_JOB_QUEUE_COND``)."""
+    if ticket == _JOB_QUEUE_ACTIVE_TICKET:
+        return 0
+    pos = 0
+    for queued_ticket, _ in _JOB_QUEUE:
+        if queued_ticket == _JOB_QUEUE_ACTIVE_TICKET:
+            continue
+        pos += 1
+        if queued_ticket == ticket:
+            return pos
+    return 0
+
+
+def _remove_ticket_locked(ticket: int) -> None:
+    """Remove ``ticket`` from ``_JOB_QUEUE`` (caller holds ``_JOB_QUEUE_COND``)."""
+    for idx, (queued_ticket, _) in enumerate(_JOB_QUEUE):
+        if queued_ticket == ticket:
+            del _JOB_QUEUE[idx]
+            return
+
+
+def _write_queued_position(job_dir: Path, position: int) -> None:
+    """Record a waiting job's 1-based FIFO queue position in ``status.json``."""
+    prev = read_status(job_dir)
+    stage = prev.get("stage") or "upload"
+    payload: dict[str, Any] = {
+        "state": "queued",
+        "message": (
+            f"Waiting for another job to finish first (position {position} in queue)."
+            if position > 1
+            else "Waiting for another job to finish first."
+        ),
+        "stage": stage,
+        "current_step": prev.get("current_step") or "queued",
+        "queue_position": position,
+    }
+    if "phase" in prev:
+        payload["phase"] = prev["phase"]
+    write_status(job_dir, payload)
+    _invalidate_status_cache(job_dir)
+
+
 def _run_with_job_lock(job_dir: Path, action: Callable[[], None]) -> None:
-    """Run one processing action after acquiring the in-process GPU job lock."""
-    acquired = JOB_RUN_LOCK.acquire(blocking=False)
-    if not acquired:
-        stage = read_status(job_dir).get("stage") or "upload"
-        write_status(
-            job_dir,
-            {
-                "state": "queued",
-                "message": "Waiting for another job to finish first.",
-                "stage": stage,
-                "current_step": "queued",
-            },
-        )
-        JOB_RUN_LOCK.acquire()
+    """Run one processing action in strict FIFO order under ``JOB_RUN_LOCK``."""
+    global _JOB_QUEUE_NEXT_TICKET, _JOB_QUEUE_ACTIVE_TICKET
+
+    acquired_fast = False
+    initial_pos = 0
+    with _JOB_QUEUE_COND:
+        ticket = _JOB_QUEUE_NEXT_TICKET
+        _JOB_QUEUE_NEXT_TICKET += 1
+        _JOB_QUEUE.append((ticket, job_dir))
+        if _JOB_QUEUE[0][0] == ticket and JOB_RUN_LOCK.acquire(blocking=False):
+            _JOB_QUEUE_ACTIVE_TICKET = ticket
+            acquired_fast = True
+        else:
+            initial_pos = _queue_position_locked(ticket)
+
+    if not acquired_fast:
+        last_written_pos = 0
+        try:
+            if initial_pos > 0:
+                _write_queued_position(job_dir, initial_pos)
+                last_written_pos = initial_pos
+            while True:
+                update_pos = 0
+                with _JOB_QUEUE_COND:
+                    if _JOB_QUEUE[0][0] == ticket:
+                        break
+                    pos = _queue_position_locked(ticket)
+                    if pos > 0 and pos != last_written_pos:
+                        update_pos = pos
+                    else:
+                        _JOB_QUEUE_COND.wait()
+                        continue
+                _write_queued_position(job_dir, update_pos)
+                last_written_pos = update_pos
+
+            JOB_RUN_LOCK.acquire()
+            try:
+                with _JOB_QUEUE_COND:
+                    _JOB_QUEUE_ACTIVE_TICKET = ticket
+                    _JOB_QUEUE_COND.notify_all()
+            except BaseException:
+                JOB_RUN_LOCK.release()
+                raise
+        except BaseException:
+            with _JOB_QUEUE_COND:
+                _remove_ticket_locked(ticket)
+                _JOB_QUEUE_COND.notify_all()
+            raise
+
     try:
         action()
     finally:
         JOB_RUN_LOCK.release()
+        with _JOB_QUEUE_COND:
+            _remove_ticket_locked(ticket)
+            if _JOB_QUEUE_ACTIVE_TICKET == ticket:
+                _JOB_QUEUE_ACTIVE_TICKET = None
+            _JOB_QUEUE_COND.notify_all()
 
 
 def _record_background_failure(job_dir: Path, error: BaseException, phase: int) -> None:
@@ -1379,27 +1581,65 @@ def _job_rows() -> list[dict[str, str]]:
     """Return one display row per job folder, active jobs first.
 
     Jobs that are running or waiting for the user come first; within each
-    group, folders keep their newest-name-first order.
+    group, folders keep their newest-name-first order. Uses an mtime+size
+    cache for ``status.json`` reads and evicts deleted job folders.
 
     Returns:
         Dicts with ``job_id``, ``state``, ``message``, ``chip_kind`` and
         ``chip_label`` (raw strings; the template escapes them).
     """
     rows = []
-    for status_path in sorted(JOB_ROOT.glob("*/status.json"), reverse=True):
-        status = read_status(status_path.parent)
-        state = str(status.get("state", "unknown"))
-        kind, label = job_state_chip(state)
-        rows.append(
-            {
-                "job_id": status_path.parent.name,
-                "state": state,
-                "message": str(status.get("message", "")),
-                "chip_kind": kind,
-                "chip_label": label,
-                **job_times(status_path.parent, state),
-            }
-        )
+    seen_paths: set[Path] = set()
+    if JOB_ROOT.is_dir():
+        try:
+            entries = sorted(
+                (entry for entry in JOB_ROOT.iterdir() if entry.is_dir()),
+                key=lambda path: path.name,
+                reverse=True,
+            )
+        except OSError:
+            entries = []
+        for job_dir in entries:
+            status_path = job_dir / "status.json"
+            try:
+                st = status_path.stat()
+            except OSError:
+                continue
+            seen_paths.add(status_path)
+            status = _read_status_cached(job_dir, stat_result=st)
+            state = str(status.get("state", "unknown"))
+            kind, label = job_state_chip(state)
+            try:
+                submitted = _format_when(
+                    datetime.strptime(
+                        "_".join(job_dir.name.split("_")[:2]), "%Y%m%d_%H%M%S"
+                    )
+                )
+            except ValueError:
+                submitted = ""
+            updated = _format_when(datetime.fromtimestamp(st.st_mtime))
+            updated_label = "Finished" if state in FINISHED_STATES else "Last update"
+            rows.append(
+                {
+                    "job_id": job_dir.name,
+                    "state": state,
+                    "message": str(status.get("message", "")),
+                    "chip_kind": kind,
+                    "chip_label": label,
+                    "submitted": submitted,
+                    "updated": updated,
+                    "updated_label": updated_label,
+                }
+            )
+    with _STATUS_CACHE_LOCK:
+        stale = [
+            cached_path
+            for cached_path in _STATUS_CACHE
+            if cached_path not in seen_paths
+            and (cached_path.parent.parent == JOB_ROOT or not cached_path.exists())
+        ]
+        for cached_path in stale:
+            _STATUS_CACHE.pop(cached_path, None)
     # Stable sort keeps the newest-first order inside each group.
     rows.sort(key=lambda row: row["state"] not in ACTIVE_JOB_STATES)
     return rows
@@ -1489,7 +1729,12 @@ def session_rows() -> list[dict[str, Any]]:
     if not OUTPUT_ROOT.is_dir():
         return []
     found: list[tuple[float, dict[str, Any]]] = []
-    zips = session_result_zips()
+    complete_jobs = _newest_complete_jobs_by_session()
+    zips = {
+        sid: zip_path
+        for sid, job_dir in complete_jobs.items()
+        if (zip_path := result_zip_path(job_dir)) is not None
+    }
     for session_dir in OUTPUT_ROOT.iterdir():
         if session_dir.name.startswith("_"):
             # ``_archive`` (replaced runs) and other portal-internal folders.
@@ -1514,6 +1759,7 @@ def session_rows() -> list[dict[str, Any]]:
         name = session_dir.name
         routable = _session_dir_is_addressable(name)
         zip_path = zips.get(name)
+        can_download = zip_path is not None or name in complete_jobs
         row = {
             "session_id": name,
             "cameras": cameras,
@@ -1522,7 +1768,7 @@ def session_rows() -> list[dict[str, Any]]:
             "verdict_label": label,
             "link": f"/sessions/{name}" if routable else None,
             "download": (
-                f"/sessions/{name}/download" if routable and zip_path else None
+                f"/sessions/{name}/download" if routable and can_download else None
             ),
             "download_size": format_file_size(zip_path) if zip_path else "",
         }
@@ -1574,6 +1820,83 @@ def format_file_size(path: Path) -> str:
     return f"{max(size / 1e6, 0.1):.1f} MB"
 
 
+def _job_session_id(job_dir: Path) -> str | None:
+    """Return ``session_id`` from ``job_config.json``, or None when missing/invalid."""
+    config_path = job_dir / "job_config.json"
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    session_id = str(config.get("session_id") or "").strip()
+    return session_id or None
+
+
+def _can_build_result_zip(job_dir: Path) -> bool:
+    """True when a completed job's session folder exists so its zip can be built lazily."""
+    if not job_dir.is_dir():
+        return False
+    if read_status(job_dir).get("state") != "complete":
+        return False
+    session_id = _job_session_id(job_dir)
+    if not session_id or not _session_dir_is_addressable(session_id):
+        return False
+    return (OUTPUT_ROOT / session_id).is_dir()
+
+
+def _ensure_result_zip(job_dir: Path) -> Path | None:
+    """Return a job's results zip, building and caching it on demand if missing."""
+    if not job_dir.is_dir():
+        return None
+    existing = result_zip_path(job_dir)
+    if existing is not None:
+        return existing
+    if read_status(job_dir).get("state") != "complete":
+        return None
+    session_id = _job_session_id(job_dir)
+    if not session_id or not _session_dir_is_addressable(session_id):
+        return None
+    session_dir = OUTPUT_ROOT / session_id
+    if not session_dir.is_dir():
+        return None
+    with _ZIP_BUILD_LOCK:
+        existing = result_zip_path(job_dir)
+        if existing is not None:
+            return existing
+        zip_path = bundle_result_zip(job_dir, session_id, session_dir)
+        status = read_status(job_dir)
+        if status.get("state") == "complete":
+            status["result_zip"] = str(zip_path)
+            write_status(job_dir, status)
+            _invalidate_status_cache(job_dir)
+        return zip_path
+
+
+def _newest_complete_jobs_by_session() -> dict[str, Path]:
+    """Map each session ID to its newest job folder when that job finished."""
+    found: dict[str, Path] = {}
+    seen: set[str] = set()
+    if not JOB_ROOT.is_dir():
+        return found
+    for job_dir in sorted(JOB_ROOT.iterdir(), reverse=True):
+        if not job_dir.is_dir():
+            continue
+        session_id = _job_session_id(job_dir)
+        if not session_id or session_id in seen:
+            continue
+        seen.add(session_id)
+        try:
+            state = _read_status_cached(job_dir).get("state")
+        except (OSError, ValueError):
+            continue
+        if state == "complete":
+            found[session_id] = job_dir
+    return found
+
+
 def session_result_zips() -> dict[str, Path]:
     """Map each session ID to the results zip of its newest job.
 
@@ -1584,32 +1907,10 @@ def session_result_zips() -> dict[str, Path]:
 
     Returns:
         ``{session_id: zip_path}`` for sessions whose newest job finished
-        and has a zip.
+        and has a zip on disk.
     """
     found: dict[str, Path] = {}
-    seen: set[str] = set()
-    if not JOB_ROOT.is_dir():
-        return found
-    for job_dir in sorted(JOB_ROOT.iterdir(), reverse=True):
-        config_path = job_dir / "job_config.json"
-        if not job_dir.is_dir() or not config_path.is_file():
-            continue
-        try:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        session_id = (
-            str(config.get("session_id") or "") if isinstance(config, dict) else ""
-        )
-        if not session_id or session_id in seen:
-            continue
-        seen.add(session_id)
-        try:
-            state = read_status(job_dir).get("state")
-        except (OSError, ValueError):
-            continue
-        if state != "complete":
-            continue
+    for session_id, job_dir in _newest_complete_jobs_by_session().items():
         zip_path = result_zip_path(job_dir)
         if zip_path is not None:
             found[session_id] = zip_path
@@ -1630,7 +1931,13 @@ PORTAL_BAR_CSS = """
 _BODY_TAG = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
 
 
-def with_portal_bar(html: str, session_id: str, zip_path: Path | None) -> str:
+def with_portal_bar(
+    html: str,
+    session_id: str,
+    zip_path: Path | None,
+    *,
+    can_download: bool = False,
+) -> str:
     """Put the portal's navigation and download bar at the top of a report.
 
     Only the copy the portal serves gets the bar; ``report.html`` on disk
@@ -1640,13 +1947,15 @@ def with_portal_bar(html: str, session_id: str, zip_path: Path | None) -> str:
         html: The report as written by ``video_analysis.session_report``.
         session_id: Routable session ID (already checked by ``_slug``).
         zip_path: The session's results zip, or None when there is none.
+        can_download: True when the zip can be built on demand even if not
+            currently cached on disk.
 
     Returns:
         The report with the bar inserted right after ``<body>``.
     """
     parts = ['<a href="/">&larr; All sessions</a>']
-    if zip_path is not None:
-        size = format_file_size(zip_path)
+    if zip_path is not None or can_download:
+        size = format_file_size(zip_path) if zip_path is not None else ""
         size_text = f" ({size})" if size else ""
         parts.append(
             f'<a class="portal-bar__download" href="/sessions/{session_id}/download"'
@@ -2122,8 +2431,16 @@ def session_file(
     path = resolve_session_file(session_dir, file_path)
     if path == (session_dir / SESSION_REPORT_HTML).resolve():
         html = path.read_text(encoding="utf-8")
-        zip_path = session_result_zips().get(session_dir.name)
-        return HTMLResponse(with_portal_bar(html, session_dir.name, zip_path))
+        complete_job = _newest_complete_jobs_by_session().get(session_dir.name)
+        zip_path = result_zip_path(complete_job) if complete_job is not None else None
+        return HTMLResponse(
+            with_portal_bar(
+                html,
+                session_dir.name,
+                zip_path,
+                can_download=complete_job is not None,
+            )
+        )
     return FileResponse(path, content_disposition_type="inline")
 
 
@@ -2134,7 +2451,8 @@ def session_download(
 ) -> FileResponse:
     """Download the session's results zip (from its newest finished job)."""
     session_dir = _session_dir(session_id)
-    zip_path = session_result_zips().get(session_dir.name)
+    complete_job = _newest_complete_jobs_by_session().get(session_dir.name)
+    zip_path = _ensure_result_zip(complete_job) if complete_job is not None else None
     if zip_path is None:
         raise HTTPException(
             status_code=404,
@@ -2431,6 +2749,20 @@ def finish_chunked_upload(
             archived = archive_session_dir(str(meta["session_id"]))
             meta["archived_previous_results"] = str(archived) if archived else None
         _write_submission_metadata(job_dir, meta)
+        config_path = job_dir / "job_config.json"
+        if not config_path.exists():
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "job_id": safe_job_id,
+                        "session_id": str(meta["session_id"]),
+                        "job_dir": str(job_dir),
+                        "output_root": str(OUTPUT_ROOT),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         write_status(
             job_dir,
             {
@@ -2440,6 +2772,7 @@ def finish_chunked_upload(
                 "current_step": "queued",
             },
         )
+        _invalidate_status_cache(job_dir)
         background_tasks.add_task(
             run_chunked_portal_job, safe_job_id, upload_dir, job_dir
         )
@@ -2550,6 +2883,11 @@ def job_status_view(job_id: str, job_dir: Path) -> dict[str, Any]:
             f"/jobs/{job_id}/annotate" if state == "awaiting_annotation" else None
         ),
     }
+    if state == "queued" and status.get("queue_position") is not None:
+        try:
+            view["queue_position"] = int(status["queue_position"])
+        except (TypeError, ValueError):
+            pass
     if state == "failed":
         view["error"] = str(status.get("error", ""))
         view["log_tail"] = _log_tail(job_dir)
@@ -2580,6 +2918,9 @@ def job_detail(
     view = job_status_view(safe_job_id, job_dir)
     result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
     is_complete = view["state"] == "complete"
+    can_download = result_zip is not None or (
+        is_complete and _can_build_result_zip(job_dir)
+    )
     return _render_page(
         "job_detail.html",
         f"Job {safe_job_id}",
@@ -2587,7 +2928,7 @@ def job_detail(
         job=view,
         job_id=safe_job_id,
         show_annotate=view["annotate_url"] is not None,
-        show_download=result_zip is not None,
+        show_download=can_download,
         download_size=format_file_size(result_zip) if result_zip else "",
         results_url=_results_url(job_dir) if is_complete else None,
         # A new or failed run must not show an earlier run's table.
@@ -2700,16 +3041,35 @@ def _coverage_rows(job_dir: Path) -> list[dict[str, Any]] | None:
 @app.get("/metrics/all_sessions.csv")
 def download_all_sessions_table(
     _: Annotated[None, Depends(require_auth)],
-) -> FileResponse:
-    """Download the combined metrics table across every processed session."""
+    rebuild: bool = False,
+    all_revisions: bool = False,
+) -> Response:
+    """Download the combined metrics table across processed sessions.
+
+    Serves the prebuilt ``OUTPUT_ROOT/all_sessions_metrics.csv`` in O(1) when
+    present. Pass ``?rebuild=1`` to regenerate it from disk (deduplicating
+    superseded participant revisions by default), or ``?all_revisions=1`` to
+    include every revision without overwriting the cached latest-only table.
+    """
     from video_analysis.session_report import (
         ALL_SESSIONS_CSV,
         atomic_write_csv,
         build_all_sessions_table,
     )
 
+    if all_revisions:
+        table = build_all_sessions_table(OUTPUT_ROOT, latest_only=False)
+        return Response(
+            content=table.to_csv(index=False),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="{ALL_SESSIONS_CSV}"'
+            },
+        )
+
     out = OUTPUT_ROOT / ALL_SESSIONS_CSV
-    atomic_write_csv(build_all_sessions_table(OUTPUT_ROOT), out)
+    if rebuild or not out.is_file():
+        atomic_write_csv(build_all_sessions_table(OUTPUT_ROOT, latest_only=True), out)
     return FileResponse(out, filename=ALL_SESSIONS_CSV, media_type="text/csv")
 
 
@@ -2872,14 +3232,16 @@ def download_job(
     job_id: str,
     _: Annotated[None, Depends(require_auth)],
 ) -> FileResponse:
-    """Download a completed result archive.
+    """Download a completed result archive, building it lazily on demand.
 
     The zip is looked up inside the job folder as it is now, not at the path
-    stored when the job finished (that path goes stale if the data moves).
+    stored when the job finished (that path goes stale if the data moves). If
+    the zip was removed during a bulk metrics refresh, it is transparently
+    rebuilt and cached from the session output folder before serving.
     """
     safe_job_id = _slug_or_404(job_id, "Job not found")
     job_dir = JOB_ROOT / safe_job_id
-    result_zip = result_zip_path(job_dir) if job_dir.is_dir() else None
+    result_zip = _ensure_result_zip(job_dir)
     if result_zip is None:
         raise HTTPException(status_code=404, detail="Result archive not available")
     return FileResponse(result_zip, filename=result_zip.name)
@@ -2992,6 +3354,20 @@ def anchor_image(
     return FileResponse(candidate, media_type="image/jpeg")
 
 
+def _load_suspected_intrusions(job_dir: Path) -> list[dict[str, Any]]:
+    """Load optional suspected extra-person intrusion windows for a job."""
+    path = job_dir / "suspected_intrusions.json"
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
+
+
 @app.get("/jobs/{job_id}/annotate", response_class=HTMLResponse)
 def annotate_job(
     job_id: str,
@@ -3050,6 +3426,7 @@ def annotate_job(
         cameras=cameras,
         total_cards=sum(len(camera["cards"]) for camera in cameras),
         csrf_token=csrf,
+        suspected_intrusions=_load_suspected_intrusions(job_dir),
     )
 
 
