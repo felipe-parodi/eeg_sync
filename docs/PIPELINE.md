@@ -28,9 +28,12 @@ EEG files →  eeg-sync  →  sync_results.json  (offsets for joining EEG ↔ vi
 |---|---|---|---|---|
 | 1 | Compress | `video-compress-rapid` | Raw video(s) | `<name>_rapid.mp4` |
 | 2 | Inference | `video-infer run` | Compressed video(s), pose model | `tracks_2d.csv`, `pose_3d.csv`, `frames/`, `manifest.json`, `intermediate/inference_raw.json` per camera; `session_summary.json` |
-| 3 | Block-filter | `video-filter-tracks` | `tracks_2d.csv`, `pose_3d.csv` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv` |
+| 3 | Offline association (portal default) | `video-assoc` | `intermediate/detections.npz`, optional `anchors.json`, `session_config.json` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv`, `two_person_summary.json` |
+| 3 (legacy) | Block-filter | `video-filter-tracks` | `tracks_2d.csv`, `pose_3d.csv` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv` |
 | 3b | Annotate (optional) | `video-annotate-tracks` | `tracks_2d.csv`, `frames/` | `track_corrections.json` |
 | 3c | Apply corrections | `video-correct-tracks` | `track_corrections.json`, `tracks_2d.csv`, `pose_3d.csv` | `tracks_2d_corrected.csv`, `pose_3d_corrected.csv` |
+| 3d | Keypoint refinement | `video-refine-keypoints` | `tracks_2d_filtered.csv`, `pose_3d_filtered.csv`, `frames/` | `pose_3d_refined.csv`, `keypoint_refinement_summary.json` |
+| 3e | Close-contact refine (opt-in) | `video-refine-close-contact` | `pose_3d_refined.csv`, `tracks_2d_filtered.csv` | `pose_3d_rts.csv`, `close_contact_rts_summary.json` |
 | 4 | Interpolate (optional) | `video-interpolate` | `tracks_2d*.csv`, `pose_3d*.csv` | `tracks_2d_interpolated.csv`, `pose_3d_interpolated.csv` |
 | 4b | Smooth | `video-smooth` | `tracks_2d*.csv`, `pose_3d*.csv` | `tracks_2d_smooth.csv`, `pose_3d_smooth.csv`, `smoothing_summary.json` |
 | 5a | Pose metrics | `video-pose-metrics` | `pose_3d*.csv`, `session_config.json` | `pose_metrics_*.png`, per-block CSVs |
@@ -39,6 +42,7 @@ EEG files →  eeg-sync  →  sync_results.json  (offsets for joining EEG ↔ vi
 | 5d | Synchrony plot | `gaze-plot` | `synchrony_metrics.csv`, `session_config.json` | `synchrony_dashboard.png` |
 | 5e | Gaze metrics | `video-gaze-metrics` | `gaze_heatmap.csv`, `gaze_heatmaps.npz`, pose/tracks, `session_config.json` | `gaze_metrics_*.png`, per-block CSV |
 | 5f | Gaze snapshots | `video-gaze-snapshots` | Same as 5e + `frames/` | sample heatmap-over-frame PNGs per block |
+| 5g | Session report | `video-session-report` | per-camera metrics summaries, optional `session_config.json` | `session_metrics.csv`, `task_metrics.csv`, `report.html`, optional `all_sessions_*.csv` |
 | 6 | 2D overlay | `video-visualize` | `tracks_2d*.csv`, `pose_3d*.csv`, `frames/` | `<name>.mp4` |
 | 6b | 3D viz | `video-visualize-3d` | `pose_3d*.csv` | PNG snapshots, optional `.mp4` |
 | — | EEG sync (separate) | `eeg-sync` | OpenBCI files, video(s) | `sync_results.json`, optional `sync_timeline.png` |
@@ -87,7 +91,7 @@ video-infer run \
 | `--video-a` (req) / `--video-b` | — | Source videos (use compressed paths + `--skip-compress`). |
 | `--output-dir` | `data/output` | Per-session subdir is created. |
 | `--session-id` | `session_YYYYMMDD_HHMMSS` | Subfolder name. |
-| `--device` | `auto` | `auto` → CUDA > MPS > CPU. |
+| `--device` | `auto` | `auto` → CUDA > MPS > CPU. Also accepts `cpu`, `cuda`, `cuda:<N>` (e.g. `cuda:0`, `cuda:1` to pin a specific GPU), or `mps`. With 2+ CUDA GPUs and `auto`/`cuda`, parallel cameras are automatically pinned to `cuda:0`, `cuda:1`, etc. |
 | `--inference-backend` | `sam3d` | `sam3d`, `ultralytics`, or `rtmlib`. |
 | `--frame-rate` | `5.0` | Inference fps. Lower = faster, less data. |
 | `--max-persons` | `2` | Upper bound on simultaneous tracks. Set to `4` when extra people may briefly appear; prune later with `video-filter-tracks`. |
@@ -114,15 +118,45 @@ With the offline tracker, re-solve identities with anchor labels and write the
 filtered CSVs directly (this replaces `video-filter-tracks`):
 
 ```bash
-python -m video_inference.offline_assoc --camera-dir <camera_dir> --anchors-json anchors.json
+video-assoc \
+  --camera-dir <camera_dir> \
+  --anchors-json anchors.json \
+  --session-config session_config.json \
+  --camera-id camera_a
 # -> tracks_2d_filtered.csv, pose_3d_filtered.csv, two_person_summary.json
-python -m video_inference.topdown_refine --camera-dir <camera_dir>
+
+video-refine-keypoints --camera-dir <camera_dir>
 # -> pose_3d_refined.csv (ViTPose-Large keypoints, gated against the YOLO ones)
 ```
+
+(`python -m video_inference.offline_assoc` and `python -m video_inference.topdown_refine` are equivalent module entry points.)
+
+Optional `video-assoc` flags:
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--session-config` | None | Optional `session_config.json` providing per-camera `extra_person_windows_by_camera` so tracklets never link across exclusion windows. |
+| `--camera-id` | `<camera_dir>` name | Camera key to look up inside `--session-config`. |
+| `--reid-model` | `osnet` | Opt-in ReID representation: `osnet` (from cache), `siglip2`, or `hybrid`. |
+| `--siglip2-clutter-gate` | False | Opt-in SigLIP 2 4-negative clutter bank gate to suppress static background objects (tuned with `--siglip2-model` and `--clutter-bank-thr`, default `0.25`). |
 
 `anchors.json` is the portal's format: a list of `{frame_idx, parent_track_id,
 child_track_id}` (or `{frame_idx, skipped: true}`) referring to `tracks_2d.csv`.
 Benchmark and rationale: `docs/plans/pose-quality-overhaul_261009.md`.
+
+### Close-contact refinement (opt-in) — `video-refine-close-contact`
+
+Opt-in post-processing for overlapping/hugging dyads (bidirectional SAM 2.1 + Mask-Gated ViTPose-plus-Large + bone-length/velocity outlier gating and zero-lag bidirectional RTS Kalman smoothing; module `video_inference.close_contact`):
+
+```bash
+video-refine-close-contact \
+  --camera-dir <camera_dir> \
+  --pose-input pose_3d_refined.csv \
+  --tracks-input tracks_2d_filtered.csv \
+  --pose-output pose_3d_rts.csv
+```
+
+Writes `pose_3d_rts.csv` and `close_contact_rts_summary.json` (tuning flags: `--bone-ratio-thresh`, `--vel-body-h-thresh`, `--sigma`, `--q-acc`).
 
 ### Per-camera outputs
 
@@ -301,11 +335,27 @@ video-gaze-metrics \
   --tracks-input tracks_2d_smooth.csv
 ```
 
-> **Footgun**: `video-gaze-metrics` (and `video-gaze-snapshots`) default `--pose-input` to `pose_3d_filtered_5hz.csv` — a file the standard colleague workflow never produces. Always pass `--pose-input` and `--tracks-input` explicitly.
+Optional flags:
+
+- `--depth-gate`: opt-in 3D metric depth gating (DA3METRIC-LARGE) to filter false-positive partner-gaze hits where the gaze target depth differs from the partner's depth beyond the threshold (default `0.20` m).
+
+> **Defaults**: `video-gaze-metrics` and `video-gaze-snapshots` default to `--pose-input pose_3d_smooth.csv` and `--tracks-input tracks_2d_smooth.csv`. Pass them explicitly if you want to evaluate an earlier stage in the suffix chain.
 
 Writes `gaze_metrics_summary.json`, `gaze_metrics_categories.csv`, `gaze_metrics_convergence.csv`, and plots.
 
-After every camera is done, `video-session-report --session-dir <session> --all-sessions-root data/output` writes `session_metrics.csv`, `report.html`, and the study-wide `all_sessions_metrics.csv`.
+After every camera is done, generate the session report and study tables:
+
+```bash
+video-session-report \
+  --session-dir data/output/P001c \
+  --session-config data/output/P001c/session_config.json \
+  --all-sessions-root data/output \
+  --latest-only
+```
+
+Writes `session_metrics.csv`, `task_metrics.csv`, `report.html`, and (when `--all-sessions-root` is given) the study-wide `all_sessions_metrics.csv` and `all_sessions_task_metrics.csv`. Optional flags:
+- `--session-config <path>`: path to `session_config.json` (defaults to `<session-dir>/session_config.json` when present) so `task_metrics.csv` reports `excluded_seconds`.
+- `--latest-only`: keep only the latest revision per participant (e.g. `v4` over `v3`) when rebuilding the study-wide tables.
 
 ---
 

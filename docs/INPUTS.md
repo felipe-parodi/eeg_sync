@@ -56,6 +56,10 @@ Fields:
 | `session_blocks[].name` | string | gaze + metrics CLIs | Short identifier (no spaces preferred). |
 | `session_blocks[].start_s`, `end_s` | number | gaze + metrics CLIs | Seconds from the **start of the video** (not the start of the task). |
 | `session_blocks[].color` | string | plotting only | Hex or matplotlib color name. Used for shading in dashboards. |
+| `session_blocks_by_camera` | object *(optional)* | gaze + metrics CLIs | `{camera_id: [SessionBlock, ...]}` — per-camera analysis blocks on each camera's own clock. Takes precedence over `session_blocks` when present; backward-compatible if omitted. |
+| `input_blocks_by_camera` | object *(optional)* | `video-session-report` | `{camera_id: [SessionBlock, ...]}` — original unsplit per-camera task windows before extra-person exclusions were cut out. Backward-compatible if omitted; paired with `extra_person_windows_by_camera` to compute `excluded_seconds` in `task_metrics.csv`. |
+| `extra_person_windows_by_camera` | object *(optional)* | `video-assoc`, `video-session-report` | `{camera_id: [{start_s, end_s, reason}, ...]}` — per-camera time windows excluded because an extra person was visible. Backward-compatible if omitted; prevents tracklet linking across exclusion gaps and populates `excluded_seconds`. |
+| `frame_sizes_by_camera` | object *(optional)* | gaze + metrics CLIs | `{camera_id: [width, height]}` — per-camera frame dimensions in pixels, taking precedence over `image_width` / `image_height` when two cameras differ in resolution. Backward-compatible if omitted. |
 
 ### Parent/child track IDs — three workflows
 
