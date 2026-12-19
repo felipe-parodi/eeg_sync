@@ -49,10 +49,96 @@ _PORTAL_POSE_WEIGHTS = (
     MODELS_DIR / "yolo11l-pose-dense.pt",
     MODELS_DIR / "yolo11l-pose-fused3.pt",
 )
-PORTAL_DEFAULT_MODEL_PATH = next(
-    (str(path) for path in _PORTAL_POSE_WEIGHTS if path.exists()),
-    "yolo11l-pose.pt",
-)
+
+
+def cv26_enabled() -> bool:
+    """Return True when the local 2026 zero-shot CV stack may auto-enable.
+
+    Controlled by ``PORTAL_CV26_ENABLED``: ``"0"`` (or ``"false"``/``"off"``/
+    ``"no"``) force-disables every CV26 extension; ``"1"`` or ``"auto"``
+    (default) auto-enables each component only when its local weights exist on
+    disk under ``models/``.
+    """
+    raw = os.environ.get("PORTAL_CV26_ENABLED", "auto").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def detect_cv26_models(repo_root: Path | None = None) -> dict[str, Path | None]:
+    """Detect locally installed 2026 CV model weights under ``models/``.
+
+    Args:
+        repo_root: Optional repository root containing ``models/``. Defaults to
+            ``MODELS_DIR`` from :mod:`video_inference.paths`.
+
+    Returns:
+        Dict with keys ``yolo26``, ``awiros``, ``siglip2``, ``sam2``,
+        ``vitpose``, and ``da3``, each mapped to its local :class:`Path` when
+        present on disk or ``None`` otherwise.
+    """
+    models_dir = (Path(repo_root) / "models") if repo_root is not None else MODELS_DIR
+
+    def _first_file(*candidates: Path) -> Path | None:
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def _first_dir(*candidates: Path) -> Path | None:
+        for path in candidates:
+            if path.is_dir():
+                return path
+        return None
+
+    return {
+        "yolo26": _first_file(models_dir / "yolo26l-pose.pt"),
+        "awiros": _first_dir(models_dir / "hf_models" / "awiros-person-head"),
+        "siglip2": _first_dir(models_dir / "hf_models" / "siglip2-base-patch16-naflex"),
+        "sam2": _first_dir(
+            models_dir / "hf_models" / "sam2.1-hiera-large",
+            models_dir / "hf_models" / "sam2.1-hiera-base-plus",
+        ),
+        "vitpose": _first_dir(models_dir / "hf_models" / "vitpose-plus-large"),
+        "da3": _first_dir(
+            models_dir / "hf_cache" / "hub" / "models--depth-anything--DA3METRIC-LARGE",
+            models_dir / "hf_models" / "DA3METRIC-LARGE",
+        ),
+    }
+
+
+def _active_cv26_models(repo_root: Path | None = None) -> dict[str, Path | None]:
+    """Return detected CV26 weights when enabled, or all-None when disabled."""
+    if not cv26_enabled():
+        return {
+            "yolo26": None,
+            "awiros": None,
+            "siglip2": None,
+            "sam2": None,
+            "vitpose": None,
+            "da3": None,
+        }
+    return detect_cv26_models(repo_root=repo_root)
+
+
+def default_model_path(repo_root: Path | None = None) -> str:
+    """Resolve the default pose model path.
+
+    Prefers ``models/yolo26l-pose.pt`` when CV26 is enabled and present on
+    disk, else ``models/yolo11l-pose-dense.pt``, ``models/yolo11l-pose-fused3.pt``,
+    and finally ``"yolo11l-pose.pt"``.
+    """
+    models_dir = (Path(repo_root) / "models") if repo_root is not None else MODELS_DIR
+    if cv26_enabled():
+        yolo26 = models_dir / "yolo26l-pose.pt"
+        if yolo26.is_file():
+            return str(yolo26)
+    for name in ("yolo11l-pose-dense.pt", "yolo11l-pose-fused3.pt"):
+        candidate = models_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return "yolo11l-pose.pt"
+
+
+PORTAL_DEFAULT_MODEL_PATH = default_model_path()
 # Inference resolution. The fine-tuned students are trained at 960, but the
 # pipeline default is 640 -- so without this the deployed model would run at a
 # resolution it was not trained for. 960 matches training and measurably
@@ -157,6 +243,8 @@ class PortalJobConfig:
     # Process camera A and camera B at the same time (the GPU is mostly
     # idle during one camera's CPU-bound work): ~halves job wall time.
     parallel_cameras: bool = True
+    # Optional explicit per-job upload directory to remove after Phase 2 succeeds.
+    upload_dir: Path | None = None
 
     @property
     def session_output_dir(self) -> Path:
@@ -949,6 +1037,157 @@ def build_phase1_steps(config: PortalJobConfig) -> list[CommandStep]:
     return [CommandStep(name="pose inference", argv=pose_argv)]
 
 
+def build_intrusion_prescan_steps(
+    config: PortalJobConfig,
+    *,
+    repo_root: Path | None = None,
+) -> list[CommandStep]:
+    """Build optional post-Phase-1 3-person intrusion pre-scan steps.
+
+    Emitted only when ``PORTAL_CV26_ENABLED`` is not ``"0"`` and both local
+    ``awiros`` and ``siglip2`` weights exist under ``models/``.
+    """
+    cv26 = _active_cv26_models(repo_root=repo_root)
+    awiros_path = cv26["awiros"]
+    siglip2_path = cv26["siglip2"]
+    if awiros_path is None or siglip2_path is None:
+        return []
+    python = sys.executable
+    session_dir = config.session_output_dir
+    output_json = config.job_dir / "suspected_intrusions.json"
+    steps: list[CommandStep] = []
+    for camera_id in active_camera_ids(config):
+        camera_dir = session_dir / camera_id
+        steps.append(
+            CommandStep(
+                name=f"intrusion prescan {camera_id}",
+                camera_id=camera_id,
+                gpu_heavy=True,
+                optional=True,
+                argv=[
+                    python,
+                    "-m",
+                    "video_inference.intrusion_prescan",
+                    "--camera-dir",
+                    str(camera_dir),
+                    "--camera-id",
+                    camera_id,
+                    "--awiros-model",
+                    str(awiros_path),
+                    "--siglip2-model",
+                    str(siglip2_path),
+                    "--session-config",
+                    str(config.session_config_path),
+                    "--device",
+                    config.device,
+                    "--output",
+                    str(output_json),
+                    "--merge-output",
+                ],
+            )
+        )
+    return steps
+
+
+def read_suspected_intrusions(job_dir: Path) -> list[dict[str, Any]]:
+    """Read suspected 3-person intrusion windows for a job (empty if missing)."""
+    path = Path(job_dir) / "suspected_intrusions.json"
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def resolve_upload_dir(config: PortalJobConfig) -> Path:
+    """Resolve the per-job upload directory for cleanup after Phase 2."""
+    if config.upload_dir is not None:
+        return Path(config.upload_dir)
+    derived = config.output_root.parent / "uploads" / config.job_id
+    if derived.is_dir():
+        return derived
+    for video_path in (config.video_a, config.video_b):
+        if video_path is None:
+            continue
+        parent = Path(video_path).parent
+        if parent.name == config.job_id and parent.parent.name == "uploads":
+            return parent
+    return derived
+
+
+def cleanup_job_uploads(config: PortalJobConfig) -> bool:
+    """Delete the per-job upload directory after Phase 2 succeeds.
+
+    Safe no-op when the directory does not exist. Never called during Phase 1
+    so uploaded source videos remain intact while awaiting annotation.
+    """
+    target = resolve_upload_dir(config)
+    if not target.is_dir():
+        return False
+    shutil.rmtree(target, ignore_errors=True)
+    return not target.exists()
+
+
+def _prune_frames_after_done() -> bool:
+    """Return True when ``PORTAL_PRUNE_FRAMES_AFTER_DONE`` enables JPEG pruning."""
+    raw = os.environ.get("PORTAL_PRUNE_FRAMES_AFTER_DONE", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def cleanup_session_intermediates(
+    session_output_dir: Path,
+    *,
+    prune_frames: bool = False,
+) -> dict[str, int]:
+    """Remove redundant per-camera intermediate artifacts after Phase 2 succeeds.
+
+    Always removes ``*/intermediate/inference_raw.json`` (redundant with
+    ``tracks_2d.csv`` + ``pose_3d.csv``). When ``prune_frames=True`` (opt-in via
+    ``PORTAL_PRUNE_FRAMES_AFTER_DONE=1``), also prunes ``*/frames/*.jpg`` while
+    preserving ``frame_index.csv`` and ``extraction_info.json``.
+
+    Args:
+        session_output_dir: Session output directory containing ``camera_*`` folders.
+        prune_frames: Also remove extracted JPEG frames when True.
+
+    Returns:
+        Dict with ``raw_json_removed``, ``frames_removed``, and ``bytes_freed``.
+    """
+    session_dir = Path(session_output_dir)
+    stats = {"raw_json_removed": 0, "frames_removed": 0, "bytes_freed": 0}
+    if not session_dir.is_dir():
+        return stats
+
+    for raw_json in sorted(session_dir.glob("*/intermediate/inference_raw.json")):
+        if not raw_json.is_file():
+            continue
+        try:
+            size = raw_json.stat().st_size
+            raw_json.unlink()
+        except OSError:
+            continue
+        stats["raw_json_removed"] += 1
+        stats["bytes_freed"] += int(size)
+
+    if prune_frames:
+        for jpg_path in sorted(session_dir.glob("*/frames/*.jpg")):
+            if not jpg_path.is_file():
+                continue
+            try:
+                size = jpg_path.stat().st_size
+                jpg_path.unlink()
+            except OSError:
+                continue
+            stats["frames_removed"] += 1
+            stats["bytes_freed"] += int(size)
+
+    return stats
+
+
 GAZE_RUNNER_MODULES = {
     "page": "gaze_analysis.page_runner",
     "gazelle": "gaze_analysis.gazelle_runner",
@@ -958,6 +1197,8 @@ GAZE_RUNNER_MODULES = {
 def build_phase2_steps(
     config: PortalJobConfig,
     anchors_json_by_camera: dict[str, Path] | None = None,
+    *,
+    repo_root: Path | None = None,
 ) -> list[CommandStep]:
     """Build post-annotation commands: filter -> smooth -> metrics -> overlay.
 
@@ -967,11 +1208,13 @@ def build_phase2_steps(
             When provided for a camera, the filter step gets
             ``--anchors-json <path>`` so role assignment uses user labels
             instead of size heuristics.
+        repo_root: Optional repository root override for CV26 weight lookup.
     """
     python = sys.executable
     session_dir = config.session_output_dir
     camera_ids = active_camera_ids(config)
     anchors_map = anchors_json_by_camera or {}
+    cv26 = _active_cv26_models(repo_root=repo_root)
     steps: list[CommandStep] = []
     camera_starts: list[tuple[str, int]] = []
 
@@ -997,6 +1240,10 @@ def build_phase2_steps(
                 "--camera-id",
                 camera_id,
             ]
+            if cv26["siglip2"] is not None:
+                filter_argv.extend(
+                    ["--siglip2-clutter-gate", "--siglip2-model", str(cv26["siglip2"])]
+                )
         else:
             # Jobs from before the offline tracker: block filter on raw tracks.
             filter_argv = [
@@ -1023,6 +1270,7 @@ def build_phase2_steps(
                 CommandStep(
                     name=f"filter tracks {camera_id}",
                     argv=filter_argv,
+                    gpu_heavy=bool(offline and cv26["siglip2"] is not None),
                 ),
             ]
         )
@@ -1045,6 +1293,30 @@ def build_phase2_steps(
                     ],
                 )
             )
+            if (
+                cv26["awiros"] is not None
+                and cv26["sam2"] is not None
+                and cv26["vitpose"] is not None
+            ):
+                steps.append(
+                    CommandStep(
+                        gpu_heavy=True,
+                        name=f"close contact {camera_id}",
+                        argv=[
+                            python,
+                            "-m",
+                            "video_inference.close_contact",
+                            "--camera-dir",
+                            str(camera_dir),
+                            "--pose-input",
+                            "pose_3d_refined.csv",
+                            "--tracks-input",
+                            "tracks_2d_filtered.csv",
+                            "--pose-output",
+                            "pose_3d_refined.csv",
+                        ],
+                    )
+                )
         steps.extend(
             [
                 # Fill short detection gaps before smoothing: reindex each
@@ -1161,6 +1433,31 @@ def build_phase2_steps(
                 )
 
         if config.include_gaze:
+            gaze_metrics_argv = [
+                python,
+                "-m",
+                "video_analysis.gaze_metrics",
+                "--camera-dir",
+                str(camera_dir),
+                "--session-config",
+                str(config.session_config_path),
+                "--camera-id",
+                camera_id,
+                "--pose-input",
+                "pose_3d_smooth.csv",
+                "--tracks-input",
+                "tracks_2d_smooth.csv",
+            ]
+            if cv26["da3"] is not None:
+                gaze_metrics_argv.extend(
+                    [
+                        "--depth-gate",
+                        "--depth-model",
+                        str(cv26["da3"]),
+                        "--device",
+                        config.device,
+                    ]
+                )
             steps.extend(
                 [
                     CommandStep(
@@ -1217,22 +1514,9 @@ def build_phase2_steps(
                         ],
                     ),
                     CommandStep(
+                        gpu_heavy=bool(cv26["da3"] is not None),
                         name=f"gaze metrics {camera_id}",
-                        argv=[
-                            python,
-                            "-m",
-                            "video_analysis.gaze_metrics",
-                            "--camera-dir",
-                            str(camera_dir),
-                            "--session-config",
-                            str(config.session_config_path),
-                            "--camera-id",
-                            camera_id,
-                            "--pose-input",
-                            "pose_3d_smooth.csv",
-                            "--tracks-input",
-                            "tracks_2d_smooth.csv",
-                        ],
+                        argv=gaze_metrics_argv,
                     ),
                 ]
             )
@@ -1343,6 +1627,12 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
         "finding the people in the videos",
     ),
     (
+        "intrusion prescan",
+        "find_people",
+        "Checking for extra people in the videos.",
+        "checking for extra people",
+    ),
+    (
         "extract anchors",
         "find_people",
         "Picking a few frames for you to label.",
@@ -1371,6 +1661,12 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
         "track_refine",
         "Refining body positions.",
         "refining body positions",
+    ),
+    (
+        "close contact",
+        "track_refine",
+        "Refining close-contact body positions.",
+        "refining close-contact body positions",
     ),
     (
         "interpolate tracks",
@@ -1595,6 +1891,9 @@ def job_config_to_dict(config: PortalJobConfig) -> dict[str, Any]:
     payload = asdict(config)
     for key in ("video_a", "video_b", "job_dir", "output_root", "session_config_path"):
         payload[key] = str(payload[key])
+    payload["upload_dir"] = (
+        str(payload["upload_dir"]) if payload["upload_dir"] is not None else None
+    )
     return payload
 
 
@@ -1654,6 +1953,7 @@ def build_session_report_step(config: PortalJobConfig) -> CommandStep:
             str(config.session_config_path),
             "--all-sessions-root",
             str(config.output_root),
+            "--latest-only",
         ],
     )
 
@@ -2316,6 +2616,24 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
         write_session_config(config)
         _write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
 
+        # Optional post-Phase-1 3-person intrusion pre-scan when local CV26
+        # weights exist; non-blocking so any glitch never interrupts the job.
+        for prescan_step in build_intrusion_prescan_steps(config, repo_root=repo_root):
+            current_step = prescan_step.name
+            write_status(config.job_dir, running_status(prescan_step.name, phase=1))
+            try:
+                run_command_step(prescan_step, cwd=repo_root, log_path=log_path)
+            except Exception as prescan_error:  # noqa: BLE001 - optional prescan
+                video_label = CAMERA_LABELS.get(
+                    prescan_step.camera_id or "", prescan_step.camera_id or "video"
+                )
+                add_job_note(
+                    config.job_dir,
+                    f"Extra-person pre-scan skipped for {video_label} "
+                    f"({type(prescan_error).__name__}). "
+                    "Tracking and measurements are not affected.",
+                )
+
         # After pose+tracking, extract anchor frames per camera and pause
         # for the colleague to label which detection is the parent. Phase 2
         # resumes via resume_portal_job_phase2 once annotations arrive.
@@ -2436,6 +2754,13 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
         from portal.refresh import write_marker
 
         write_marker(config.job_dir)
+        # Reclaim redundant raw JSON (and optional extracted JPEGs when opted in)
+        # and delete the per-job upload directory now that Phase 2 has completed.
+        cleanup_session_intermediates(
+            config.session_output_dir,
+            prune_frames=_prune_frames_after_done(),
+        )
+        cleanup_job_uploads(config)
         artifacts = _iter_existing_artifacts(
             [
                 zip_path,
