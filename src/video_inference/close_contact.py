@@ -65,6 +65,11 @@ DEFAULT_BONE_RATIO_THRESH = 1.8
 DEFAULT_VEL_BODY_H_THRESH = 0.6
 DEFAULT_RTS_SIGMA = 3.0
 DEFAULT_RTS_Q_ACC = 18.0
+DEFAULT_RTS_MIN_CONF = 0.30
+DEFAULT_RTS_MAX_BRIDGE_S = 1.0
+DEFAULT_RTS_GAP_FACTOR = 1.5
+DEFAULT_RTS_BBOX_MARGIN_FRAC = 0.05
+DEFAULT_RTS_DT_S = 0.2
 DEFAULT_MIN_SEED_HEIGHT_RATIO = 0.45
 
 
@@ -845,59 +850,112 @@ def compute_reference_bone_lengths(
     return ref
 
 
-def rts_kalman_smooth_joint(
-    obs_xy: np.ndarray,
-    obs_conf: np.ndarray,
-    valid_mask: np.ndarray,
+def _split_time_segments(
+    n_frames: int,
     *,
-    sigma: float = DEFAULT_RTS_SIGMA,
-    q_acc: float = DEFAULT_RTS_Q_ACC,
-) -> np.ndarray:
-    """Zero-lag confidence-weighted bidirectional RTS Kalman smoother (constant velocity 2D).
+    timestamps_s: np.ndarray | None = None,
+    frame_indices: np.ndarray | None = None,
+    gap_factor: float = DEFAULT_RTS_GAP_FACTOR,
+    default_dt: float = DEFAULT_RTS_DT_S,
+) -> tuple[list[tuple[int, int]], float, np.ndarray]:
+    """Partition frames into time-continuous segments split on true time/frame gaps.
 
-    Pure-NumPy forward Joseph-form Kalman filter followed by Rauch-Tung-Striebel
-    backward smoothing pass. Measurement variance scales inversely with
-    ``conf^2`` (``R = (sigma / max(conf, 0.05))^2 * I``); frames where
-    ``valid_mask`` is False are bridged smoothly by the dynamics model with
-    zero phase lag.
-
-    Args:
-        obs_xy: Observed ``(T, 2)`` coordinates.
-        obs_conf: Observed ``(T,)`` confidences.
-        valid_mask: Boolean ``(T,)`` mask of accepted observations.
-        sigma: Base measurement noise std in pixels at confidence 1.0.
-        q_acc: Process acceleration variance in ``px^2 / frame^4``.
-
-    Returns:
-        Smoothed ``(T, 2)`` float32 trajectory.
+    When ``timestamps_s`` is provided, splits wherever ``dt > gap_factor * median_dt``
+    (or non-positive / non-finite). Otherwise, when ``frame_indices`` is provided,
+    splits wherever ``frame_idx`` jumps by more than 1 (or is non-increasing).
     """
-    obs = np.asarray(obs_xy, dtype=np.float64)
-    conf = np.asarray(obs_conf, dtype=np.float64)
-    valid = np.asarray(valid_mask, dtype=bool)
-    n_frames = len(obs)
-    if n_frames == 0 or int(valid.sum()) == 0:
-        return obs.astype(np.float32, copy=True)
+    if n_frames <= 0:
+        return [], float(default_dt), np.zeros(0, dtype=np.float64)
+    if n_frames == 1:
+        return [(0, 1)], float(default_dt), np.zeros(1, dtype=np.float64)
 
+    if timestamps_s is not None:
+        ts = np.asarray(timestamps_s, dtype=np.float64).reshape(-1)
+        if len(ts) != n_frames:
+            raise ValueError(f"Expected timestamps_s length {n_frames}, got {len(ts)}.")
+        dts = np.diff(ts)
+        pos = dts[np.isfinite(dts) & (dts > 1e-6)]
+        median_dt = float(np.median(pos)) if pos.size > 0 else float(default_dt)
+        gap_thresh = float(gap_factor) * median_dt
+        is_break = (~np.isfinite(dts)) | (dts <= 1e-6) | (dts > gap_thresh + 1e-9)
+        dt_steps = np.zeros(n_frames, dtype=np.float64)
+        dt_steps[1:] = np.where(is_break, 0.0, dts)
+    elif frame_indices is not None:
+        fidx = np.asarray(frame_indices, dtype=np.int64).reshape(-1)
+        if len(fidx) != n_frames:
+            raise ValueError(
+                f"Expected frame_indices length {n_frames}, got {len(fidx)}."
+            )
+        dfs = np.diff(fidx)
+        median_dt = float(default_dt)
+        is_break = (dfs <= 0) | (dfs > 1)
+        dt_steps = np.zeros(n_frames, dtype=np.float64)
+        dt_steps[1:] = np.where(is_break, 0.0, median_dt)
+    else:
+        median_dt = float(default_dt)
+        dt_steps = np.full(n_frames, median_dt, dtype=np.float64)
+        dt_steps[0] = 0.0
+        return [(0, n_frames)], median_dt, dt_steps
+
+    break_idx = np.flatnonzero(is_break)
+    segments: list[tuple[int, int]] = []
+    start = 0
+    for b in break_idx:
+        end = int(b) + 1
+        if end > start:
+            segments.append((start, end))
+        start = end
+    if start < n_frames:
+        segments.append((start, n_frames))
+    return segments, median_dt, dt_steps
+
+
+def _cv_transition_matrices(
+    dt_ratio: float,
+    q_acc: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build constant-velocity transition F(h) and process covariance Q(h)."""
+    h = max(float(dt_ratio), 1e-3)
+    h2 = h * h
+    h3 = h2 * h
+    h4 = h2 * h2
     f_mat = np.array(
         [
-            [1.0, 0.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, h, 0.0],
+            [0.0, 1.0, 0.0, h],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ],
         dtype=np.float64,
     )
-    h_mat = np.array(
-        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-        dtype=np.float64,
-    )
     q_mat = float(q_acc) * np.array(
         [
-            [0.25, 0.0, 0.5, 0.0],
-            [0.0, 0.25, 0.0, 0.5],
-            [0.5, 0.0, 1.0, 0.0],
-            [0.0, 0.5, 0.0, 1.0],
+            [0.25 * h4, 0.0, 0.5 * h3, 0.0],
+            [0.0, 0.25 * h4, 0.0, 0.5 * h3],
+            [0.5 * h3, 0.0, h2, 0.0],
+            [0.0, 0.5 * h3, 0.0, h2],
         ],
+        dtype=np.float64,
+    )
+    return f_mat, q_mat
+
+
+def _rts_smooth_continuous_segment(
+    obs: np.ndarray,
+    conf: np.ndarray,
+    valid: np.ndarray,
+    dt_ratios: np.ndarray,
+    *,
+    sigma: float,
+    q_acc: float,
+) -> np.ndarray:
+    """Run forward Joseph-form Kalman filter + RTS smoother on one continuous segment."""
+    n_frames = len(obs)
+    if n_frames == 0 or int(valid.sum()) == 0:
+        return obs.astype(np.float32, copy=True)
+
+    h_mat = np.array(
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
         dtype=np.float64,
     )
     eye4 = np.eye(4, dtype=np.float64)
@@ -907,6 +965,7 @@ def rts_kalman_smooth_joint(
     p_filt = np.zeros((n_frames, 4, 4), dtype=np.float64)
     x_pred = np.zeros((n_frames, 4), dtype=np.float64)
     p_pred = np.zeros((n_frames, 4, 4), dtype=np.float64)
+    f_mats = np.zeros((n_frames, 4, 4), dtype=np.float64)
 
     x_init = np.array(
         [obs[first_valid, 0], obs[first_valid, 1], 0.0, 0.0], dtype=np.float64
@@ -918,13 +977,15 @@ def rts_kalman_smooth_joint(
             xp = x_init.copy()
             pp = p_init.copy()
         else:
+            f_mat, q_mat = _cv_transition_matrices(float(dt_ratios[t]), q_acc)
+            f_mats[t] = f_mat
             xp = f_mat @ x_filt[t - 1]
             pp = f_mat @ p_filt[t - 1] @ f_mat.T + q_mat
         x_pred[t] = xp
         p_pred[t] = pp
 
         if valid[t] and np.isfinite(obs[t]).all():
-            c_val = max(float(conf[t]), 0.05)
+            c_val = max(float(conf[t]) if np.isfinite(conf[t]) else 0.0, 0.05)
             r_var = (float(sigma) ** 2) / (c_val**2)
             r_mat = np.diag([r_var, r_var])
             y_res = obs[t] - h_mat @ xp
@@ -944,11 +1005,166 @@ def rts_kalman_smooth_joint(
     p_smooth[-1] = p_filt[-1]
 
     for t in range(n_frames - 2, -1, -1):
-        c_gain = p_filt[t] @ f_mat.T @ np.linalg.inv(p_pred[t + 1] + 1e-6 * eye4)
+        c_gain = (
+            p_filt[t] @ f_mats[t + 1].T @ np.linalg.inv(p_pred[t + 1] + 1e-6 * eye4)
+        )
         x_smooth[t] = x_filt[t] + c_gain @ (x_smooth[t + 1] - x_pred[t + 1])
         p_smooth[t] = p_filt[t] + c_gain @ (p_smooth[t + 1] - p_pred[t + 1]) @ c_gain.T
 
     return x_smooth[:, :2].astype(np.float32)
+
+
+def rts_kalman_smooth_joint(
+    obs_xy: np.ndarray,
+    obs_conf: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    sigma: float = DEFAULT_RTS_SIGMA,
+    q_acc: float = DEFAULT_RTS_Q_ACC,
+    timestamps_s: np.ndarray | None = None,
+    frame_indices: np.ndarray | None = None,
+    gap_factor: float = DEFAULT_RTS_GAP_FACTOR,
+) -> np.ndarray:
+    """Zero-lag confidence-weighted bidirectional RTS Kalman smoother (constant velocity 2D).
+
+    Pure-NumPy forward Joseph-form Kalman filter followed by Rauch-Tung-Striebel
+    backward smoothing pass. Measurement variance scales inversely with
+    ``conf^2`` (``R = (sigma / max(conf, 0.05))^2 * I``). Splits independently
+    across true time gaps (``dt > gap_factor * median_dt`` when ``timestamps_s``
+    is supplied, else ``frame_idx`` gaps ``> 1``) so dynamics never coast across
+    block or exclusion boundaries.
+
+    Args:
+        obs_xy: Observed ``(T, 2)`` coordinates.
+        obs_conf: Observed ``(T,)`` confidences.
+        valid_mask: Boolean ``(T,)`` mask of accepted observations.
+        sigma: Base measurement noise std in pixels at confidence 1.0.
+        q_acc: Process acceleration variance in ``px^2 / frame^4``.
+        timestamps_s: Optional ``(T,)`` frame timestamps in seconds.
+        frame_indices: Optional ``(T,)`` integer frame indices used when
+            ``timestamps_s`` is not provided.
+        gap_factor: Split smoothing whenever ``dt > gap_factor * median_dt``.
+
+    Returns:
+        Smoothed ``(T, 2)`` float32 trajectory.
+    """
+    obs = np.asarray(obs_xy, dtype=np.float64)
+    conf = np.asarray(obs_conf, dtype=np.float64)
+    valid = np.asarray(valid_mask, dtype=bool)
+    n_frames = len(obs)
+    if n_frames == 0 or int(valid.sum()) == 0:
+        return obs.astype(np.float32, copy=True)
+
+    segments, median_dt, dt_steps = _split_time_segments(
+        n_frames,
+        timestamps_s=timestamps_s,
+        frame_indices=frame_indices,
+        gap_factor=gap_factor,
+    )
+    dt_ratios = dt_steps / max(median_dt, 1e-6)
+    out = obs.astype(np.float32, copy=True)
+    for seg_s, seg_e in segments:
+        out[seg_s:seg_e] = _rts_smooth_continuous_segment(
+            obs[seg_s:seg_e],
+            conf[seg_s:seg_e],
+            valid[seg_s:seg_e],
+            dt_ratios[seg_s:seg_e],
+            sigma=sigma,
+            q_acc=q_acc,
+        )
+    return out
+
+
+def _find_invalid_runs(valid_seg: np.ndarray) -> list[tuple[int, int]]:
+    """Return half-open ``(start, end)`` runs where ``valid_seg`` is False."""
+    runs: list[tuple[int, int]] = []
+    n = len(valid_seg)
+    i = 0
+    while i < n:
+        if valid_seg[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and not valid_seg[i]:
+            i += 1
+        runs.append((start, i))
+    return runs
+
+
+def _split_bridgeable_subsegments(
+    seg_s: int,
+    seg_e: int,
+    valid_joint: np.ndarray,
+    *,
+    timestamps_s: np.ndarray | None,
+    median_dt: float,
+    max_bridge_s: float,
+) -> list[tuple[int, int, list[tuple[int, int]]]]:
+    """Split a time-continuous segment into sub-segments that only bridge short gaps.
+
+    An interior invalid run ``[a, b)`` is bridgeable iff its missing duration is
+    at most ``max_bridge_s`` AND it is flanked by at least 2 valid frames on
+    both sides within its continuous sub-segment. Leading/trailing invalid
+    frames and any unbridgeable gaps are excluded so RTS never coasts across
+    long occlusions or sparse blips.
+    """
+    seg_valid = valid_joint[seg_s:seg_e]
+    valid_rel = np.flatnonzero(seg_valid)
+    if valid_rel.size == 0:
+        return []
+
+    first_v = seg_s + int(valid_rel[0])
+    last_v = seg_s + int(valid_rel[-1])
+
+    # 1) First split on any interior invalid run exceeding max_bridge_s.
+    coarse: list[tuple[int, int]] = []
+    cur_start = first_v
+    for r_start, r_end in _find_invalid_runs(valid_joint[first_v : last_v + 1]):
+        ga = first_v + r_start
+        gb = first_v + r_end
+        if timestamps_s is not None:
+            gap_s = max(0.0, float(timestamps_s[gb] - timestamps_s[ga - 1]) - median_dt)
+        else:
+            gap_s = float(gb - ga) * median_dt
+        if gap_s > float(max_bridge_s) + 1e-6:
+            if ga > cur_start:
+                coarse.append((cur_start, ga))
+            cur_start = gb
+    if last_v + 1 > cur_start:
+        coarse.append((cur_start, last_v + 1))
+
+    # 2) Within each coarse piece, require >= 2 valid frames on both sides of
+    #    every bridged gap; split across any gap failing that flanking check.
+    result: list[tuple[int, int, list[tuple[int, int]]]] = []
+    queue = list(coarse)
+    while queue:
+        sub_s, sub_e = queue.pop(0)
+        sub_valid = valid_joint[sub_s:sub_e]
+        v_rel = np.flatnonzero(sub_valid)
+        if v_rel.size == 0:
+            continue
+        sub_s_trim = sub_s + int(v_rel[0])
+        sub_e_trim = sub_s + int(v_rel[-1]) + 1
+        sub_valid = valid_joint[sub_s_trim:sub_e_trim]
+        invalid_runs = _find_invalid_runs(sub_valid)
+        bad_split: tuple[int, int] | None = None
+        for r_start, r_end in invalid_runs:
+            left_v = int(sub_valid[:r_start].sum())
+            right_v = int(sub_valid[r_end:].sum())
+            if left_v < 2 or right_v < 2:
+                bad_split = (sub_s_trim + r_start, sub_s_trim + r_end)
+                break
+        if bad_split is not None:
+            ga, gb = bad_split
+            if ga > sub_s_trim:
+                queue.insert(0, (sub_s_trim, ga))
+            if sub_e_trim > gb:
+                queue.insert(1 if ga > sub_s_trim else 0, (gb, sub_e_trim))
+            continue
+        bridge_runs = [(sub_s_trim + a, sub_s_trim + b) for a, b in invalid_runs]
+        result.append((sub_s_trim, sub_e_trim, bridge_runs))
+
+    return result
 
 
 def rts_smooth_keypoints(
@@ -962,8 +1178,14 @@ def rts_smooth_keypoints(
     vel_body_h_thresh: float = DEFAULT_VEL_BODY_H_THRESH,
     sigma: float = DEFAULT_RTS_SIGMA,
     q_acc: float = DEFAULT_RTS_Q_ACC,
-    min_conf: float = 0.05,
+    min_conf: float = DEFAULT_RTS_MIN_CONF,
     mask_steal_conf_thr: float = 0.75,
+    timestamps_s: np.ndarray | None = None,
+    frame_indices: np.ndarray | None = None,
+    max_bridge_s: float = DEFAULT_RTS_MAX_BRIDGE_S,
+    gap_factor: float = DEFAULT_RTS_GAP_FACTOR,
+    bbox_margin_frac: float = DEFAULT_RTS_BBOX_MARGIN_FRAC,
+    score_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Bone-length & velocity outlier gate + confidence-weighted bidirectional RTS smoother.
 
@@ -971,6 +1193,13 @@ def rts_smooth_keypoints(
     ``(T, 17, 3)`` COCO-17 pose sequence, or after SAM 2.1 (with ``masks_excl``
     of shape ``(T, K, H, W)`` enabling mask-aware outlier attribution and deep
     partner-mask limb-steal rejection).
+
+    Splits independently across true time gaps (``dt > gap_factor * median_dt``
+    or ``frame_idx`` gaps ``> 1``) and caps interior bridging to ``max_bridge_s``
+    seconds flanked by ``>= 2`` valid frames on each side, clamped to the
+    person's bounding box plus margin. Bridged joints never have their confidence
+    promoted above ``min_conf``, and unbridged invalid frames keep their original
+    finite coordinates and low confidence untouched.
 
     Args:
         kps_in: Input keypoints ``(T, P, 17, 3)`` or ``(T, 17, 3)`` as ``(x, y, conf)``.
@@ -983,10 +1212,23 @@ def rts_smooth_keypoints(
             ``vel_body_h_thresh * median_body_height``.
         sigma: RTS Kalman base observation std (px at conf=1.0).
         q_acc: RTS Kalman process acceleration variance.
-        min_conf: Minimum keypoint confidence to treat as an observation.
+        min_conf: Minimum keypoint visibility/confidence to treat as an observation
+            (default ``0.30``).
         mask_steal_conf_thr: When ``masks_excl`` is provided, joints landing deep
             inside another person's eroded mask with confidence below this value
             are rejected and bridged by RTS.
+        timestamps_s: Optional ``(T,)`` timestamps in seconds for time-gap splitting
+            and ``max_bridge_s`` duration gating.
+        frame_indices: Optional ``(T,)`` integer frame indices used to split gaps
+            when ``timestamps_s`` is not supplied.
+        max_bridge_s: Maximum interior invalid gap duration (seconds) to bridge
+            with RTS (default ``1.0``).
+        gap_factor: Split continuous time segments when ``dt > gap_factor * median_dt``.
+        bbox_margin_frac: Fractional bbox margin added when clamping bridged interior
+            coordinates (default ``0.05``).
+        score_override: Optional ``(T, P, 17)`` or ``(T, 17)`` visibility scores
+            used for gating and Kalman weighting instead of ``kps_in[..., 2]`` while
+            preserving ``kps_in[..., 2]`` in the output.
 
     Returns:
         ``(kps_out, stats)`` matching ``kps_in.shape`` and a dict counting
@@ -1003,28 +1245,64 @@ def rts_smooth_keypoints(
         present_arr = (
             None if present is None else np.asarray(present, dtype=bool)[:, None]
         )
+        score_arr = (
+            None
+            if score_override is None
+            else np.asarray(score_override, dtype=np.float32)[:, None, :]
+        )
     elif arr.ndim == 4:
         boxes_arr = None if boxes is None else np.asarray(boxes, dtype=np.float32)
         present_arr = None if present is None else np.asarray(present, dtype=bool)
+        score_arr = (
+            None
+            if score_override is None
+            else np.asarray(score_override, dtype=np.float32)
+        )
     else:
         raise ValueError(
             f"Expected kps_in shape (T, 17, 3) or (T, P, 17, 3), got {arr.shape}."
         )
 
     n_frames, n_people, n_joints, _ = arr.shape
+    gate_conf = arr[..., 2] if score_arr is None else score_arr
+    if gate_conf.shape != (n_frames, n_people, n_joints):
+        raise ValueError(
+            f"Expected score_override shape {(n_frames, n_people, n_joints)}, "
+            f"got {gate_conf.shape}."
+        )
+    gate_conf_clean = np.where(np.isfinite(gate_conf), gate_conf, 0.0).astype(
+        np.float32
+    )
+
     if present_arr is None:
         present_arr = np.any(
             np.isfinite(arr[..., 0])
             & np.isfinite(arr[..., 1])
-            & (arr[..., 2] >= min_conf),
+            & (gate_conf_clean >= min_conf),
             axis=-1,
         )
 
-    bones_map = (
-        dict(ref_bones)
-        if ref_bones is not None
-        else compute_reference_bone_lengths(arr, boxes_arr, present_arr)
+    ts_arr = (
+        None
+        if timestamps_s is None
+        else np.asarray(timestamps_s, dtype=np.float64).reshape(-1)
     )
+    time_segments, median_dt, dt_steps = _split_time_segments(
+        n_frames,
+        timestamps_s=ts_arr,
+        frame_indices=frame_indices,
+        gap_factor=gap_factor,
+    )
+    dt_ratios = dt_steps / max(median_dt, 1e-6)
+
+    if ref_bones is not None:
+        bones_map = dict(ref_bones)
+    else:
+        kps_for_bones = arr.copy()
+        kps_for_bones[..., 2] = gate_conf_clean
+        bones_map = compute_reference_bone_lengths(
+            kps_for_bones, boxes_arr, present_arr, conf_thr=max(float(min_conf), 0.30)
+        )
 
     has_masks = masks_excl is not None
     masks_arr = np.asarray(masks_excl, dtype=bool) if has_masks else None
@@ -1038,6 +1316,7 @@ def rts_smooth_keypoints(
         "mask_steal_outliers": 0,
         "total_joint_frames": 0,
     }
+    bridged_conf_cap = max(0.0, float(min_conf) - 1e-3)
 
     for p in range(n_people):
         heights: list[float] = []
@@ -1053,7 +1332,7 @@ def rts_smooth_keypoints(
             for t in range(n_frames):
                 if not present_arr[t, p]:
                     continue
-                vis = np.isfinite(arr[t, p, :, 1]) & (arr[t, p, :, 2] >= 0.30)
+                vis = np.isfinite(arr[t, p, :, 1]) & (gate_conf_clean[t, p, :] >= 0.30)
                 if int(vis.sum()) >= 2:
                     span = float(arr[t, p, vis, 1].max() - arr[t, p, vis, 1].min())
                     if span > 1.0:
@@ -1075,7 +1354,7 @@ def rts_smooth_keypoints(
             for t in range(n_frames):
                 if not present_arr[t, p]:
                     continue
-                vis = np.isfinite(arr[t, p, :, 1]) & (arr[t, p, :, 2] >= 0.30)
+                vis = np.isfinite(arr[t, p, :, 1]) & (gate_conf_clean[t, p, :] >= 0.30)
                 if int(vis.sum()) >= 2:
                     span = float(arr[t, p, vis, 1].max() - arr[t, p, vis, 1].min())
                     if span > 1.0:
@@ -1086,34 +1365,42 @@ def rts_smooth_keypoints(
             if not present_arr[t, p]:
                 continue
             for k in range(n_joints):
-                if np.isfinite(arr[t, p, k, :2]).all() and arr[t, p, k, 2] >= min_conf:
+                if (
+                    np.isfinite(arr[t, p, k, :2]).all()
+                    and gate_conf_clean[t, p, k] >= min_conf
+                ):
                     valid[t, k] = True
                     stats["total_joint_frames"] += 1
 
-        # 1) Velocity / 1-frame teleport gate (scaled per frame for close-foreground views).
+        # 1) Velocity / 1-frame teleport gate within each time-continuous segment.
         for k in range(n_joints):
             pts = arr[:, p, k, :2]
-            for t in range(n_frames):
-                if not valid[t, k]:
-                    continue
-                prev_t = t - 1 if (t > 0 and valid[t - 1, k]) else None
-                next_t = t + 1 if (t < n_frames - 1 and valid[t + 1, k]) else None
-                if prev_t is not None and next_t is not None:
-                    mid = 0.5 * (pts[prev_t] + pts[next_t])
-                    dist = float(np.hypot(pts[t, 0] - mid[0], pts[t, 1] - mid[1]))
-                elif prev_t is not None:
-                    dist = float(
-                        np.hypot(pts[t, 0] - pts[prev_t, 0], pts[t, 1] - pts[prev_t, 1])
-                    )
-                elif next_t is not None:
-                    dist = float(
-                        np.hypot(pts[t, 0] - pts[next_t, 0], pts[t, 1] - pts[next_t, 1])
-                    )
-                else:
-                    dist = 0.0
-                if dist > float(vel_body_h_thresh) * float(frame_h[t]):
-                    valid[t, k] = False
-                    stats["vel_outliers"] += 1
+            for seg_s, seg_e in time_segments:
+                for t in range(seg_s, seg_e):
+                    if not valid[t, k]:
+                        continue
+                    prev_t = t - 1 if (t > seg_s and valid[t - 1, k]) else None
+                    next_t = t + 1 if (t < seg_e - 1 and valid[t + 1, k]) else None
+                    if prev_t is not None and next_t is not None:
+                        mid = 0.5 * (pts[prev_t] + pts[next_t])
+                        dist = float(np.hypot(pts[t, 0] - mid[0], pts[t, 1] - mid[1]))
+                    elif prev_t is not None:
+                        dist = float(
+                            np.hypot(
+                                pts[t, 0] - pts[prev_t, 0], pts[t, 1] - pts[prev_t, 1]
+                            )
+                        )
+                    elif next_t is not None:
+                        dist = float(
+                            np.hypot(
+                                pts[t, 0] - pts[next_t, 0], pts[t, 1] - pts[next_t, 1]
+                            )
+                        )
+                    else:
+                        dist = 0.0
+                    if dist > float(vel_body_h_thresh) * float(frame_h[t]):
+                        valid[t, k] = False
+                        stats["vel_outliers"] += 1
 
         # Precompute union of all OTHER masks (partner + any experimenter distractor).
         other_masks: np.ndarray | None = None
@@ -1156,7 +1443,7 @@ def rts_smooth_keypoints(
                         valid[t, u] = False
                     elif v_in_other and not u_in_other:
                         valid[t, v] = False
-                    elif arr[t, p, u, 2] + 0.15 < arr[t, p, v, 2]:
+                    elif gate_conf_clean[t, p, u] + 0.15 < gate_conf_clean[t, p, v]:
                         valid[t, u] = False
                     else:
                         valid[t, v] = False
@@ -1179,38 +1466,67 @@ def rts_smooth_keypoints(
                         continue
                     kx = int(np.clip(round(float(arr[t, p, k, 0])), 0, img_w - 1))
                     ky = int(np.clip(round(float(arr[t, p, k, 1])), 0, img_h - 1))
-                    if m_other_deep[ky, kx] and arr[t, p, k, 2] < mask_steal_conf_thr:
+                    if (
+                        m_other_deep[ky, kx]
+                        and gate_conf_clean[t, p, k] < mask_steal_conf_thr
+                    ):
                         valid[t, k] = False
                         stats["mask_steal_outliers"] += 1
 
-        # 4) Zero-Lag Confidence-Weighted Bidirectional RTS Kalman Smoother per joint.
+        # 4) Zero-Lag Confidence-Weighted Bidirectional RTS Kalman Smoother per joint,
+        #    split on true time gaps and capped to short interior bridges <= max_bridge_s.
         for k in range(n_joints):
-            sm_xy = rts_kalman_smooth_joint(
-                obs_xy=arr[:, p, k, :2],
-                obs_conf=arr[:, p, k, 2],
-                valid_mask=valid[:, k],
-                sigma=sigma,
-                q_acc=q_acc,
-            )
-            valid_idx = np.flatnonzero(valid[:, k])
-            first_v = int(valid_idx[0]) if len(valid_idx) else n_frames
-            last_v = int(valid_idx[-1]) if len(valid_idx) else -1
-            for t in range(n_frames):
-                if present_arr[t, p]:
-                    xy = sm_xy[t].copy()
-                    # Clamp boundary-extrapolated points inside the person's box
-                    # so leading/trailing missing frames cannot shoot rays outward.
-                    if (
-                        (t < first_v or t > last_v)
-                        and boxes_arr is not None
-                        and np.isfinite(boxes_arr[t, p]).all()
-                    ):
-                        x1, y1, x2, y2 = boxes_arr[t, p]
-                        xy[0] = float(np.clip(xy[0], min(x1, x2), max(x1, x2)))
-                        xy[1] = float(np.clip(xy[1], min(y1, y2), max(y1, y2)))
-                    kps_out[t, p, k, :2] = xy
-                    if not valid[t, k] and len(valid_idx) >= 3 and first_v < t < last_v:
-                        kps_out[t, p, k, 2] = max(float(arr[t, p, k, 2]), 0.35)
+            for seg_s, seg_e in time_segments:
+                subsegments = _split_bridgeable_subsegments(
+                    seg_s,
+                    seg_e,
+                    valid[:, k],
+                    timestamps_s=ts_arr,
+                    median_dt=median_dt,
+                    max_bridge_s=max_bridge_s,
+                )
+                for sub_s, sub_e, bridge_runs in subsegments:
+                    sm_xy = _rts_smooth_continuous_segment(
+                        obs=arr[sub_s:sub_e, p, k, :2].astype(np.float64),
+                        conf=gate_conf_clean[sub_s:sub_e, p, k].astype(np.float64),
+                        valid=valid[sub_s:sub_e, k],
+                        dt_ratios=dt_ratios[sub_s:sub_e],
+                        sigma=sigma,
+                        q_acc=q_acc,
+                    )
+                    bridge_frames: set[int] = set()
+                    for ga, gb in bridge_runs:
+                        bridge_frames.update(range(ga, gb))
+
+                    for t in range(sub_s, sub_e):
+                        if not present_arr[t, p]:
+                            continue
+                        if valid[t, k]:
+                            kps_out[t, p, k, :2] = sm_xy[t - sub_s]
+                        elif t in bridge_frames:
+                            xy = sm_xy[t - sub_s].copy()
+                            if (
+                                boxes_arr is not None
+                                and np.isfinite(boxes_arr[t, p]).all()
+                            ):
+                                x1, y1, x2, y2 = boxes_arr[t, p]
+                                lo_x, hi_x = min(float(x1), float(x2)), max(
+                                    float(x1), float(x2)
+                                )
+                                lo_y, hi_y = min(float(y1), float(y2)), max(
+                                    float(y1), float(y2)
+                                )
+                                mx = float(bbox_margin_frac) * max(hi_x - lo_x, 0.0)
+                                my = float(bbox_margin_frac) * max(hi_y - lo_y, 0.0)
+                                xy[0] = float(np.clip(xy[0], lo_x - mx, hi_x + mx))
+                                xy[1] = float(np.clip(xy[1], lo_y - my, hi_y + my))
+                            kps_out[t, p, k, :2] = xy
+                            orig_c = float(arr[t, p, k, 2])
+                            kps_out[t, p, k, 2] = (
+                                min(orig_c, bridged_conf_cap)
+                                if np.isfinite(orig_c)
+                                else 0.0
+                            )
 
     if squeeze_person:
         return kps_out[:, 0], stats
@@ -1225,8 +1541,17 @@ def smooth_pose_table_rts(
     vel_body_h_thresh: float = DEFAULT_VEL_BODY_H_THRESH,
     sigma: float = DEFAULT_RTS_SIGMA,
     q_acc: float = DEFAULT_RTS_Q_ACC,
+    min_conf: float = DEFAULT_RTS_MIN_CONF,
+    max_bridge_s: float = DEFAULT_RTS_MAX_BRIDGE_S,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Apply standalone bone-outlier gate + bidirectional RTS smoothing to a ``pose_3d`` table."""
+    """Apply standalone bone-outlier gate + bidirectional RTS smoothing to a ``pose_3d`` table.
+
+    Uses ``visibility_score`` for validity gating and Kalman weighting when
+    present, else ``keypoint_confidence``. Splits smoothing on true time gaps
+    (``timestamp_s`` when available, else ``frame_idx`` gaps ``> 1``) and
+    preserves all additive optional columns (``visibility_score``,
+    ``vis_state``, ``raw_keypoint_confidence``, etc.).
+    """
     if pose_df.empty:
         return pose_df.copy(), {
             "bone_outliers": 0,
@@ -1248,21 +1573,48 @@ def smooth_pose_table_rts(
     present = np.zeros((n_frames, n_people), dtype=bool)
     boxes: np.ndarray | None = None
 
+    has_vis = "visibility_score" in out.columns
+    vis_scores: np.ndarray | None = (
+        np.full((n_frames, n_people, 17), np.nan, dtype=np.float32) if has_vis else None
+    )
+
     f_col = out["frame_idx"].to_numpy(dtype=int)
     t_col = out["track_id"].to_numpy(dtype=int)
     k_col = kp_idx_series.to_numpy()
     xs = out["x_m"].to_numpy(dtype=float, copy=True)
     ys = out["y_m"].to_numpy(dtype=float, copy=True)
     cs = out["keypoint_confidence"].to_numpy(dtype=float, copy=True)
+    vs = (
+        pd.to_numeric(out["visibility_score"], errors="coerce").to_numpy(dtype=float)
+        if has_vis
+        else None
+    )
 
-    for f_val, tid_val, k_val, x_val, y_val, c_val in zip(
-        f_col, t_col, k_col, xs, ys, cs
+    timestamps_s: np.ndarray | None = None
+    if "timestamp_s" in out.columns:
+        ts_col = pd.to_numeric(out["timestamp_s"], errors="coerce").to_numpy(
+            dtype=float
+        )
+        ts_by_frame = np.full(n_frames, np.nan, dtype=np.float64)
+        for f_val, ts_val in zip(f_col, ts_col):
+            t_idx = f_to_t[int(f_val)]
+            if np.isfinite(ts_val) and not np.isfinite(ts_by_frame[t_idx]):
+                ts_by_frame[t_idx] = float(ts_val)
+        if np.isfinite(ts_by_frame).all():
+            timestamps_s = ts_by_frame
+    frame_indices = np.asarray(frame_ids, dtype=np.int64)
+
+    for idx, (f_val, tid_val, k_val, x_val, y_val, c_val) in enumerate(
+        zip(f_col, t_col, k_col, xs, ys, cs)
     ):
         if pd.isna(k_val):
             continue
         t = f_to_t[int(f_val)]
         p = tid_to_p[int(tid_val)]
-        kps[t, p, int(k_val)] = [float(x_val), float(y_val), float(c_val)]
+        k_int = int(k_val)
+        kps[t, p, k_int] = [float(x_val), float(y_val), float(c_val)]
+        if vis_scores is not None and vs is not None:
+            vis_scores[t, p, k_int] = float(vs[idx])
         present[t, p] = True
 
     if tracks_df is not None and not tracks_df.empty:
@@ -1286,6 +1638,11 @@ def smooth_pose_table_rts(
         vel_body_h_thresh=vel_body_h_thresh,
         sigma=sigma,
         q_acc=q_acc,
+        min_conf=min_conf,
+        timestamps_s=timestamps_s,
+        frame_indices=frame_indices,
+        max_bridge_s=max_bridge_s,
+        score_override=vis_scores,
     )
 
     for idx, (f_val, tid_val, k_val) in enumerate(zip(f_col, t_col, k_col)):
@@ -1324,6 +1681,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sigma", type=float, default=DEFAULT_RTS_SIGMA)
     parser.add_argument("--q-acc", type=float, default=DEFAULT_RTS_Q_ACC)
+    parser.add_argument("--min-conf", type=float, default=DEFAULT_RTS_MIN_CONF)
+    parser.add_argument("--max-bridge-s", type=float, default=DEFAULT_RTS_MAX_BRIDGE_S)
     return parser
 
 
@@ -1341,6 +1700,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         vel_body_h_thresh=args.vel_body_h_thresh,
         sigma=args.sigma,
         q_acc=args.q_acc,
+        min_conf=args.min_conf,
+        max_bridge_s=args.max_bridge_s,
     )
     smoothed.to_csv(cam_dir / args.pose_output, index=False)
     (cam_dir / args.summary_output).write_text(

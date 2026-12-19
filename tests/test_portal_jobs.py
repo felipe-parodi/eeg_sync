@@ -1012,7 +1012,12 @@ def test_build_phase2_refines_keypoints_after_offline_association(
     )
     by_name = {s.name: s.argv for s in steps}
     assert "video_inference.topdown_refine" in by_name["refine keypoints camera_a"]
-    assert "pose_3d_refined.csv" in by_name["interpolate tracks camera_a"]
+    expected_pose_in = (
+        "pose_3d_rts.csv"
+        if "close contact camera_a" in by_name
+        else "pose_3d_refined.csv"
+    )
+    assert expected_pose_in in by_name["interpolate tracks camera_a"]
 
     cfg.refine_keypoints = False
     names_off = [s.name for s in build_phase2_steps(cfg)]

@@ -673,9 +673,10 @@ def test_rts_smooth_scales_velocity_by_frame_height_and_clamps_boundary() -> Non
         kps[t, 0, 10] = [110.0 + 30.0 * t, 170.0, 0.9]
 
     sm, stats = rts_smooth_keypoints(kps, boxes=boxes)
-    # Leading missing joint must stay clamped inside boxes[0, 0] = [100..260, 50..450].
-    assert 100.0 <= float(sm[0, 0, 10, 0]) <= 260.0
-    assert 50.0 <= float(sm[0, 0, 10, 1]) <= 450.0
+    # Leading missing joint at t=0 is outside any interior bridge: never extrapolated,
+    # keeping its original finite coordinates and low confidence untouched.
+    assert np.allclose(sm[0, 0, 10, :2], [0.0, 0.0], atol=1e-5)
+    assert float(sm[0, 0, 10, 2]) == pytest.approx(0.0, abs=1e-6)
     # Foreground joint 9 at t=0 was NOT rejected as a velocity outlier.
     assert stats["vel_outliers"] == 0
 
@@ -1061,8 +1062,8 @@ def test_rts_smooth_closeup_width_scale_and_offframe_confidence() -> None:
     # 3. Joint with < 3 valid frames (kp 16) does NOT promote bridged frame t=11 to 0.35!
     assert float(sm[11, 0, 16, 2]) < 0.05
 
-    # 4. Joint 13: leading (t=0..5) and trailing (t=25..29) missing frames stay at raw 0.02,
-    #    while interior bridged gap (t=13..15) IS promoted to 0.35!
+    # 4. Joint 13: leading (t=0..5), trailing (t=25..29), and short interior bridged
+    #    frames (t=13..15) all keep their original low confidence (never promoted to 0.35!).
     assert float(sm[:6, 0, 13, 2].max()) < 0.05
     assert float(sm[25:, 0, 13, 2].max()) < 0.05
-    assert float(sm[13:16, 0, 13, 2].min()) == pytest.approx(0.35, abs=1e-5)
+    assert float(sm[13:16, 0, 13, 2].max()) == pytest.approx(0.02, abs=1e-5)

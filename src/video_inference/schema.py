@@ -49,6 +49,14 @@ REQUIRED_POSE_COLUMNS = [
     "keypoint_confidence",
 ]
 
+OPTIONAL_POSE_VISIBILITY_COLUMNS = [
+    "visibility_score",
+    "raw_keypoint_confidence",
+    "vis_state",
+]
+
+VALID_VIS_STATES = frozenset({"visible", "inferred", "occluded", "out_of_frame"})
+
 
 @dataclass
 class ValidationResult:
@@ -364,6 +372,33 @@ def validate_pose_3d(
 
     pose_for_mapping = pd.DataFrame({"track_id": track_id, "track_label": labels})
     errors.extend(_validate_track_id_label_mapping(pose_for_mapping, context))
+
+    # Optional additive visibility columns (legacy 9-column CSVs stay valid).
+    for opt_col in ("visibility_score", "raw_keypoint_confidence"):
+        if opt_col not in pose_df.columns:
+            continue
+        opt_num, opt_errors = _to_numeric(pose_df[opt_col], opt_col, context)
+        if opt_errors:
+            errors.extend(opt_errors)
+            continue
+        opt_arr = opt_num.to_numpy(dtype=float)
+        if not np.isfinite(opt_arr).all():
+            errors.append(f"{context}: {opt_col} must be finite")
+        elif ((opt_arr < 0) | (opt_arr > 1)).any():
+            errors.append(f"{context}: {opt_col} must be in [0, 1]")
+
+    if "vis_state" in pose_df.columns:
+        raw_states = pose_df["vis_state"]
+        if raw_states.isna().any():
+            errors.append(f"{context}: vis_state contains missing values")
+        else:
+            unique_states = set(raw_states.astype(str).unique().tolist())
+            invalid_states = sorted(unique_states - set(VALID_VIS_STATES))
+            if invalid_states:
+                errors.append(
+                    f"{context}: vis_state contains invalid value(s): {invalid_states}; "
+                    f"expected subset of {sorted(VALID_VIS_STATES)}"
+                )
 
     return errors
 

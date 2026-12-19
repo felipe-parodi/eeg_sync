@@ -707,8 +707,14 @@ def test_cv26_wiring_auto_enables_with_weights_and_falls_back_cleanly(
     assert "close contact camera_a" in cv26_by_name
     cc_step = cv26_by_name["close contact camera_a"]
     assert "video_inference.close_contact" in cc_step.argv
-    assert cc_step.gpu_heavy is True
+    assert cc_step.gpu_heavy is False
     assert cc_step.optional is False
+    assert cc_step.argv[cc_step.argv.index("--pose-output") + 1] == "pose_3d_rts.csv"
+    interp_step = cv26_by_name["interpolate tracks camera_a"]
+    assert (
+        interp_step.argv[interp_step.argv.index("--pose-input") + 1]
+        == "pose_3d_rts.csv"
+    )
     assert describe_step("close contact camera_a")["stage"] == "track_refine"
     assert (
         cv26_names.index("refine keypoints camera_a")
