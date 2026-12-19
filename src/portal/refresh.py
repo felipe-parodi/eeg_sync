@@ -15,6 +15,7 @@ finished, still marked outdated) and is retried at the next start.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -29,6 +30,7 @@ from portal.jobs import (
     add_job_note,
     bundle_result_zip,
     read_status,
+    result_zip_path,
     run_command_step,
     write_status,
 )
@@ -294,8 +296,9 @@ def refresh_job(
     repo_root: Path,
     *,
     include_all_sessions: bool = True,
+    rebuild_zip: bool = True,
 ) -> None:
-    """Recalculate one finished job's numbers and rebuild its results zip.
+    """Recalculate one finished job's numbers and optionally rebuild its zip.
 
     Args:
         job_dir: Portal job folder.
@@ -303,6 +306,10 @@ def refresh_job(
         repo_root: Working directory for the steps.
         include_all_sessions: Whether the session-report step should also
             rebuild study-wide CSVs.
+        rebuild_zip: When True (default), rebuild ``<session_id>_results.zip``
+            immediately. When False, remove any stale zip and clear
+            ``result_zip`` in ``status.json`` so the zip is rebuilt lazily on
+            the next download.
 
     Raises:
         Exception: Whatever a step raised; the job is then left unmarked.
@@ -320,11 +327,25 @@ def refresh_job(
         job_dir, output_root, include_all_sessions=include_all_sessions
     ):
         run_command_step(step, cwd=repo_root, log_path=log_path)
-    zip_path = bundle_result_zip(job_dir, session_id, Path(output_root) / session_id)
-    # Keep the stored path in step with the rebuilt zip (an older folder
-    # layout may have left it pointing somewhere that no longer exists).
     status = read_status(job_dir)
-    status["result_zip"] = str(zip_path)
+    if rebuild_zip:
+        zip_path = bundle_result_zip(
+            job_dir, session_id, Path(output_root) / session_id
+        )
+        # Keep the stored path in step with the rebuilt zip (an older folder
+        # layout may have left it pointing somewhere that no longer exists).
+        status["result_zip"] = str(zip_path)
+    else:
+        stale_candidates = {job_dir / f"{session_id}_results.zip"}
+        existing_zip = result_zip_path(job_dir)
+        if existing_zip is not None:
+            stale_candidates.add(existing_zip)
+        for stale_zip in stale_candidates:
+            try:
+                stale_zip.unlink(missing_ok=True)
+            except OSError:
+                pass
+        status.pop("result_zip", None)
     write_status(job_dir, status)
     write_marker(job_dir)
     add_job_note(
@@ -401,6 +422,7 @@ def refresh_outdated_jobs(
                     output_root,
                     repo_root,
                     include_all_sessions=False,
+                    rebuild_zip=False,
                 )
                 summary["refreshed"] += 1
                 log(f"Recalculated numbers for {job_dir.name}.")
@@ -419,7 +441,13 @@ def refresh_outdated_jobs(
             if lock is not None:
                 lock.acquire()
             try:
-                write_all_sessions_tables(output_root)
+                params = inspect.signature(write_all_sessions_tables).parameters
+                if "latest_only" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    write_all_sessions_tables(output_root, latest_only=True)
+                else:
+                    write_all_sessions_tables(output_root)
             except Exception as error:  # noqa: BLE001
                 log(f"Could not rebuild all-sessions tables ({error}).")
             finally:
