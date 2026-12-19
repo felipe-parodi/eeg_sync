@@ -1042,3 +1042,115 @@ def test_pr4_modules_run_with_torch_transformers_safetensors_blocked(
         env={**dict(os.environ), "PYTHONPATH": repo_src},
     )
     assert proc.stdout.strip() == "OK"
+
+
+# ---------------------------------------------------------------------------
+# 6. Exp J Calibration Fixes: Local Torso Offset, Sharp-Limb Depth, Wrist Vel
+# ---------------------------------------------------------------------------
+
+
+def test_torso_centroid_local_adaptive_offset_avoids_upright_to_crouch_jump() -> None:
+    """Hip dropout during a crouch must use the local crouched offset, not upright global median."""
+    rows = []
+    # Frames 0..19: upright standing (shoulder y=100, hip y=200 -> offset=100 px)
+    for f in range(20):
+        ts = f * 0.2
+        for kp, x, y in (
+            ("kp_005", 290.0, 100.0),
+            ("kp_006", 310.0, 100.0),
+            ("kp_011", 290.0, 200.0),
+            ("kp_012", 310.0, 200.0),
+        ):
+            rows.append(
+                {
+                    "frame_idx": f,
+                    "timestamp_s": ts,
+                    "track_id": 1,
+                    "keypoint_name": kp,
+                    "x_m": x,
+                    "y_m": y,
+                    "keypoint_confidence": 0.90,
+                }
+            )
+    # Frames 20..25: crouched/leaning (shoulder y=200, hip y=230 -> local offset=30 px, cy=215)
+    # Frame 22 & 23: hips drop out to conf=0.05 (occluded behind shelf)
+    for f in range(20, 26):
+        ts = f * 0.2
+        drop = f in (22, 23)
+        for kp, x, y, c in (
+            ("kp_005", 290.0, 200.0, 0.90),
+            ("kp_006", 310.0, 200.0, 0.90),
+            ("kp_011", 290.0, 420.0 if drop else 230.0, 0.05 if drop else 0.90),
+            ("kp_012", 310.0, 420.0 if drop else 230.0, 0.05 if drop else 0.90),
+        ):
+            rows.append(
+                {
+                    "frame_idx": f,
+                    "timestamp_s": ts,
+                    "track_id": 1,
+                    "keypoint_name": kp,
+                    "x_m": x,
+                    "y_m": y,
+                    "keypoint_confidence": c,
+                }
+            )
+    c_df = _torso_centroid(pd.DataFrame(rows), track_id=1)
+    crouch_cy = c_df[c_df["frame_idx"].isin([21, 22, 23, 24])]["cy"].to_numpy()
+    # Global median offset=100 would have jumped cy from 215 -> 250 (+35 px)!
+    # Local adaptive offset keeps cy smoothly at 215.0 px (0 px jump!).
+    np.testing.assert_allclose(crouch_cy, 215.0, atol=1e-6)
+
+
+def test_depth_weight_preserves_sharp_seated_profile_limbs_while_crushing_fuzzy_occluders() -> (
+    None
+):
+    """Seated side-profile limbs at dz=-0.45 m stay visible if ViTPose heatmap is sharp."""
+    from video_inference.visibility import compute_depth_weight
+
+    z_vec = np.full((1, 17), 2.80, dtype=np.float64)
+    z_vec[0, 13] = 2.35  # dz = -0.45 m (forward-extending seated knee)
+    z_vec[0, 14] = 2.35  # dz = -0.45 m (occluded behind foreground beanbag)
+    z_vec[0, 9] = 2.40  # dz = -0.40 m (reaching arm forward)
+    conf = np.full((1, 17), 0.90, dtype=np.float64)
+    w_hm = np.full((1, 17), 0.88, dtype=np.float64)
+    vp = np.full((1, 17), 0.85, dtype=np.float64)
+    # Right knee (14) has diffuse occluded heatmap
+    w_hm[0, 14] = 0.45
+    vp[0, 14] = 0.50
+
+    w_d = compute_depth_weight(z_vec, conf=conf, heatmap_weight=w_hm, vit_peak=vp)
+    assert w_d[0, 13] == pytest.approx(1.0)
+    assert w_d[0, 9] == pytest.approx(1.0)
+    assert w_d[0, 14] < 0.25  # fuzzy occluded knee still strongly crushed
+
+
+def test_wrist_velocity_gate_allows_fast_reaching_motion_with_full_arm_norm() -> None:
+    """Fast toddler wrist motion (page turning/reaching) is not clipped by tiny forearm prior."""
+    from video_inference.visibility import compute_kinematic_gate
+
+    n = 12
+    ts = np.arange(n, dtype=np.float64) * 0.2
+    xy = np.zeros((n, 17, 2), dtype=np.float64)
+    conf = np.full((n, 17), 0.90, dtype=np.float64)
+    boxes = np.tile(np.array([250.0, 100.0, 350.0, 300.0]), (n, 1))
+    # Stable torso + small toddler arm (uarm=25 px, farm=18 px -> full arm=43 px)
+    for t in range(n):
+        xy[t, 0] = [300.0, 120.0]
+        xy[t, 5] = [285.0, 150.0]
+        xy[t, 6] = [315.0, 150.0]
+        xy[t, 7] = [280.0, 175.0]
+        xy[t, 8] = [320.0, 175.0]
+        xy[t, 9] = [275.0, 193.0]
+        xy[t, 10] = [325.0, 193.0]
+        xy[t, 11] = [290.0, 210.0]
+        xy[t, 12] = [310.0, 210.0]
+        xy[t, 13] = [290.0, 250.0]
+        xy[t, 14] = [310.0, 250.0]
+        xy[t, 15] = [290.0, 290.0]
+        xy[t, 16] = [310.0, 290.0]
+    # Rapid 20 px 1-frame reach on left wrist (kp_009) at t=6:
+    # > 0.75 * 18 px (old forearm norm would clip!) but < 0.75 * 43 px (full arm norm keeps!)
+    xy[6, 9] = [257.0, 185.0]
+    g_kin, diag = compute_kinematic_gate(xy, conf, ts, boxes, is_child=True)
+    assert diag["g_vel"][6, 9] == pytest.approx(1.0)
+    assert g_kin[6, 9] >= 0.85

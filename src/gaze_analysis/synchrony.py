@@ -151,15 +151,53 @@ def _torso_centroid(pose_df: pd.DataFrame, track_id: int) -> pd.DataFrame:
     mid_hip_y = 0.5 * (y[:, 2] + y[:, 3])
 
     has_offset = False
-    off_x = 0.0
-    off_y = 0.0
-    if int(all4_50.sum()) >= TORSO_OFFSET_MIN_FRAMES:
-        off_x = float(np.median(mid_hip_x[all4_50] - mid_sho_x[all4_50]))
-        off_y = float(np.median(mid_hip_y[all4_50] - mid_sho_y[all4_50]))
-        has_offset = True
-    elif bool(all4_30_obs.any()):
-        off_x = float(np.median(mid_hip_x[all4_30_obs] - mid_sho_x[all4_30_obs]))
-        off_y = float(np.median(mid_hip_y[all4_30_obs] - mid_sho_y[all4_30_obs]))
+    off_x_arr = np.zeros(len(frames), dtype=float)
+    off_y_arr = np.zeros(len(frames), dtype=float)
+    ref_mask = (
+        all4_50
+        if int(all4_50.sum()) >= TORSO_OFFSET_MIN_FRAMES
+        else (
+            all4_30_obs
+            if bool(all4_30_obs.any())
+            else np.zeros(len(frames), dtype=bool)
+        )
+    )
+    if bool(ref_mask.any()):
+        ref_ts = ts_arr[ref_mask]
+        ref_dx = mid_hip_x[ref_mask] - mid_sho_x[ref_mask]
+        ref_dy = mid_hip_y[ref_mask] - mid_sho_y[ref_mask]
+        glob_x = float(np.median(ref_dx))
+        glob_y = float(np.median(ref_dy))
+        # Locally interpolate torso offset between bracketing 4-joint frames so
+        # crouched/leaning/cropped hip dropouts inherit the local posture offset
+        # instead of an upright global median, smoothly decaying to the global
+        # median only across gaps > 2 s (tau = 5 s).
+        valid_ts = np.isfinite(ts_arr) & np.all(np.isfinite(ref_ts))
+        if ref_ts.size >= 2 and bool(valid_ts.all()):
+            order = np.argsort(ref_ts, kind="mergesort")
+            sorted_ts = ref_ts[order]
+            sorted_dx = ref_dx[order]
+            sorted_dy = ref_dy[order]
+            local_x = np.interp(ts_arr, sorted_ts, sorted_dx)
+            local_y = np.interp(ts_arr, sorted_ts, sorted_dy)
+            pos = np.searchsorted(sorted_ts, ts_arr, side="left")
+            d_right = np.where(
+                pos < sorted_ts.size,
+                np.abs(sorted_ts[np.minimum(pos, sorted_ts.size - 1)] - ts_arr),
+                np.inf,
+            )
+            d_left = np.where(
+                pos > 0,
+                np.abs(ts_arr - sorted_ts[np.maximum(pos - 1, 0)]),
+                np.inf,
+            )
+            d_near = np.minimum(d_left, d_right)
+            alpha = np.exp(-np.maximum(0.0, d_near - 2.0) / 5.0)
+            off_x_arr = alpha * local_x + (1.0 - alpha) * glob_x
+            off_y_arr = alpha * local_y + (1.0 - alpha) * glob_y
+        else:
+            off_x_arr[:] = glob_x
+            off_y_arr[:] = glob_y
         has_offset = True
 
     n_frames = len(frames)
@@ -180,29 +218,29 @@ def _torso_centroid(pose_df: pd.DataFrame, track_id: int) -> pd.DataFrame:
     # 2. Both shoulders pass, one or both hips fail: mid_shoulder + 0.5 * offset.
     sho_only = sho_pass & (~hip_pass)
     if has_offset and sho_only.any():
-        cx[sho_only] = mid_sho_x[sho_only] + 0.5 * off_x
-        cy[sho_only] = mid_sho_y[sho_only] + 0.5 * off_y
+        cx[sho_only] = mid_sho_x[sho_only] + 0.5 * off_x_arr[sho_only]
+        cy[sho_only] = mid_sho_y[sho_only] + 0.5 * off_y_arr[sho_only]
 
     # 3. Both hips pass, one or both shoulders fail: mid_hip - 0.5 * offset.
     hip_only = (~sho_pass) & hip_pass
     if has_offset and hip_only.any():
-        cx[hip_only] = mid_hip_x[hip_only] - 0.5 * off_x
-        cy[hip_only] = mid_hip_y[hip_only] - 0.5 * off_y
+        cx[hip_only] = mid_hip_x[hip_only] - 0.5 * off_x_arr[hip_only]
+        cy[hip_only] = mid_hip_y[hip_only] - 0.5 * off_y_arr[hip_only]
 
     # 4. Single shoulder (no hips) or single hip (no shoulders) when offset known.
     one_sho_only = (n_sho == 1) & (n_hip == 0)
     if has_offset and one_sho_only.any():
         sx = np.where(pass30[one_sho_only, 0], x[one_sho_only, 0], x[one_sho_only, 1])
         sy = np.where(pass30[one_sho_only, 0], y[one_sho_only, 0], y[one_sho_only, 1])
-        cx[one_sho_only] = sx + 0.5 * off_x
-        cy[one_sho_only] = sy + 0.5 * off_y
+        cx[one_sho_only] = sx + 0.5 * off_x_arr[one_sho_only]
+        cy[one_sho_only] = sy + 0.5 * off_y_arr[one_sho_only]
 
     one_hip_only = (n_sho == 0) & (n_hip == 1)
     if has_offset and one_hip_only.any():
         hx = np.where(pass30[one_hip_only, 2], x[one_hip_only, 2], x[one_hip_only, 3])
         hy = np.where(pass30[one_hip_only, 2], y[one_hip_only, 2], y[one_hip_only, 3])
-        cx[one_hip_only] = hx - 0.5 * off_x
-        cy[one_hip_only] = hy - 0.5 * off_y
+        cx[one_hip_only] = hx - 0.5 * off_x_arr[one_hip_only]
+        cy[one_hip_only] = hy - 0.5 * off_y_arr[one_hip_only]
 
     # 5. Fallback for remaining frames with passing torso joints (e.g. 1 shoulder
     #    + 1 hip side profile, or no 4-joint reference frames available).
