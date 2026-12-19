@@ -75,6 +75,123 @@ def _block_color(block: SessionBlock) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _box_center(box: Any) -> Optional[tuple[float, float]]:
+    """Return ``(cx, cy)`` for a valid 4-tuple pixel box, or None."""
+    if box is None or (isinstance(box, float) and np.isnan(box)):
+        return None
+    x1, y1, x2, y2 = (float(v) for v in box)
+    if not (
+        np.isfinite(x1) and np.isfinite(y1) and np.isfinite(x2) and np.isfinite(y2)
+    ):
+        return None
+    return (0.5 * (x1 + x2), 0.5 * (y1 + y2))
+
+
+def _attach_depth_columns(
+    frames: pd.DataFrame,
+    depth_maps_by_frame: Dict[int, np.ndarray],
+    *,
+    patch_radius_px: int = 4,
+) -> pd.DataFrame:
+    """Attach metric depth columns ``p_gaze_z_m``, ``c_gaze_z_m``, ``p_z_m``, ``c_z_m``."""
+    from gaze_analysis.depth_metric import sample_depth_patch
+
+    if frames.empty or not depth_maps_by_frame:
+        return frames
+
+    out = frames.copy()
+    n = len(out)
+    p_gaze_z = np.full(n, np.nan, dtype=np.float64)
+    c_gaze_z = np.full(n, np.nan, dtype=np.float64)
+    p_z = np.full(n, np.nan, dtype=np.float64)
+    c_z = np.full(n, np.nan, dtype=np.float64)
+
+    for i, row in enumerate(out.itertuples(index=False)):
+        dmap = depth_maps_by_frame.get(int(row.frame_idx))
+        if dmap is None:
+            continue
+        p_gaze_z[i] = sample_depth_patch(
+            dmap, float(row.p_gx), float(row.p_gy), radius_px=patch_radius_px
+        )
+        c_gaze_z[i] = sample_depth_patch(
+            dmap, float(row.c_gx), float(row.c_gy), radius_px=patch_radius_px
+        )
+        p_pt = _box_center(row.p_head) or _box_center(row.p_body)
+        if p_pt is not None:
+            p_z[i] = sample_depth_patch(
+                dmap, p_pt[0], p_pt[1], radius_px=patch_radius_px
+            )
+        c_pt = _box_center(row.c_head) or _box_center(row.c_body)
+        if c_pt is not None:
+            c_z[i] = sample_depth_patch(
+                dmap, c_pt[0], c_pt[1], radius_px=patch_radius_px
+            )
+
+    out["p_gaze_z_m"] = p_gaze_z
+    out["c_gaze_z_m"] = c_gaze_z
+    out["p_z_m"] = p_z
+    out["c_z_m"] = c_z
+    return out
+
+
+def _predict_depth_maps_for_frames(
+    camera_dir: Path,
+    frame_indices: List[int],
+    *,
+    depth_model: Optional[str | Path] = None,
+    device: str = "auto",
+    batch_size: int = 16,
+) -> Dict[int, np.ndarray]:
+    """Lazily load DA3METRIC-LARGE and predict metric depth maps for ``frame_indices``."""
+    if not frame_indices:
+        return {}
+    frames_dir = Path(camera_dir) / "frames"
+    index_csv = frames_dir / "frame_index.csv"
+    if not index_csv.exists():
+        raise FileNotFoundError(
+            f"--depth-gate requested but frame index is missing: {index_csv}"
+        )
+
+    import cv2
+
+    from gaze_analysis.depth_metric import (
+        DEFAULT_DA3_MODEL,
+        load_da3_metric_large,
+        predict_metric_depth_batch,
+    )
+    from video_inference.device import resolve_device
+
+    idx_df = pd.read_csv(index_csv)
+    name_by_idx = dict(zip(idx_df["frame_idx"].astype(int), idx_df["image_name"]))
+    ordered_fidxs: List[int] = []
+    images: List[np.ndarray] = []
+    for fidx in sorted(set(int(f) for f in frame_indices)):
+        img_name = name_by_idx.get(fidx)
+        if not img_name:
+            continue
+        img = cv2.imread(str(frames_dir / str(img_name)))
+        if img is None:
+            continue
+        ordered_fidxs.append(fidx)
+        images.append(img)
+
+    if not images:
+        return {}
+
+    resolved = resolve_device(device)
+    if resolved == "cuda":
+        resolved = "cuda:0"
+    weights_path = DEFAULT_DA3_MODEL if depth_model is None else depth_model
+    model = load_da3_metric_large(weights_path, device=resolved)
+    depth_maps = predict_metric_depth_batch(
+        model,
+        images,
+        batch_size=batch_size,
+        device=resolved,
+    )
+    return dict(zip(ordered_fidxs, depth_maps))
+
+
 def compute_per_block_gaze_metrics(
     gaze_df: pd.DataFrame,
     pose_df: pd.DataFrame,
@@ -86,6 +203,13 @@ def compute_per_block_gaze_metrics(
     child_id: int = 1,
     image_width: int = 854,
     image_height: int = 480,
+    *,
+    depth_gate: bool = False,
+    depth_model: Optional[str | Path] = None,
+    delta_z_m: float = 0.20,
+    camera_dir: Optional[Path] = None,
+    depth_maps_by_frame: Optional[Dict[int, np.ndarray]] = None,
+    device: str = "auto",
 ) -> Dict[str, Any]:
     """Compute gaze categories and convergence per block.
 
@@ -100,6 +224,16 @@ def compute_per_block_gaze_metrics(
         child_id: Child track ID.
         image_width: Frame width in pixels.
         image_height: Frame height in pixels.
+        depth_gate: Opt-in 3D metric depth gating of partner-looking gaze hits.
+        depth_model: Optional local path to DA3METRIC-LARGE weights.
+        delta_z_m: Maximum ``|Z_gaze - Z_partner|`` in meters when
+            ``depth_gate=True`` (default ``0.20``).
+        camera_dir: Camera directory containing ``frames/`` (used to lazily run
+            DA3METRIC-LARGE when ``depth_gate=True`` and ``depth_maps_by_frame``
+            is not supplied).
+        depth_maps_by_frame: Optional precomputed ``{frame_idx: depth_map}``
+            dict (pure-CPU path for tests or cached depth).
+        device: Torch device string when lazily loading DA3METRIC-LARGE.
 
     Returns:
         Dict with keys: categories_df, convergence_df, block_stats.
@@ -110,6 +244,23 @@ def compute_per_block_gaze_metrics(
 
     # Extract head bboxes once for all frames
     head_bboxes_df = extract_head_bboxes(pose_df, tracks_df, image_width, image_height)
+
+    resolved_depth_maps = depth_maps_by_frame
+    if depth_gate and resolved_depth_maps is None and camera_dir is not None:
+        needed_frames: set[int] = set()
+        for block in blocks:
+            blk = gaze_df[
+                (gaze_df["timestamp_s"] >= block.start_s)
+                & (gaze_df["timestamp_s"] <= block.end_s)
+            ]
+            if not blk.empty:
+                needed_frames.update(int(f) for f in blk["frame_idx"].unique())
+        resolved_depth_maps = _predict_depth_maps_for_frames(
+            Path(camera_dir),
+            sorted(needed_frames),
+            depth_model=depth_model,
+            device=device,
+        )
 
     for block in blocks:
         # Filter gaze data to block
@@ -136,7 +287,13 @@ def compute_per_block_gaze_metrics(
             parent_id,
             child_id,
         )
-        cat_df = gaze_categories(frames) if not frames.empty else pd.DataFrame()
+        if depth_gate and resolved_depth_maps and not frames.empty:
+            frames = _attach_depth_columns(frames, resolved_depth_maps)
+        cat_df = (
+            gaze_categories(frames, depth_gate=depth_gate, delta_z_m=delta_z_m)
+            if not frames.empty
+            else pd.DataFrame()
+        )
         if not cat_df.empty:
             cat_df["block"] = block.name
             all_categories.append(cat_df)
@@ -207,6 +364,9 @@ def compute_per_block_gaze_metrics(
         "convergence_df": convergence_df,
         "block_stats": block_stats,
     }
+
+
+compute_gaze_metrics = compute_per_block_gaze_metrics
 
 
 def _chance_convergence(
@@ -424,6 +584,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gaze-npz", default="gaze_heatmaps.npz", type=str)
     parser.add_argument("--pose-input", default="pose_3d_smooth.csv", type=str)
     parser.add_argument("--tracks-input", default="tracks_2d_smooth.csv", type=str)
+    parser.add_argument(
+        "--depth-gate",
+        action="store_true",
+        default=False,
+        help="Opt-in 3D metric depth gating of partner-looking gaze hits (DA3METRIC-LARGE).",
+    )
+    parser.add_argument(
+        "--depth-model",
+        default=None,
+        type=str,
+        help="Optional local path or directory for DA3METRIC-LARGE weights.",
+    )
+    parser.add_argument(
+        "--delta-z-m",
+        default=0.20,
+        type=float,
+        help="Max |Z_gaze - Z_partner| in meters when --depth-gate is enabled.",
+    )
+    parser.add_argument(
+        "--device",
+        default="auto",
+        type=str,
+        help="Device for optional DA3METRIC-LARGE inference (auto, cuda, cpu).",
+    )
     return parser
 
 
@@ -468,6 +652,11 @@ def main() -> None:
         child_id=mapping.child_track_id,
         image_width=image_width,
         image_height=image_height,
+        depth_gate=args.depth_gate,
+        depth_model=args.depth_model,
+        delta_z_m=args.delta_z_m,
+        camera_dir=camera_dir,
+        device=args.device,
     )
 
     # Save CSVs

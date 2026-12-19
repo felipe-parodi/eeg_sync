@@ -1,6 +1,23 @@
 {% extends "base.html" %}
 {% block body %}<h2>Label parent vs child — {{ job_id }}</h2><p class='muted'>Each frame shows the tracked people with colored boxes. Press the button that matches the parent's box. If neither box is the parent (for example an experimenter is visible), press Skip. You don't have to label every frame, but more labels give better results. Click a frame to open it larger in a new tab.</p>
 <p class="annotate-progress" id="annotate-progress" aria-live="polite">0 of {{ total_cards }} labeled</p>
+{%- if suspected_intrusions %}
+<aside class="notice intrusion-banner" role="note" aria-label="Possible third person notice">
+{%- if suspected_intrusions|length == 1 %}
+{%- set item = suspected_intrusions[0] %}
+{%- set cam_label = item.camera_label if item.camera_label is defined and item.camera_label else ('Video A' if item.camera_id == 'camera_a' else ('Video B' if item.camera_id == 'camera_b' else item.camera_id)) %}
+<p><strong>Heads up:</strong> a third person may appear in {{ cam_label }} around {{ item.start_mmss }}&ndash;{{ item.end_mmss }}. Please double-check your Parent/Child clicks near that time.</p>
+{%- else %}
+<p><strong>Heads up:</strong> a third person may appear during the following times. Please double-check your Parent/Child clicks near these times:</p>
+<ul>
+{%- for item in suspected_intrusions %}
+{%- set cam_label = item.camera_label if item.camera_label is defined and item.camera_label else ('Video A' if item.camera_id == 'camera_a' else ('Video B' if item.camera_id == 'camera_b' else item.camera_id)) %}
+<li>{{ cam_label }} around {{ item.start_mmss }}&ndash;{{ item.end_mmss }}</li>
+{%- endfor %}
+</ul>
+{%- endif %}
+</aside>
+{%- endif %}
 <form id='annotate-form' method='POST' action='/jobs/{{ job_id }}/annotations' data-empty-allowed='no' data-job-id="{{ job_id }}" data-csrf-token="{{ csrf_token }}">
 {%- for camera in cameras -%}
 <section class="camera-anchors"><h3>{{ camera.label }}</h3><div class="anchor-grid">
