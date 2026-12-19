@@ -18,6 +18,7 @@ import argparse
 import html
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -415,11 +416,90 @@ def _mark_legacy(table: pd.DataFrame) -> pd.DataFrame:
     return table
 
 
-def build_all_sessions_task_table(output_root: Path) -> pd.DataFrame:
+_PARTICIPANT_VERSION_RE = re.compile(
+    r"^(?P<base>.+?)(?:[_\-]?v(?P<ver>\d+))$", re.IGNORECASE
+)
+
+
+def _parse_participant_version(session_id: str) -> tuple[str, int]:
+    """Split ``session_id`` into ``(normalized_participant_base, version_num)``.
+
+    Examples:
+        ``"1011v3"`` -> ``("1011", 3)``
+        ``"1020_v4"`` -> ``("1020", 4)``
+        ``"P001c"`` -> ``("p001c", 0)``
+    """
+    text = str(session_id).strip()
+    match = _PARTICIPANT_VERSION_RE.match(text)
+    if match:
+        return match.group("base").lower(), int(match.group("ver"))
+    return text.lower(), 0
+
+
+def _metrics_version_rank(values: pd.Series) -> tuple[int, str]:
+    """Rank a session's metrics_version (modern stamped > unstamped/legacy)."""
+    if values.empty:
+        return (0, "")
+    clean = [
+        str(v)
+        for v in values.dropna().tolist()
+        if str(v) not in {LEGACY_METRICS_VERSION, UNSTAMPED_METRICS_VERSION, ""}
+    ]
+    if not clean:
+        return (0, "")
+    return (1, max(clean))
+
+
+def deduplicate_latest_participant_sessions(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep only the latest revision per participant in a study-wide table.
+
+    Identifies superseded runs such as ``1011v3`` vs ``1011v4`` (or
+    ``1020v3`` vs ``1020_v4``) by parsing an optional ``[_-]v<N>`` suffix,
+    selecting the highest numeric revision for each participant (breaking ties
+    by modern ``metrics_version``, then deterministically by ``session_id``).
+    Unversioned sessions (e.g. ``P001c``) are kept untouched.
+
+    Args:
+        df: Study-wide metrics DataFrame containing a ``session_id`` column.
+
+    Returns:
+        Filtered DataFrame containing only rows from each participant's latest
+        session revision, preserving row order and columns.
+    """
+    if df.empty or "session_id" not in df.columns:
+        return df.copy()
+
+    has_mv = "metrics_version" in df.columns
+    best_by_participant: dict[str, tuple[tuple[int, tuple[int, str], str], str]] = {}
+    for sid in df["session_id"].astype(str).unique():
+        participant, version = _parse_participant_version(sid)
+        mv_rank = (
+            _metrics_version_rank(
+                df.loc[df["session_id"].astype(str) == sid, "metrics_version"]
+            )
+            if has_mv
+            else (0, "")
+        )
+        rank = (version, mv_rank, sid)
+        prev = best_by_participant.get(participant)
+        if prev is None or rank > prev[0]:
+            best_by_participant[participant] = (rank, sid)
+
+    keep_sessions = {sid for _, sid in best_by_participant.values()}
+    mask = df["session_id"].astype(str).isin(keep_sessions)
+    return df.loc[mask].reset_index(drop=True)
+
+
+def build_all_sessions_task_table(
+    output_root: Path, *, latest_only: bool = False
+) -> pd.DataFrame:
     """Stack every session's ``task_metrics.csv`` under ``output_root``.
 
     Args:
         output_root: Directory holding one folder per session.
+        latest_only: When True, drop superseded participant revisions (e.g.
+            keep ``1011v4`` over ``1011v3``) via
+            :func:`deduplicate_latest_participant_sessions`.
 
     Returns:
         Combined task table (empty if no session has one yet).
@@ -433,15 +513,23 @@ def build_all_sessions_task_table(output_root: Path) -> pd.DataFrame:
             tables.append(df)
     if not tables:
         return pd.DataFrame(columns=TASK_LEAD_COLUMNS)
-    return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    combined = _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    if latest_only:
+        combined = deduplicate_latest_participant_sessions(combined)
+    return combined
 
 
-def build_all_sessions_table(output_root: Path) -> pd.DataFrame:
+def build_all_sessions_table(
+    output_root: Path, *, latest_only: bool = False
+) -> pd.DataFrame:
     """Stack every session's ``session_metrics.csv`` under ``output_root``.
 
     Args:
         output_root: Directory holding one folder per session. Folders whose
             name starts with ``_`` (such as ``_archive``) are skipped.
+        latest_only: When True, drop superseded participant revisions (e.g.
+            keep ``1011v4`` over ``1011v3``) via
+            :func:`deduplicate_latest_participant_sessions`.
 
     Returns:
         Combined table (empty if no session has metrics yet).
@@ -457,7 +545,10 @@ def build_all_sessions_table(output_root: Path) -> pd.DataFrame:
             tables.append(df)
     if not tables:
         return pd.DataFrame(columns=LEAD_COLUMNS)
-    return _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    combined = _mark_legacy(pd.concat(tables, ignore_index=True, sort=False))
+    if latest_only:
+        combined = deduplicate_latest_participant_sessions(combined)
+    return combined
 
 
 def _fmt_time(seconds: Any) -> str:
@@ -636,6 +727,7 @@ GAZE_COLUMNS = [
     ("gaze_joint_attention_pct", "Joint attention"),
     ("gaze_parent_watching_pct", "Parent watching child"),
     ("gaze_child_watching_pct", "Child watching parent"),
+    ("gaze_both_watching_pct", "Both watching"),
     ("gaze_unknown_pct", "Gaze unknown"),
 ]
 
@@ -1012,13 +1104,13 @@ def atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
 
 
 def write_all_sessions_tables(
-    output_root: Path,
+    output_root: Path, *, latest_only: bool = False
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Rebuild ``all_sessions_metrics.csv`` and ``all_sessions_task_metrics.csv`` atomically."""
     output_root = Path(output_root)
-    table = build_all_sessions_table(output_root)
+    table = build_all_sessions_table(output_root, latest_only=latest_only)
     atomic_write_csv(table, output_root / ALL_SESSIONS_CSV)
-    tasks = build_all_sessions_task_table(output_root)
+    tasks = build_all_sessions_task_table(output_root, latest_only=latest_only)
     atomic_write_csv(tasks, output_root / ALL_SESSIONS_TASK_CSV)
     return table, tasks
 
@@ -1039,13 +1131,21 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help=f"Also rebuild <root>/{ALL_SESSIONS_CSV} from every session.",
     )
+    parser.add_argument(
+        "--latest-only",
+        action="store_true",
+        default=False,
+        help="Keep only the latest participant revision (e.g. v4 over v3) in study tables.",
+    )
     args = parser.parse_args(argv)
     rows = write_session_outputs(
         args.session_dir, session_config_path=args.session_config
     )
     print(f"[session-report] {len(rows)} camera/block rows -> {args.session_dir}")
     if args.all_sessions_root is not None:
-        table, tasks = write_all_sessions_tables(args.all_sessions_root)
+        table, tasks = write_all_sessions_tables(
+            args.all_sessions_root, latest_only=args.latest_only
+        )
         out = args.all_sessions_root / ALL_SESSIONS_CSV
         tasks_out = args.all_sessions_root / ALL_SESSIONS_TASK_CSV
         print(f"[session-report] {len(table)} rows across sessions -> {out}")

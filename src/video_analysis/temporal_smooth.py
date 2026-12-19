@@ -151,21 +151,65 @@ def smooth_pose_3d(
     return result[pose_df.columns.tolist()]
 
 
+def _bbox_jump_breaks(
+    group: pd.DataFrame,
+    timestamps: np.ndarray,
+    max_gap: float,
+    max_jump_frac: float,
+) -> np.ndarray:
+    """Return boolean break mask of length ``len(group) - 1`` between consecutive rows.
+
+    A break resets bidirectional EMA on time gaps (``dt > max_gap``) or sudden
+    bounding-box center/size jumps exceeding ``max_jump_frac * max(w, h)``,
+    preventing smoothed bboxes from lagging behind raw high-confidence keypoints.
+    """
+    n = len(group)
+    if n < 2:
+        return np.zeros(0, dtype=bool)
+    breaks = np.zeros(n - 1, dtype=bool)
+    if max_gap > 0:
+        dt = np.abs(np.diff(timestamps))
+        breaks |= dt > max_gap + 1e-9
+    if max_jump_frac > 0:
+        x1 = group["bbox_x1"].to_numpy(dtype=float)
+        y1 = group["bbox_y1"].to_numpy(dtype=float)
+        x2 = group["bbox_x2"].to_numpy(dtype=float)
+        y2 = group["bbox_y2"].to_numpy(dtype=float)
+        w = np.maximum(x2 - x1, 0.0)
+        h = np.maximum(y2 - y1, 0.0)
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        ref_scale = np.maximum(
+            np.minimum(np.maximum(w[:-1], h[:-1]), np.maximum(w[1:], h[1:])),
+            1.0,
+        )
+        center_jump = np.hypot(np.diff(cx), np.diff(cy))
+        size_jump = np.maximum(np.abs(np.diff(w)), np.abs(np.diff(h)))
+        thresh = max_jump_frac * ref_scale
+        breaks |= (center_jump > thresh) | (size_jump > thresh)
+    return breaks
+
+
 def smooth_tracks_2d(
     tracks_df: pd.DataFrame,
     tau: float = 0.15,
-    max_gap: float = 2.0,
+    max_gap: float = 1.0,
+    max_jump_frac: float = 0.25,
 ) -> pd.DataFrame:
     """Apply per-track time-aware EMA smoothing to bounding box position columns.
 
     Smooths bbox_x1, bbox_y1, bbox_x2, bbox_y2 independently for each
     track_id group. Does NOT smooth track_confidence. Resets EMA state
-    when consecutive observations are separated by more than max_gap seconds.
+    when consecutive observations are separated by more than ``max_gap``
+    seconds or when the box center or dimensions jump by more than
+    ``max_jump_frac * max(w, h)``.
 
     Args:
         tracks_df: DataFrame with tracks_2d schema columns.
         tau: EMA time constant in seconds. Smaller = more responsive.
         max_gap: Reset EMA when timestamp gap exceeds this (seconds).
+        max_jump_frac: Reset EMA when bbox center or size jump exceeds this
+            fraction of ``max(w, h)``. Set <= 0 to disable jump gating.
 
     Returns:
         Smoothed DataFrame with identical columns and row count.
@@ -177,12 +221,23 @@ def smooth_tracks_2d(
     for _, group in tracks_df.groupby("track_id", sort=False):
         group = group.copy()
         group = group.sort_values("timestamp_s").reset_index(drop=True)
-        if len(group) > 1:
-            ts = group["timestamp_s"].values.astype(float)
+        n = len(group)
+        if n > 1:
+            ts = group["timestamp_s"].to_numpy(dtype=float)
+            breaks = _bbox_jump_breaks(group, ts, max_gap, max_jump_frac)
+            cut_points = [0, *(np.flatnonzero(breaks) + 1).tolist(), n]
             for col in TRACK_POSITION_COLUMNS:
-                group[col] = _apply_ema(
-                    group[col].values.astype(float), tau, ts, max_gap
-                )
+                vals = group[col].to_numpy(dtype=float, copy=True)
+                out = vals.copy()
+                for seg_start, seg_end in zip(cut_points[:-1], cut_points[1:]):
+                    if seg_end - seg_start > 1:
+                        out[seg_start:seg_end] = _apply_ema(
+                            vals[seg_start:seg_end],
+                            tau,
+                            ts[seg_start:seg_end],
+                            max_gap=0.0,
+                        )
+                group[col] = out
         groups.append(group)
 
     result = pd.concat(groups, ignore_index=True)
@@ -229,22 +284,27 @@ def infill_low_confidence_keypoints(
     pose_df: pd.DataFrame,
     conf_threshold: float = 0.3,
     max_infill_run: int = 3,
+    max_infill_gap_s: float | None = None,
 ) -> pd.DataFrame:
     """Replace low-confidence keypoint positions with interpolated neighbors.
 
     For each (track_id, keypoint_name) time series, rows where
     keypoint_confidence < conf_threshold have their x_m, y_m, z_m replaced
-    by linear interpolation from the nearest high-confidence observations.
-    Only runs of consecutive low-confidence frames that are <= max_infill_run
-    long are infilled; longer runs are left unchanged (their positions are
-    too unreliable to interpolate). If no high-confidence neighbors exist,
-    values are left unchanged.
+    by linear interior interpolation (``limit_area="inside"``) between
+    bracketing high-confidence observations, plus at most a 1-frame adjacent
+    edge hold (rejecting multi-frame leading/trailing edge extrapolation that
+    drags joints across motion). Runs longer than ``max_infill_run`` or
+    exceeding ``max_infill_gap_s`` in elapsed time are left unchanged. If no
+    high-confidence neighbors exist, values are left unchanged.
 
     Args:
         pose_df: DataFrame with pose_3d schema columns.
         conf_threshold: Confidence below which keypoints are replaced.
         max_infill_run: Maximum consecutive low-confidence frames to infill.
             Runs longer than this are left as-is.
+        max_infill_gap_s: Optional maximum elapsed gap (in seconds) allowed
+            for an infilled run or edge hold. When supplied, stretches also
+            split on any timestamp jump exceeding ``max_infill_gap_s``.
 
     Returns:
         DataFrame with infilled positions and capped confidence.
@@ -257,6 +317,12 @@ def infill_low_confidence_keypoints(
     out_columns = list(pose_df.columns)
     if "interpolated" not in out_columns:
         out_columns.append("interpolated")
+
+    if max_infill_run <= 0 or (max_infill_gap_s is not None and max_infill_gap_s <= 0):
+        unchanged = pose_df.copy()
+        if "interpolated" not in unchanged.columns:
+            unchanged["interpolated"] = False
+        return unchanged[out_columns]
 
     groups: List[pd.DataFrame] = []
     for _, group in pose_df.groupby(["track_id", "keypoint_name"], sort=False):
@@ -271,35 +337,85 @@ def infill_low_confidence_keypoints(
         times = group["timestamp_s"].to_numpy(dtype=float)
         diffs = np.diff(times)
         step = float(np.median(diffs[diffs > 0])) if (diffs > 0).any() else 0.0
+        gap_breaks = (
+            diffs > 1.5 * step if step > 0 else np.zeros(len(diffs), dtype=bool)
+        )
+        if max_infill_gap_s is not None:
+            gap_breaks = gap_breaks | (diffs > max_infill_gap_s + 1e-6)
         stretch = (
-            np.concatenate([[0], np.cumsum(diffs > 1.5 * step)])
-            if step
-            else (np.zeros(len(group), dtype=int))
+            np.concatenate([[0], np.cumsum(gap_breaks)])
+            if len(diffs) > 0
+            else np.zeros(len(group), dtype=int)
         )
         for stretch_id in np.unique(stretch):
             rows = np.flatnonzero(stretch == stretch_id)
             part = group.iloc[rows]
+            part_times = times[rows]
+            n_part = len(rows)
             low_mask = (part["keypoint_confidence"] < conf_threshold).to_numpy()
             high_mask = ~low_mask
-            # Only infill short runs of low-confidence frames.
-            infill_mask = _short_run_mask(low_mask, max_infill_run)
-            if not (infill_mask.any() and high_mask.any()):
+            if not (low_mask.any() and high_mask.any()):
                 continue
+
+            interior_mask = np.zeros(n_part, dtype=bool)
+            edge_holds: List[tuple[int, int]] = []  # (target_pos, source_pos)
+            i = 0
+            while i < n_part:
+                if not low_mask[i]:
+                    i += 1
+                    continue
+                start = i
+                while i < n_part and low_mask[i]:
+                    i += 1
+                end = i
+                run_len = end - start
+                if run_len > max_infill_run:
+                    continue
+                if start > 0 and end < n_part:
+                    # Interior run flanked by high-confidence neighbors on both sides.
+                    if max_infill_gap_s is not None:
+                        missing_span = (
+                            float(part_times[end] - part_times[start - 1]) - step
+                            if step > 0
+                            else float(part_times[end] - part_times[start - 1])
+                        )
+                        if missing_span > max_infill_gap_s + 1e-6:
+                            continue
+                    interior_mask[start:end] = True
+                elif run_len == 1 and n_part > 1:
+                    # Allow at most a 1-frame adjacent edge hold; reject all
+                    # multi-frame leading/trailing edge extrapolation.
+                    src = 1 if start == 0 else n_part - 2
+                    dt = abs(float(part_times[start] - part_times[src]))
+                    if max_infill_gap_s is None or dt <= max_infill_gap_s + 1e-6:
+                        edge_holds.append((start, src))
+
+            filled_mask = interior_mask.copy()
+            for tgt, _ in edge_holds:
+                filled_mask[tgt] = True
+            if not filled_mask.any():
+                continue
+
             index = group.index[rows]
             for col in POSE_POSITION_COLUMNS:
-                series = pd.Series(part[col].to_numpy(dtype=float), index=times[rows])
-                series[infill_mask] = np.nan
-                series = series.interpolate(method="index", limit_direction="both")
-                group.loc[index, col] = series.to_numpy()
+                raw_vals = part[col].to_numpy(dtype=float, copy=True)
+                if interior_mask.any():
+                    series = pd.Series(raw_vals, index=part_times)
+                    series[interior_mask] = np.nan
+                    series = series.interpolate(method="index", limit_area="inside")
+                    raw_vals = series.to_numpy(dtype=float, copy=True)
+                for tgt, src in edge_holds:
+                    raw_vals[tgt] = raw_vals[src]
+                group.loc[index, col] = raw_vals
             # Cap infilled confidence strictly below conf_threshold so
             # downstream conf_gate smoothing (defaulting to the same threshold)
             # still smooths infilled joints rather than passing them through raw.
             capped_conf = max(0.0, conf_threshold - 1e-3)
-            group.loc[index[infill_mask], "keypoint_confidence"] = min(
+            group.loc[index[filled_mask], "keypoint_confidence"] = min(
                 capped_conf,
                 float(part.loc[high_mask, "keypoint_confidence"].min()),
             )
-            group.loc[index[infill_mask], "interpolated"] = True
+            group.loc[index[filled_mask], "interpolated"] = True
 
         groups.append(group)
 
@@ -343,7 +459,10 @@ def smooth_camera_outputs(config: SmoothingConfig) -> Dict[str, object]:
 
     # Infill low-confidence keypoints first, then smooth.
     pose_df = infill_low_confidence_keypoints(
-        pose_df, config.conf_threshold, max_infill_run
+        pose_df,
+        config.conf_threshold,
+        max_infill_run,
+        max_infill_gap_s=config.max_infill_gap_s,
     )
     pose_smooth = smooth_pose_3d(pose_df, config.tau, conf_gate=config.conf_gate)
     tracks_smooth = smooth_tracks_2d(tracks_df, config.tau)

@@ -58,6 +58,9 @@ class SessionConfig:
             before extra-person exclusions were cut out (optional).
         extra_person_windows_by_camera: Per-camera time windows excluded
             because an extra person was visible (optional).
+        frame_sizes_by_camera: Optional per-camera ``[width, height]`` frame
+            dimensions in pixels, taking precedence over ``image_width`` /
+            ``image_height`` for cameras that differ in resolution.
     """
 
     session_id: str
@@ -74,6 +77,27 @@ class SessionConfig:
     extra_person_windows_by_camera: Dict[str, List[ExclusionWindow]] = field(
         default_factory=dict
     )
+    frame_sizes_by_camera: Dict[str, List[int]] = field(default_factory=dict)
+
+    def frame_size_for_camera(self, camera_id: str) -> Tuple[int, int]:
+        """Return ``(width, height)`` in pixels for one camera.
+
+        Uses ``frame_sizes_by_camera[camera_id]`` when present and valid,
+        falling back to ``(self.image_width, self.image_height)`` for legacy
+        configs written before per-camera frame sizes were stored.
+
+        Args:
+            camera_id: Camera identifier (e.g. ``"camera_b"``).
+
+        Returns:
+            ``(width, height)`` in pixels.
+        """
+        size = self.frame_sizes_by_camera.get(camera_id)
+        if size is not None and len(size) == 2:
+            width, height = int(size[0]), int(size[1])
+            if width > 0 and height > 0:
+                return (width, height)
+        return (self.image_width, self.image_height)
 
     def blocks_for_camera(self, camera_id: str) -> List[SessionBlock]:
         """Return the analysis blocks on one camera's clock.
@@ -194,6 +218,17 @@ def _validate_raw(data: Dict[str, Any]) -> None:
                     f"start_s ({window['start_s']}) must be <= end_s ({window['end_s']})"
                 )
 
+    for camera_id, size in (data.get("frame_sizes_by_camera") or {}).items():
+        if not isinstance(size, (list, tuple)) or len(size) != 2:
+            raise ValueError(
+                f"frame_sizes_by_camera['{camera_id}'] must be [width, height]"
+            )
+        w, h = int(size[0]), int(size[1])
+        if w <= 0 or h <= 0:
+            raise ValueError(
+                f"frame_sizes_by_camera['{camera_id}'] dimensions must be positive: {size}"
+            )
+
 
 def load_session_config(path: Path | str) -> SessionConfig:
     """Load and validate a session config from a JSON file.
@@ -260,6 +295,10 @@ def load_session_config(path: Path | str) -> SessionConfig:
             data.get("extra_person_windows_by_camera") or {}
         ).items()
     }
+    frame_sizes_by_camera = {
+        camera_id: [int(size[0]), int(size[1])]
+        for camera_id, size in (data.get("frame_sizes_by_camera") or {}).items()
+    }
 
     return SessionConfig(
         session_id=data["session_id"],
@@ -272,6 +311,7 @@ def load_session_config(path: Path | str) -> SessionConfig:
         session_blocks_by_camera=session_blocks_by_camera,
         input_blocks_by_camera=input_blocks_by_camera,
         extra_person_windows_by_camera=extra_person_windows_by_camera,
+        frame_sizes_by_camera=frame_sizes_by_camera,
     )
 
 
