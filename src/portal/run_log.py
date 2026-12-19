@@ -201,6 +201,7 @@ def _build_record(config: Any, state: str, error: BaseException | None) -> dict:
     meta = _read_json(job_dir / "submission_metadata.json")
     timings = _read_timings(job_dir)
     from video_analysis.session_report import METRICS_VERSION
+    from video_inference.visibility import VISIBILITY_VERSION
 
     record: dict[str, Any] = {
         "record_version": RECORD_VERSION,
@@ -213,6 +214,7 @@ def _build_record(config: Any, state: str, error: BaseException | None) -> dict:
         "code": {
             "git_commit": _git_commit(),
             "metrics_version": METRICS_VERSION,
+            "visibility_version": VISIBILITY_VERSION,
             "pose_model": Path(str(config.model_path)).name,
             "gaze_model": config.gaze_model if config.include_gaze else None,
             "frame_rate": config.frame_rate,

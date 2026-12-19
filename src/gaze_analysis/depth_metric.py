@@ -10,8 +10,9 @@ Loads ``depth-anything/DA3METRIC-LARGE`` 1:1 into native
 
 from __future__ import annotations
 
+import argparse
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -479,6 +480,7 @@ def save_depth_cache(
     depth_maps_by_frame: dict[int, np.ndarray],
     *,
     max_width: int | None = DEFAULT_DEPTH_CACHE_MAX_WIDTH,
+    orig_size: tuple[int, int] | None = None,
 ) -> Path:
     """Save per-frame metric depth maps as a compact ``float16`` ``.npz`` cache.
 
@@ -487,6 +489,8 @@ def save_depth_cache(
         depth_maps_by_frame: Mapping ``{frame_idx: (H, W) depth_map_m}``.
         max_width: Optional maximum width for downsampling before ``float16``
             storage (preserves aspect ratio; ``None`` keeps native resolution).
+        orig_size: Optional ``(orig_w, orig_h)`` source frame size to record
+            when ``depth_maps_by_frame`` was already downsampled prior to saving.
 
     Returns:
         Written cache path.
@@ -498,20 +502,31 @@ def save_depth_cache(
             out_path,
             frame_idx=np.zeros(0, dtype=np.int32),
             depth_maps=np.zeros((0, 0, 0), dtype=np.float16),
-            orig_size=np.zeros(2, dtype=np.int32),
+            orig_size=np.asarray(
+                (
+                    [int(orig_size[0]), int(orig_size[1])]
+                    if orig_size is not None
+                    else [0, 0]
+                ),
+                dtype=np.int32,
+            ),
         )
         return out_path
 
     ordered = sorted(int(f) for f in depth_maps_by_frame.keys())
     first = np.asarray(depth_maps_by_frame[ordered[0]], dtype=np.float32)
-    orig_h, orig_w = int(first.shape[0]), int(first.shape[1])
+    map_h, map_w = int(first.shape[0]), int(first.shape[1])
+    if orig_size is not None and int(orig_size[0]) > 0 and int(orig_size[1]) > 0:
+        orig_w, orig_h = int(orig_size[0]), int(orig_size[1])
+    else:
+        orig_w, orig_h = map_w, map_h
 
-    target_w, target_h = orig_w, orig_h
-    if max_width is not None and orig_w > int(max_width) > 0:
+    target_w, target_h = map_w, map_h
+    if max_width is not None and map_w > int(max_width) > 0:
         target_w = int(max_width)
-        target_h = max(1, int(round(orig_h * (target_w / float(orig_w)))))
+        target_h = max(1, int(round(map_h * (target_w / float(map_w)))))
 
-    if (target_w, target_h) != (orig_w, orig_h):
+    if (target_w, target_h) != (map_w, map_h):
         import cv2
 
         stacked = np.stack(
@@ -1000,3 +1015,219 @@ def predict_metric_depth_batch(
                     ).astype(np.float32)
             depth_maps.append(z_map)
     return depth_maps
+
+
+# ---------------------------------------------------------------------------
+# CLI: python -m gaze_analysis.depth_metric (shared DA3 depth cache pre-pass)
+# ---------------------------------------------------------------------------
+
+
+def _list_indexed_frames(frames_dir: Path) -> list[tuple[int, Path]]:
+    """Return sorted ``(frame_idx, image_path)`` pairs from ``frames_dir``."""
+    frames_dir = Path(frames_dir)
+    if not frames_dir.is_dir():
+        return []
+    index_csv = frames_dir / "frame_index.csv"
+    pairs: list[tuple[int, Path]] = []
+    if index_csv.is_file():
+        import pandas as pd
+
+        idx_df = pd.read_csv(index_csv)
+        if {"frame_idx", "image_name"} <= set(idx_df.columns):
+            for fidx, img_name in zip(
+                idx_df["frame_idx"].astype(int), idx_df["image_name"].astype(str)
+            ):
+                img_path = frames_dir / img_name
+                if img_path.is_file():
+                    pairs.append((int(fidx), img_path))
+            pairs.sort(key=lambda item: item[0])
+            return pairs
+    for pos, img_path in enumerate(sorted(frames_dir.glob("*.jpg"))):
+        pairs.append((pos, img_path))
+    return pairs
+
+
+def build_depth_cache_for_frames(
+    frames_dir: Path | str,
+    output_path: Path | str,
+    *,
+    depth_model: str | Path = DEFAULT_DA3_MODEL,
+    device: str = "auto",
+    batch_size: int = 16,
+    max_width: int = DEFAULT_DEPTH_CACHE_MAX_WIDTH,
+    predictor: Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]] | None = None,
+) -> Path:
+    """Run DA3METRIC-LARGE once over extracted frames and save ``depth_cache.npz``.
+
+    Streams frames in batches and downsamples each predicted map immediately to
+    ``max_width`` (recording the real source ``orig_size``) so peak RAM stays
+    small even on long sessions.
+
+    Args:
+        frames_dir: Directory holding extracted JPEGs and optional ``frame_index.csv``.
+        output_path: Destination ``.npz`` path (e.g. ``intermediate/depth_cache.npz``).
+        depth_model: Local path or Hugging Face ID for ``DA3METRIC-LARGE``.
+        device: Torch device (``"auto"``, ``"cuda"``, ``"cuda:0"``, ``"cpu"``).
+        batch_size: Frames per forward batch.
+        max_width: Maximum width of cached ``float16`` depth maps (default 240).
+        predictor: Optional injectable callable ``images -> depth_maps`` for
+            CPU unit testing without loading torch/DA3.
+
+    Returns:
+        Written ``depth_cache.npz`` path.
+    """
+    import cv2
+
+    pairs = _list_indexed_frames(Path(frames_dir))
+    if not pairs:
+        return save_depth_cache(output_path, {}, max_width=None)
+
+    run_batch: Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]]
+    if predictor is not None:
+        run_batch = predictor
+    else:
+        from video_inference.device import resolve_device
+
+        resolved = resolve_device(device)
+        if resolved == "cuda":
+            resolved = "cuda:0"
+        model = load_da3_metric_large(depth_model, device=resolved)
+
+        def _predict(imgs: Sequence[np.ndarray]) -> list[np.ndarray]:
+            return predict_metric_depth_batch(
+                model,
+                imgs,
+                batch_size=len(imgs),
+                device=resolved,
+                resize_to_orig=False,
+            )
+
+        run_batch = _predict
+
+    step = max(1, int(batch_size))
+    compact_maps: dict[int, np.ndarray] = {}
+    orig_size: tuple[int, int] | None = None
+    target_size: tuple[int, int] | None = None
+
+    for start in range(0, len(pairs), step):
+        chunk_pairs = pairs[start : start + step]
+        chunk_fidxs: list[int] = []
+        chunk_imgs: list[np.ndarray] = []
+        for fidx, img_path in chunk_pairs:
+            img = cv2.imread(str(img_path))
+            if img is None:
+                continue
+            if orig_size is None:
+                orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
+                orig_size = (orig_w, orig_h)
+                if max_width and orig_w > int(max_width) > 0:
+                    tw = int(max_width)
+                    th = max(1, int(round(orig_h * (tw / float(orig_w)))))
+                    target_size = (tw, th)
+                else:
+                    target_size = (orig_w, orig_h)
+            chunk_fidxs.append(fidx)
+            chunk_imgs.append(img)
+        if not chunk_imgs or target_size is None:
+            continue
+        preds = run_batch(chunk_imgs)
+        tw, th = target_size
+        for fidx, z_map in zip(chunk_fidxs, preds):
+            arr = np.asarray(z_map, dtype=np.float32)
+            if (arr.shape[1], arr.shape[0]) != (tw, th):
+                interp = cv2.INTER_AREA if arr.shape[1] >= tw else cv2.INTER_LINEAR
+                arr = cv2.resize(arr, (tw, th), interpolation=interp).astype(np.float32)
+            compact_maps[int(fidx)] = arr
+
+    return save_depth_cache(
+        output_path,
+        compact_maps,
+        max_width=None,
+        orig_size=orig_size,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI parser for ``python -m gaze_analysis.depth_metric``."""
+    parser = argparse.ArgumentParser(
+        prog="gaze-depth-cache",
+        description="Compute and save a shared DA3METRIC-LARGE depth_cache.npz once per camera.",
+    )
+    parser.add_argument(
+        "--camera-dir",
+        type=Path,
+        default=None,
+        help="Camera directory (defaults --frames-dir to <camera-dir>/frames and --output to intermediate/depth_cache.npz).",
+    )
+    parser.add_argument(
+        "--frames-dir",
+        type=Path,
+        default=None,
+        help="Directory with extracted frames and frame_index.csv.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output .npz path (default: <camera-dir>/intermediate/depth_cache.npz).",
+    )
+    parser.add_argument(
+        "--depth-model",
+        type=str,
+        default=DEFAULT_DA3_MODEL,
+        help="Local path or Hugging Face ID for DA3METRIC-LARGE weights.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Torch device (auto, cuda, cuda:0, cpu).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=16,
+        help="Frames per DA3 forward batch (default: 16).",
+    )
+    parser.add_argument(
+        "--max-width",
+        type=int,
+        default=DEFAULT_DEPTH_CACHE_MAX_WIDTH,
+        help="Maximum width for compact float16 cached maps (default: 240).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entry point for building the shared camera ``depth_cache.npz``."""
+    args = build_arg_parser().parse_args(argv)
+    camera_dir = Path(args.camera_dir) if args.camera_dir is not None else None
+    if args.frames_dir is not None:
+        frames_dir = Path(args.frames_dir)
+    elif camera_dir is not None:
+        frames_dir = camera_dir / "frames"
+    else:
+        raise SystemExit("Either --frames-dir or --camera-dir is required.")
+
+    if args.output is not None:
+        out_path = Path(args.output)
+        if not out_path.is_absolute() and camera_dir is not None:
+            out_path = camera_dir / out_path
+    elif camera_dir is not None:
+        out_path = camera_dir / "intermediate" / "depth_cache.npz"
+    else:
+        raise SystemExit("Either --output or --camera-dir is required.")
+
+    written = build_depth_cache_for_frames(
+        frames_dir,
+        out_path,
+        depth_model=args.depth_model,
+        device=args.device,
+        batch_size=args.batch_size,
+        max_width=args.max_width,
+    )
+    print(f"[depth-metric] wrote {written}")
+
+
+if __name__ == "__main__":
+    main()
