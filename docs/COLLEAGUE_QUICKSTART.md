@@ -56,8 +56,11 @@ Log in and click **New session**. The form has six steps:
 2. **Videos**: drop the compressed Video A and Video B. One camera is fine if
    only one recorded.
 3. **Tasks** for each video, one row per task.
-4. **Extra-person windows** for each video. The preview underneath shows
-   exactly what will be analysed. A task cut by a window becomes pieces
+4. **Extra-person windows** for each video. When an experimenter or other extra
+   person enters during a two-camera session, add the window on **both** Video A
+   and Video B (in each video's own clock); the form will remind you if you fill
+   in one video and leave the other blank. The preview underneath shows exactly
+   what will be analysed. A task cut by a window becomes pieces
    (`grocery_part1`, `grocery_part2`, ...); pieces shorter than 10 s are
    skipped and listed.
 5. **Gaze**: tick to also measure where people look (takes longer).
@@ -75,7 +78,9 @@ This takes about two minutes and decides who is parent and who is child for
 the whole recording, so take care.
 
 Processing then continues by itself. The job page shows which stage it is
-at; you can close the browser and come back.
+at; you can close the browser and come back. Your login stays active even if
+the portal restarts, and if your login ever expires while you are labeling, any
+unsaved labels you already clicked are preserved when you sign back in.
 
 ## 6. Read the results
 
@@ -195,6 +200,11 @@ smoothing, metrics, report). To run them yourself, follow
 input formats in [INPUTS.md](INPUTS.md). Install with `uv`
 (`uv pip install -e ".[dev,video,gaze]"`); ffmpeg must be on `PATH`. Always
 compress raw videos first.
+
+If you are hosting the portal yourself: it listens only on this computer
+(`127.0.0.1`) by default, which is right for local use or behind a Cloudflare
+Tunnel. Set `PORTAL_HOST=0.0.0.0` only if you want to serve the portal directly
+on your local network (LAN) without a Cloudflare Tunnel.
 
 EEG synchronization is a separate workflow: see the
 [README](../README.md#optional-eeg-video-synchronization).

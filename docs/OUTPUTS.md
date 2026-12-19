@@ -16,7 +16,7 @@ data/output/<session_id>/
     │   └── frame_000001.jpg, ...
     ├── intermediate/
     │   ├── inference_raw.json            # backend's raw output (pre-tracking)
-    │   └── detections.npz                # offline tracker: every detection + ReID embedding
+    │   └── detections.npz                # offline tracker: every detection + ReID embedding (+ optional clutter_scores, window_names)
     │
     ├── tracks_2d.csv                     # ← raw output of `video-infer`
     ├── pose_3d.csv
@@ -56,7 +56,7 @@ data/output/<session_id>/
     ├── gaze_metrics_convergence.csv
     ├── gaze_categories.png / gaze_convergence.png (+ .svg)
     ├── gaze_labels.json                  # ← optional portal gaze labels (human coding)
-    ├── overlay_<block>.mp4, overlay_<block>_end.mp4   # ← portal overlay clips
+    ├── overlay_<block>.mp4, overlay_<block>_end.mp4   # ← portal overlay clips (H.264 MP4)
     │
     ├── block_checks/                     # ← after `video-gaze-snapshots`
     │   └── <block>_sample_*.png
@@ -67,7 +67,7 @@ data/output/<session_id>/
 
 Files only exist after the stage that produces them. Earlier-stage files are never overwritten — each cleanup stage writes a new suffix.
 
-> **Always pass `--pose-input` and `--tracks-input` explicitly** to downstream CLIs. Defaults are inconsistent across modules (`video-smooth` expects `_interpolated.csv`, `video-gaze-metrics` expects `_filtered_5hz.csv`) and won't match the standard colleague workflow. Pick the suffix you actually have on disk and pass it.
+> **Always pass `--pose-input` and `--tracks-input` explicitly** to downstream CLIs. Defaults differ across modules (`video-smooth` expects `_interpolated.csv`, while `video-gaze-metrics` and `video-gaze-snapshots` expect `pose_3d_smooth.csv` / `tracks_2d_smooth.csv`). Pick the suffix you actually have on disk and pass it.
 
 ---
 
@@ -84,6 +84,24 @@ Files only exist after the stage that produces them. Earlier-stage files are nev
 | `outputs.pose_3d` | string | Relative path. |
 
 Validated by `video_inference.schema.validate_session_output`.
+
+---
+
+## `intermediate/detections.npz`
+
+Written by `video-infer run --tracker-backend offline` (read by `video-assoc`). Flat compressed NumPy archive of every person detection in the camera:
+
+| Array | Shape | Notes |
+|---|---|---|
+| `frame_idx`, `timestamp_s` | `(F,)` | Frame index and source-video timestamp per frame. |
+| `offsets` | `(F + 1,)` | Row slices: frame `i`'s detections are `offsets[i]:offsets[i + 1]`. |
+| `boxes` | `(N, 4)` | Detection bounding boxes `(x1, y1, x2, y2)` in pixels. |
+| `conf` | `(N,)` | Detection confidence (`0..1`). |
+| `keypoints` | `(N, 17, 3)` | COCO-17 keypoints `(x, y, conf)`. |
+| `embeddings` | `(N, D)` | L2-normalized appearance embeddings. |
+| `image_size` | `(2,)` | Frame `(width, height)` in pixels. |
+| `clutter_scores` *(optional)* | `(N,)` | SigLIP 2 person-vs-clutter bank probability (`P(person_bank)`) when clutter scoring is enabled. Omitted in legacy/OSNet-only caches. |
+| `window_names` *(optional)* | `(F,)` | Per-frame analysis window name (`str`) so association never links tracklets across disconnected windows. Omitted in legacy caches. |
 
 ---
 
@@ -146,7 +164,7 @@ the model, its pinned revision, and the frame size used.
 | `inout_score` | float | Probability the gaze target is inside the image (`0..1`; <0.5 = likely looking out of view). |
 | `head_source` | string | `keypoints` (head bbox derived from face keypoints) or `bbox_fallback` (top 30% of body bbox when face keypoints are low-confidence). |
 
-Companion file `gaze_heatmaps.npz` holds the full 64×64 heatmaps. Load with `np.load(...)["heatmaps"]` — shape `(N, 64, 64)` aligned to the CSV rows.
+Companion file `gaze_heatmaps.npz` holds the full 64×64 heatmaps stored as `float16` to cut file size in half while remaining backward-compatible with `float32` readers (cast with `.astype(np.float32, copy=False)` when needed). Load with `np.load(...)["heatmaps"]` — shape `(N, 64, 64)` aligned to the CSV rows, with matching `keys` (`f<frame_idx>_t<track_id>`).
 
 ---
 
@@ -240,15 +258,20 @@ never cross the gaps between parts), and its chance level is computed once
 over the whole task, with the child's movement shifted across all parts
 (`pose_metrics_task_sync_chance.csv`); gaze shares and convergence are weighted by gaze frames;
 coverage sums frame counts. Extra columns: `task`, `n_parts`, `parts`,
-`task_start_s`, `task_end_s`, `duration_s` (analysed time, gaps excluded).
+`task_start_s`, `task_end_s`, `duration_s` (analysed time, gaps excluded), and
+optional `excluded_seconds` (total seconds removed from the task by
+`extra_person_windows_by_camera`, populated when `session_config.json` includes
+`input_blocks_by_camera` and `extra_person_windows_by_camera`).
 
 Every row carries `metrics_version` (currently `2026-11-16`; rows from older runs show `before-2026-11-16`). Do not pool rows with different versions: re-process older sessions instead.
 
 `data/output/all_sessions_metrics.csv` stacks every session's block
-table, and `all_sessions_task_metrics.csv` every session's task table.
+table, and `all_sessions_task_metrics.csv` every session's task table
+(including `excluded_seconds` when present).
 The portal home page offers it as "Download all sessions table". `report.html`
-shows the same numbers with coverage warnings, chance levels, figures, and
-links to the overlay clips.
+shows the same numbers with coverage warnings, excluded durations, chance
+levels, gaze category columns (including **Both watching**,
+`gaze_both_watching_pct`), figures, and links to the overlay clips.
 
 ## `gaze_labels.json` (optional, portal gaze labeling page)
 
@@ -280,7 +303,7 @@ table against these labels.
 
 | File | Produced by | Use |
 |---|---|---|
-| `overlay.mp4` / `overlay_<block>.mp4` | `video-visualize` (portal: first and last 30 s of each block) | Watch the pose tracking play back over the original frames. The fastest way to spot a swap or a missed detection. |
+| `overlay.mp4` / `overlay_<block>.mp4` | `video-visualize` (portal: first and last 30 s of each block) | Watch the pose tracking play back over the original frames. The fastest way to spot a swap or a missed detection. Encoded as browser-compatible H.264 MP4 via `ffmpeg` (`libx264`, `yuv420p`, `+faststart`), falling back to OpenCV `mp4v` if `ffmpeg` is unavailable. |
 | `viz_3d/*.png` (+ optional `skeleton.mp4`) | `video-visualize-3d` | Confirm 3D pose looks plausible (limb lengths constant, no jitter to infinity). |
 | `block_checks/<block>_sample_*.png` | `video-gaze-snapshots` | Confirm gaze heatmaps land in plausible places (e.g. on a toy during joint attention). |
 | `synchrony_dashboard.png` | `gaze-plot` | Summary across the whole session, shaded by block: distance, movement synchrony windows with chance (the earlier cross-correlation panels for runs without `pose_metrics_sync.csv`), gaze categories, gaze convergence. |
