@@ -97,15 +97,20 @@ def test_observed_keypoint_is_solid_filled_keypoint_is_hollow():
     assert center_pixel(filled=True) == 0
 
 
-def test_show_all_default_draws_zero_confidence_keypoints():
-    """With the default threshold (0.0), even a 0-confidence joint is drawn."""
+def test_explicit_zero_threshold_draws_zero_confidence_keypoints():
+    """Explicit keypoint_conf_thresh=0.0 still draws zero-confidence joints for backward compatibility."""
     pytest.importorskip("cv2")
-    from video_analysis.visualize_pose_tracks import VisualizationConfig, _draw_person
-
-    assert (
-        VisualizationConfig(camera_dir="x", output_video="y").keypoint_conf_thresh
-        == 0.0
+    from video_analysis.visualize_pose_tracks import (
+        VisualizationConfig,
+        _draw_person,
+        draw_person_pose,
     )
+
+    cfg = VisualizationConfig(camera_dir="x", output_video="y")
+    assert cfg.visibility_mode == "clean"
+    assert cfg.keypoint_conf_thresh is None
+
+    # Explicit flat threshold 0.0 keeps backward-compatible zero-conf drawing.
     image = np.zeros((100, 100, 3), dtype=np.uint8)
     person = {
         "track_id": 0,
@@ -114,3 +119,13 @@ def test_show_all_default_draws_zero_confidence_keypoints():
     }
     _draw_person(image, person, keypoint_conf_thresh=0.0, draw_bbox=False)
     assert int(image[50, 50].sum()) > 0
+
+    # Default clean mode hides zero-confidence keypoints; debug mode draws a faint hollow ring.
+    img_clean = np.zeros((100, 100, 3), dtype=np.uint8)
+    draw_person_pose(img_clean, person, visibility_mode="clean", draw_bbox=False)
+    assert int(img_clean.sum()) == 0
+
+    img_debug = np.zeros((100, 100, 3), dtype=np.uint8)
+    draw_person_pose(img_debug, person, visibility_mode="debug", draw_bbox=False)
+    assert int(img_debug[50, 50].sum()) == 0  # hollow center
+    assert int(img_debug[46:55, 46:55].sum()) > 0  # faint ring painted

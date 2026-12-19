@@ -1300,7 +1300,7 @@ def build_phase2_steps(
             ):
                 steps.append(
                     CommandStep(
-                        gpu_heavy=True,
+                        gpu_heavy=False,
                         name=f"close contact {camera_id}",
                         argv=[
                             python,
@@ -1313,10 +1313,11 @@ def build_phase2_steps(
                             "--tracks-input",
                             "tracks_2d_filtered.csv",
                             "--pose-output",
-                            "pose_3d_refined.csv",
+                            "pose_3d_rts.csv",
                         ],
                     )
                 )
+                pose_after_roles = "pose_3d_rts.csv"
         steps.extend(
             [
                 # Fill short detection gaps before smoothing: reindex each
@@ -2408,7 +2409,7 @@ pieces of the task, in `pose_metrics_task_sync_chance.csv`).
 
 - `pose_proximity.png` / `.svg` — torso distance over time and per-block comparison.
 - `pose_synchrony.png` / `.svg` — movement synchrony per block against its chance level, and every 20 s window over time.
-- `overlay_<block>.mp4` and `overlay_<block>_end.mp4` — ~{int(config.overlay_seconds)} s clips of the **start** and **end** of each block, with boxes and skeletons drawn, to eyeball tracking quality at both ends. (A block shorter than ~{int(config.overlay_seconds)} s yields a single full-block `overlay_<block>.mp4`.) Every keypoint is drawn; keypoints that were gap-filled or low-confidence-infilled (`interpolated = True`) are shown muted (hollow dot, thin dimmed bone) so you can tell them from directly observed joints.
+- `overlay_<block>.mp4` and `overlay_<block>_end.mp4` — ~{int(config.overlay_seconds)} s clips of the **start** and **end** of each block, with boxes and skeletons drawn, to eyeball tracking quality at both ends. (A block shorter than ~{int(config.overlay_seconds)} s yields a single full-block `overlay_<block>.mp4`.) Hidden or occluded body parts (for example, legs tucked behind a table or chair) are left undrawn rather than guessed; briefly bridged (`<= 1 s`) gaps (`interpolated = True`) are shown muted with dashed bones and hollow dots so you can tell them from directly observed joints.
 - SVGs are editable vector versions of the PNGs.
 
 ### Gaze (when requested)

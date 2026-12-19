@@ -19,9 +19,16 @@ import numpy as np
 import pandas as pd
 
 from gaze_analysis.config import SessionBlock, frame_image_size, load_session_config
+from gaze_analysis.gaze_categories import INOUT_THRESHOLD
 from gaze_analysis.gazelle_runner import (
     _find_frame_paths,
     _find_frame_paths_by_timestamp,
+)
+from video_analysis.visualize_pose_tracks import (
+    DEBUG_OCCLUDED_ALPHA,
+    _draw_dashed_line,
+    _draw_dashed_rectangle,
+    _draw_label_pill,
 )
 
 # Track colors: parent = orange, child = blue
@@ -48,6 +55,44 @@ def _block_color(block: SessionBlock) -> str:
     return BLOCK_COLORS.get(block.name, BLOCK_COLORS.get(base, block.color or "#999"))
 
 
+def _draw_dashed_arrow(
+    image: np.ndarray,
+    pt1: Tuple[int, int],
+    pt2: Tuple[int, int],
+    color: Tuple[int, int, int],
+    *,
+    thickness: int = 1,
+    tip_length: float = 0.05,
+    alpha: float = DEBUG_OCCLUDED_ALPHA,
+) -> None:
+    """Draw a faint anti-aliased dashed arrow + hollow target ring."""
+    overlay = image.copy()
+    _draw_dashed_line(
+        overlay,
+        pt1,
+        pt2,
+        color,
+        thickness=thickness,
+        dash_len=7,
+        gap_len=5,
+        line_type=cv2.LINE_AA,
+    )
+    dx = float(pt2[0] - pt1[0])
+    dy = float(pt2[1] - pt1[1])
+    dist = math.hypot(dx, dy)
+    if dist >= 1.0:
+        tip = max(6.0, dist * float(tip_length))
+        angle = math.atan2(dy, dx)
+        for sign in (-1.0, 1.0):
+            wing = angle + math.pi + sign * (math.pi / 6.0)
+            wx = int(round(pt2[0] + tip * math.cos(wing)))
+            wy = int(round(pt2[1] + tip * math.sin(wing)))
+            cv2.line(overlay, pt2, (wx, wy), color, thickness, lineType=cv2.LINE_AA)
+    cv2.circle(overlay, pt2, 8, color, 1, lineType=cv2.LINE_AA)
+    a = float(np.clip(alpha, 0.0, 1.0))
+    cv2.addWeighted(overlay, a, image, 1.0 - a, 0.0, dst=image)
+
+
 def draw_gaze_overlay(
     image: np.ndarray,
     gaze_rows: pd.DataFrame,
@@ -56,17 +101,28 @@ def draw_gaze_overlay(
     image_height: int,
     parent_id: int = 0,
     child_id: int = 1,
+    *,
+    show_occluded: bool = False,
 ) -> np.ndarray:
     """Draw gaze vectors and head bboxes on a single frame.
+
+    Solid gaze arrows and target bulls-eyes are only rendered when
+    ``inout_score >= INOUT_THRESHOLD`` (0.5). When ``inout_score < 0.5``,
+    the solid arrow is omitted and replaced with a muted
+    ``"out of view (io=0.xx)"`` pill (plus a faint dashed arrow when
+    ``show_occluded=True``). Head boxes derived from ``body_bbox_fallback``
+    are drawn dashed.
 
     Args:
         image: BGR image array.
         gaze_rows: Gaze rows for this frame (track_id, gaze_peak_x/y, inout_score).
-        head_rows: Head bbox rows for this frame (track_id, head_x1/y1/x2/y2).
+        head_rows: Head bbox rows for this frame (track_id, head_x1/y1/x2/y2,
+            optional head_source).
         image_width: Frame width.
         image_height: Frame height.
         parent_id: Parent track ID.
         child_id: Child track ID.
+        show_occluded: Draw faint dashed gaze arrow when ``inout_score < 0.5``.
 
     Returns:
         Annotated image.
@@ -99,16 +155,33 @@ def draw_gaze_overlay(
         ):
             continue
 
-        # Head bbox (normalized -> pixel)
+        # Head bbox (normalized -> pixel); dashed when body_bbox_fallback.
         x1 = int(hx1 * w)
         y1 = int(hy1 * h)
         x2 = int(hx2 * w)
         y2 = int(hy2 * h)
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        head_source = (
+            str(hrow["head_source"])
+            if "head_source" in hrow.index and pd.notna(hrow["head_source"])
+            else ""
+        )
+        if head_source == "body_bbox_fallback":
+            _draw_dashed_rectangle(
+                img, (x1, y1), (x2, y2), color, thickness=2, line_type=cv2.LINE_AA
+            )
+        else:
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2, lineType=cv2.LINE_AA)
 
         # Label
         cv2.putText(
-            img, label, (x1, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1
+            img,
+            label,
+            (x1, max(12, y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            color,
+            1,
+            cv2.LINE_AA,
         )
 
         # Head center
@@ -121,26 +194,32 @@ def draw_gaze_overlay(
             continue
         grow = gaze_match.iloc[0]
 
+        inout = float(grow.get("inout_score", 1.0))
+        in_view = math.isfinite(inout) and inout >= INOUT_THRESHOLD
+
         gpx = float(grow["gaze_peak_x"])
         gpy = float(grow["gaze_peak_y"])
-        if not (math.isfinite(gpx) and math.isfinite(gpy)):
-            continue
+        has_gaze_pt = math.isfinite(gpx) and math.isfinite(gpy)
 
-        # Gaze target (normalized -> pixel)
-        gx = int(gpx * w)
-        gy = int(gpy * h)
+        if in_view:
+            if not has_gaze_pt:
+                continue
+            gx = int(gpx * w)
+            gy = int(gpy * h)
 
-        inout = float(grow.get("inout_score", 1.0))
+            # Draw solid anti-aliased gaze vector line + target bulls-eye
+            cv2.arrowedLine(
+                img,
+                (hcx, hcy),
+                (gx, gy),
+                color,
+                2,
+                line_type=cv2.LINE_AA,
+                tipLength=0.05,
+            )
+            cv2.circle(img, (gx, gy), 8, color, 2, lineType=cv2.LINE_AA)
+            cv2.circle(img, (gx, gy), 3, color, -1, lineType=cv2.LINE_AA)
 
-        # Draw gaze vector line
-        cv2.arrowedLine(img, (hcx, hcy), (gx, gy), color, 2, tipLength=0.05)
-
-        # Draw gaze target circle
-        cv2.circle(img, (gx, gy), 8, color, 2)
-        cv2.circle(img, (gx, gy), 3, color, -1)
-
-        # Inout score label
-        if math.isfinite(inout):
             cv2.putText(
                 img,
                 f"io={inout:.2f}",
@@ -149,6 +228,29 @@ def draw_gaze_overlay(
                 0.35,
                 color,
                 1,
+                cv2.LINE_AA,
+            )
+        else:
+            if show_occluded and has_gaze_pt:
+                gx = int(gpx * w)
+                gy = int(gpy * h)
+                _draw_dashed_arrow(img, (hcx, hcy), (gx, gy), color)
+            pill_text = (
+                f"out of view (io={inout:.2f})"
+                if math.isfinite(inout)
+                else "out of view (io=n/a)"
+            )
+            _draw_label_pill(
+                img,
+                pill_text,
+                (x2 + 4, y1 + 14),
+                (195, 195, 195),
+                font_scale=0.38,
+                thickness=1,
+                bg_color=(28, 28, 28),
+                bg_alpha=0.72,
+                pad_x=4,
+                pad_y=2,
             )
 
     return img
@@ -166,6 +268,8 @@ def generate_block_snapshots(
     parent_id: int = 0,
     child_id: int = 1,
     frame_rate: float = 5.0,
+    *,
+    show_occluded: bool = False,
 ) -> List[Path]:
     """Generate gaze overlay snapshot grids for each block.
 
@@ -243,6 +347,7 @@ def generate_block_snapshots(
                 image_height,
                 parent_id,
                 child_id,
+                show_occluded=show_occluded,
             )
 
             # Add timestamp label
@@ -258,6 +363,7 @@ def generate_block_snapshots(
                 0.6,
                 (255, 255, 255),
                 2,
+                cv2.LINE_AA,
             )
             cv2.putText(
                 annotated,
@@ -267,6 +373,7 @@ def generate_block_snapshots(
                 0.6,
                 (0, 0, 0),
                 1,
+                cv2.LINE_AA,
             )
 
             rendered_frames.append((int(fidx), annotated))
@@ -357,6 +464,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tracks-input", default="tracks_2d_smooth.csv", type=str)
     parser.add_argument("--n-samples", default=8, type=int)
     parser.add_argument("--output-dir", default="block_checks", type=str)
+    parser.add_argument(
+        "--show-occluded",
+        action="store_true",
+        default=False,
+        help="Draw faint dashed gaze arrows even when inout_score < 0.5.",
+    )
     return parser
 
 
@@ -394,6 +507,7 @@ def main() -> None:
         parent_id=mapping.parent_track_id,
         child_id=mapping.child_track_id,
         frame_rate=config.frame_rate,
+        show_occluded=args.show_occluded,
     )
 
 

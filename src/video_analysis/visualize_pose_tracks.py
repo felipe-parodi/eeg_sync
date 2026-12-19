@@ -44,6 +44,26 @@ TRACK_COLORS: Dict[int, Tuple[int, int, int]] = {
     3: (180, 0, 255),  # purple in BGR (person_03)
 }
 
+VALID_VISIBILITY_MODES = frozenset({"clean", "debug"})
+HYSTERESIS_BAND = 0.04
+DEBUG_OCCLUDED_ALPHA = 0.25
+
+# Per-region (v_min, v_full) display thresholds for visually honest overlays.
+_HEAD_TORSO_KPS = frozenset({0, 1, 2, 3, 4, 5, 6, 11, 12})
+_ARM_KPS = frozenset({7, 8, 9, 10})
+_LOWER_LIMB_KPS = frozenset({13, 14, 15, 16})
+
+
+def region_visibility_thresholds(kp_idx: int) -> Tuple[float, float]:
+    """Return ``(v_min, v_full)`` visibility display thresholds for a COCO-17 joint."""
+    if kp_idx in _HEAD_TORSO_KPS:
+        return (0.25, 0.55)
+    if kp_idx in _ARM_KPS:
+        return (0.30, 0.60)
+    if kp_idx in _LOWER_LIMB_KPS:
+        return (0.40, 0.70)
+    return (0.30, 0.60)
+
 
 @dataclass
 class VisualizationConfig:
@@ -54,10 +74,10 @@ class VisualizationConfig:
     input_json: str = "intermediate/inference_raw.json"
     frames_dir: str = "frames"
     output_fps: Optional[float] = None
-    # Draw every keypoint by default. Smoothing/interpolation has already
-    # updated positions, and filled keypoints are flagged and drawn muted, so
-    # gating on the (stale) detector confidence would needlessly hide joints.
-    keypoint_conf_thresh: float = 0.0
+    # ``None`` uses per-region visibility thresholds in ``visibility_mode``;
+    # passing an explicit float (e.g. ``0.0``) overrides with a flat threshold.
+    keypoint_conf_thresh: Optional[float] = None
+    visibility_mode: str = "clean"
     max_frames: Optional[int] = None
     start_frame: int = 0
     draw_bbox: bool = True
@@ -226,41 +246,285 @@ class _VideoFrameWriter:
             self._cv_writer = None
 
 
-def _draw_person(
-    image,
-    person: Dict[str, object],
-    keypoint_conf_thresh: float,
-    draw_bbox: bool,
+def _blend_roi(
+    image: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    alpha: float,
+    draw_fn: Any,
 ) -> None:
+    """Draw onto a tight ROI copy and alpha-composite back onto ``image``."""
+    h, w = image.shape[:2]
+    rx1 = max(0, min(x1, x2))
+    ry1 = max(0, min(y1, y2))
+    rx2 = min(w, max(x1, x2) + 1)
+    ry2 = min(h, max(y1, y2) + 1)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return
+    a = float(np.clip(alpha, 0.0, 1.0))
+    if a <= 0.0:
+        return
+    if a >= 0.999:
+        draw_fn(image, 0, 0)
+        return
+    roi = image[ry1:ry2, rx1:rx2]
+    overlay = roi.copy()
+    draw_fn(overlay, rx1, ry1)
+    cv2.addWeighted(overlay, a, roi, 1.0 - a, 0.0, dst=roi)
+
+
+def _draw_dashed_line(
+    image: np.ndarray,
+    pt1: Tuple[int, int],
+    pt2: Tuple[int, int],
+    color: Tuple[int, int, int],
+    thickness: int = 2,
+    *,
+    dash_len: int = 8,
+    gap_len: int = 8,
+    line_type: int = cv2.LINE_AA,
+) -> None:
+    """Draw an anti-aliased dashed line segment between ``pt1`` and ``pt2``."""
+    dx = float(pt2[0] - pt1[0])
+    dy = float(pt2[1] - pt1[1])
+    dist = math.hypot(dx, dy)
+    if dist < 1e-6:
+        return
+    eff_dash = max(1, int(dash_len))
+    # Keep gaps wide enough that thickness round caps + LINE_AA stay crisp.
+    eff_gap = max(int(gap_len), 4 + 2 * int(thickness))
+    stride = eff_dash + eff_gap
+    s = 0.0
+    while s < dist:
+        s_end = min(s + float(eff_dash), dist)
+        t0 = s / dist
+        t1 = s_end / dist
+        p0 = (int(round(pt1[0] + dx * t0)), int(round(pt1[1] + dy * t0)))
+        p1 = (int(round(pt1[0] + dx * t1)), int(round(pt1[1] + dy * t1)))
+        cv2.line(image, p0, p1, color, thickness, lineType=line_type)
+        s += float(stride)
+
+
+def _trim_segment_for_hollow_rings(
+    pt1: Tuple[int, int],
+    pt2: Tuple[int, int],
+    trim_start: float,
+    trim_end: float,
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Shorten a line segment away from hollow-ring endpoints so ring centers stay open."""
+    dx = float(pt2[0] - pt1[0])
+    dy = float(pt2[1] - pt1[1])
+    dist = math.hypot(dx, dy)
+    if dist <= trim_start + trim_end + 1.0:
+        return None
+    ux, uy = dx / dist, dy / dist
+    p1 = (int(round(pt1[0] + ux * trim_start)), int(round(pt1[1] + uy * trim_start)))
+    p2 = (int(round(pt2[0] - ux * trim_end)), int(round(pt2[1] - uy * trim_end)))
+    return p1, p2
+
+
+def _draw_dashed_rectangle(
+    image: np.ndarray,
+    pt1: Tuple[int, int],
+    pt2: Tuple[int, int],
+    color: Tuple[int, int, int],
+    thickness: int = 2,
+    *,
+    dash_len: int = 8,
+    gap_len: int = 8,
+    line_type: int = cv2.LINE_AA,
+) -> None:
+    """Draw an anti-aliased dashed rectangle."""
+    x1, y1 = pt1
+    x2, y2 = pt2
+    _draw_dashed_line(
+        image,
+        (x1, y1),
+        (x2, y1),
+        color,
+        thickness,
+        dash_len=dash_len,
+        gap_len=gap_len,
+        line_type=line_type,
+    )
+    _draw_dashed_line(
+        image,
+        (x2, y1),
+        (x2, y2),
+        color,
+        thickness,
+        dash_len=dash_len,
+        gap_len=gap_len,
+        line_type=line_type,
+    )
+    _draw_dashed_line(
+        image,
+        (x2, y2),
+        (x1, y2),
+        color,
+        thickness,
+        dash_len=dash_len,
+        gap_len=gap_len,
+        line_type=line_type,
+    )
+    _draw_dashed_line(
+        image,
+        (x1, y2),
+        (x1, y1),
+        color,
+        thickness,
+        dash_len=dash_len,
+        gap_len=gap_len,
+        line_type=line_type,
+    )
+
+
+def _draw_label_pill(
+    image: np.ndarray,
+    text: str,
+    org: Tuple[int, int],
+    color: Tuple[int, int, int],
+    *,
+    font_scale: float = 0.55,
+    thickness: int = 1,
+    bg_color: Tuple[int, int, int] = (20, 20, 20),
+    bg_alpha: float = 0.72,
+    pad_x: int = 5,
+    pad_y: int = 3,
+) -> None:
+    """Draw readable anti-aliased text over a semi-transparent dark pill."""
+    h, w = image.shape[:2]
+    (tw, th), baseline = cv2.getTextSize(
+        text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
+    )
+    pill_w = tw + 2 * pad_x
+    pill_h = th + baseline + 2 * pad_y
+
+    bx1 = int(org[0])
+    by2 = int(org[1]) + baseline + pad_y
+    by1 = by2 - pill_h
+    bx2 = bx1 + pill_w
+
+    # Keep pill inside frame bounds.
+    if bx2 > w:
+        shift = bx2 - w
+        bx1 -= shift
+        bx2 -= shift
+    if bx1 < 0:
+        bx2 -= bx1
+        bx1 = 0
+    if by1 < 0:
+        by2 -= by1
+        by1 = 0
+    if by2 > h:
+        shift = by2 - h
+        by1 = max(0, by1 - shift)
+        by2 = h
+
+    rx1 = max(0, bx1)
+    ry1 = max(0, by1)
+    rx2 = min(w, bx2)
+    ry2 = min(h, by2)
+    if rx2 > rx1 and ry2 > ry1:
+        roi = image[ry1:ry2, rx1:rx2]
+        overlay = np.empty_like(roi)
+        overlay[:] = bg_color
+        a = float(np.clip(bg_alpha, 0.0, 1.0))
+        cv2.addWeighted(overlay, a, roi, 1.0 - a, 0.0, dst=roi)
+
+    text_x = max(0, bx1 + pad_x)
+    text_y = min(h - 1, by1 + pad_y + th)
+    cv2.putText(
+        image,
+        text,
+        (text_x, text_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def _alpha_ramp(score: float, v_min: float, v_full: float) -> Tuple[float, float]:
+    """Map visibility score to ``(t, alpha)`` where ``alpha = 0.30 + 0.70 * t``."""
+    denom = max(float(v_full) - float(v_min), 1e-6)
+    t = float(np.clip((float(score) - float(v_min)) / denom, 0.0, 1.0))
+    return t, 0.30 + 0.70 * t
+
+
+def draw_person_pose(
+    image: np.ndarray,
+    person: Dict[str, object],
+    *,
+    visibility_mode: str = "clean",
+    keypoint_conf_thresh: Optional[float] = None,
+    draw_bbox: bool = True,
+    visibility_state: Optional[Dict[Tuple[int, int], bool]] = None,
+) -> Dict[Tuple[int, int], bool]:
+    """Render one person's bounding box, track label pill, and visibility-honest skeleton.
+
+    Args:
+        image: Target BGR frame (modified in-place).
+        person: Person dict containing ``track_id``, ``track_label``, optional
+            ``bbox_xyxy``, ``interpolated`` (track-level), ``keypoints_3d``, and
+            optional ``visibility_scores`` / ``vis_states`` parallel lists.
+        visibility_mode: ``"clean"`` (hide occluded joints by default) or
+            ``"debug"`` (also render hidden/occluded joints as faint dashed
+            bones and hollow rings at ``alpha=0.25``).
+        keypoint_conf_thresh: Optional flat threshold overriding per-region
+            gating (pass ``0.0`` to draw all finite joints including zero-conf).
+        draw_bbox: Whether to draw the bounding box and label pill.
+        visibility_state: Optional mutable dict ``{(track_id, kp_idx): bool}``
+            carrying 1-frame render hysteresis display state across frames.
+
+    Returns:
+        The updated visibility state dict.
+    """
+    if visibility_mode not in VALID_VISIBILITY_MODES:
+        raise ValueError(
+            f"Unsupported visibility_mode {visibility_mode!r}; "
+            f"expected one of {sorted(VALID_VISIBILITY_MODES)}."
+        )
+
+    state: Dict[Tuple[int, int], bool] = (
+        visibility_state if visibility_state is not None else {}
+    )
     track_id = int(person.get("track_id", -1))
     track_label = str(person.get("track_label", "unknown"))
     color = _color_for_track(track_id)
+    track_interpolated = bool(person.get("interpolated", False))
 
     bbox = person.get("bbox_xyxy", [])
     if draw_bbox and isinstance(bbox, Sequence) and len(bbox) >= 4:
         vals = [float(value) for value in bbox[:4]]
         if all(math.isfinite(v) for v in vals):
             x1, y1, x2, y2 = [int(v) for v in vals]
-            cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+            if track_interpolated:
+                _draw_dashed_rectangle(
+                    image, (x1, y1), (x2, y2), color, thickness=2, line_type=cv2.LINE_AA
+                )
+            else:
+                cv2.rectangle(image, (x1, y1), (x2, y2), color, 2, lineType=cv2.LINE_AA)
             label = f"{track_label} id={track_id}"
-            cv2.putText(
+            _draw_label_pill(
                 image,
                 label,
-                (x1, max(20, y1 - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
+                (x1, max(16, y1 - 10)),
                 color,
-                2,
-                cv2.LINE_AA,
+                font_scale=0.55,
+                thickness=1,
             )
 
     keypoints = person.get("keypoints_3d", [])
-    # Each parsed point is (x, y, conf, filled). ``filled`` marks a keypoint
-    # whose position was interpolated/infilled rather than observed; it is
-    # drawn muted (hollow dot, thin dimmed bone) so a complete skeleton is
-    # shown while observed vs filled stays distinguishable.
-    parsed_points: List[Optional[Tuple[int, int, float, bool]]] = []
-    for keypoint in keypoints:
+    vis_scores_opt = person.get("visibility_scores")
+    vis_states_opt = person.get("vis_states")
+
+    # Parsed per-joint record: (x, y, score, filled, vis_state)
+    parsed_points: List[Optional[Tuple[int, int, float, bool, Optional[str]]]] = []
+    for k_idx, keypoint in enumerate(keypoints):
         if keypoint is None or not isinstance(keypoint, Sequence) or len(keypoint) < 2:
             parsed_points.append(None)
             continue
@@ -273,48 +537,270 @@ def _draw_person(
         if not math.isfinite(conf):
             conf = 0.0
         filled = bool(keypoint[4]) if len(keypoint) >= 5 else False
-        parsed_points.append((int(fx), int(fy), conf, filled))
 
+        score = conf
+        if (
+            isinstance(vis_scores_opt, Sequence)
+            and k_idx < len(vis_scores_opt)
+            and vis_scores_opt[k_idx] is not None
+        ):
+            v_cand = float(vis_scores_opt[k_idx])
+            score = v_cand if math.isfinite(v_cand) else 0.0
+        elif len(keypoint) >= 6 and keypoint[5] is not None:
+            v_cand = float(keypoint[5])
+            score = v_cand if math.isfinite(v_cand) else 0.0
+
+        v_state: Optional[str] = None
+        if (
+            isinstance(vis_states_opt, Sequence)
+            and k_idx < len(vis_states_opt)
+            and vis_states_opt[k_idx] is not None
+        ):
+            v_state = str(vis_states_opt[k_idx])
+        elif len(keypoint) >= 7 and keypoint[6] is not None:
+            v_state = str(keypoint[6])
+
+        parsed_points.append((int(fx), int(fy), score, filled, v_state))
+
+    n_kps = len(parsed_points)
+    clean_visible: List[bool] = [False] * n_kps
+    joint_t: List[float] = [0.0] * n_kps
+    joint_alpha: List[float] = [0.30] * n_kps
+
+    for k_idx, pt in enumerate(parsed_points):
+        if pt is None:
+            state.pop((track_id, k_idx), None)
+            continue
+        _, _, score, filled, v_state = pt
+        if keypoint_conf_thresh is not None:
+            v_min = float(keypoint_conf_thresh)
+            v_full = min(1.0, max(v_min + 0.30, 0.55))
+            is_vis = score >= v_min
+            t_val, alpha_val = _alpha_ramp(score, v_min, v_full)
+            clean_visible[k_idx] = is_vis
+            joint_t[k_idx] = t_val
+            joint_alpha[k_idx] = alpha_val
+            state[(track_id, k_idx)] = is_vis
+            continue
+
+        v_min, v_full = region_visibility_thresholds(k_idx)
+        t_val, alpha_val = _alpha_ramp(score, v_min, v_full)
+        joint_t[k_idx] = t_val
+        joint_alpha[k_idx] = alpha_val
+
+        key = (track_id, k_idx)
+        if v_state in {"occluded", "out_of_frame"}:
+            clean_visible[k_idx] = False
+            state[key] = False
+        elif v_state == "inferred" or (filled and v_state is None):
+            # Short <=1 s bridged keypoint: draw dashed + hollow dot in clean mode.
+            clean_visible[k_idx] = True
+        else:
+            if key in state:
+                if state[key]:
+                    is_vis = score >= (v_min - HYSTERESIS_BAND)
+                else:
+                    is_vis = score >= (v_min + HYSTERESIS_BAND)
+            else:
+                is_vis = score >= v_min
+            clean_visible[k_idx] = is_vis
+            state[key] = is_vis
+
+    # Debug layer (drawn underneath clean layer at alpha=0.25).
+    if visibility_mode == "debug":
+        has_hidden = any(
+            pt is not None and not clean_visible[k_idx]
+            for k_idx, pt in enumerate(parsed_points)
+        )
+        if has_hidden:
+            debug_layer = image.copy()
+            for edge_start, edge_end in COCO17_EDGES:
+                if edge_start >= n_kps or edge_end >= n_kps:
+                    continue
+                pt_a = parsed_points[edge_start]
+                pt_b = parsed_points[edge_end]
+                if pt_a is None or pt_b is None:
+                    continue
+                if clean_visible[edge_start] and clean_visible[edge_end]:
+                    continue
+                trimmed = _trim_segment_for_hollow_rings(
+                    (pt_a[0], pt_a[1]),
+                    (pt_b[0], pt_b[1]),
+                    trim_start=4.0 if not clean_visible[edge_start] else 0.0,
+                    trim_end=4.0 if not clean_visible[edge_end] else 0.0,
+                )
+                if trimmed is None:
+                    continue
+                _draw_dashed_line(
+                    debug_layer,
+                    trimmed[0],
+                    trimmed[1],
+                    color,
+                    thickness=1,
+                    dash_len=6,
+                    gap_len=6,
+                    line_type=cv2.LINE_AA,
+                )
+            for k_idx, pt in enumerate(parsed_points):
+                if pt is None or clean_visible[k_idx]:
+                    continue
+                cv2.circle(
+                    debug_layer,
+                    (pt[0], pt[1]),
+                    3,
+                    color,
+                    thickness=1,
+                    lineType=cv2.LINE_AA,
+                )
+            cv2.addWeighted(
+                debug_layer,
+                DEBUG_OCCLUDED_ALPHA,
+                image,
+                1.0 - DEBUG_OCCLUDED_ALPHA,
+                0.0,
+                dst=image,
+            )
+
+    # Clean layer: anti-aliased alpha-composited bones (dashed if bridged).
     for edge_start, edge_end in COCO17_EDGES:
-        if edge_start >= len(parsed_points) or edge_end >= len(parsed_points):
+        if edge_start >= n_kps or edge_end >= n_kps:
             continue
         point_a = parsed_points[edge_start]
         point_b = parsed_points[edge_end]
         if point_a is None or point_b is None:
             continue
-        if point_a[2] < keypoint_conf_thresh or point_b[2] < keypoint_conf_thresh:
+        if not (clean_visible[edge_start] and clean_visible[edge_end]):
             continue
-        edge_filled = point_a[3] or point_b[3]
-        cv2.line(
+        a_hollow = point_a[3] or point_a[4] == "inferred"
+        b_hollow = point_b[3] or point_b[4] == "inferred"
+        edge_filled = a_hollow or b_hollow
+        v_edge = min(point_a[2], point_b[2])
+        if keypoint_conf_thresh is not None:
+            e_min = float(keypoint_conf_thresh)
+            e_full = min(1.0, max(e_min + 0.30, 0.55))
+            _, edge_alpha = _alpha_ramp(v_edge, e_min, e_full)
+        else:
+            t_edge = min(joint_t[edge_start], joint_t[edge_end])
+            edge_alpha = 0.30 + 0.70 * t_edge
+
+        edge_color = _dim_color(color) if edge_filled else color
+        edge_thick = 1 if edge_filled else 2
+        pad = edge_thick + 4
+        if edge_filled:
+            trimmed = _trim_segment_for_hollow_rings(
+                (point_a[0], point_a[1]),
+                (point_b[0], point_b[1]),
+                trim_start=4.0 if a_hollow else 0.0,
+                trim_end=4.0 if b_hollow else 0.0,
+            )
+            if trimmed is None:
+                continue
+            (ax, ay), (bx, by) = trimmed
+        else:
+            ax, ay = point_a[0], point_a[1]
+            bx, by = point_b[0], point_b[1]
+
+        def _paint_edge(
+            canvas: np.ndarray,
+            ox: int,
+            oy: int,
+            *,
+            _ax: int = ax,
+            _ay: int = ay,
+            _bx: int = bx,
+            _by: int = by,
+            _col: Tuple[int, int, int] = edge_color,
+            _th: int = edge_thick,
+            _dashed: bool = edge_filled,
+        ) -> None:
+            p1 = (_ax - ox, _ay - oy)
+            p2 = (_bx - ox, _by - oy)
+            if _dashed:
+                _draw_dashed_line(
+                    canvas,
+                    p1,
+                    p2,
+                    _col,
+                    _th,
+                    dash_len=6,
+                    gap_len=6,
+                    line_type=cv2.LINE_AA,
+                )
+            else:
+                cv2.line(canvas, p1, p2, _col, _th, lineType=cv2.LINE_AA)
+
+        _blend_roi(
             image,
-            (point_a[0], point_a[1]),
-            (point_b[0], point_b[1]),
-            _dim_color(color) if edge_filled else color,
-            1 if edge_filled else 2,
+            min(ax, bx) - pad,
+            min(ay, by) - pad,
+            max(ax, bx) + pad,
+            max(ay, by) + pad,
+            edge_alpha,
+            _paint_edge,
         )
 
-    for point in parsed_points:
-        if point is None or point[2] < keypoint_conf_thresh:
+    # Clean layer: joints (solid observed dots; hollow dots for bridged joints).
+    for k_idx, point in enumerate(parsed_points):
+        if point is None or not clean_visible[k_idx]:
             continue
-        if point[3]:
-            # Filled: hollow, dimmed dot.
+        is_bridged = point[3] or point[4] == "inferred"
+        pt_color = _dim_color(color) if is_bridged else color
+        pt_alpha = joint_alpha[k_idx]
+        cx, cy = point[0], point[1]
+        radius = 3
+        pad = radius + 4
+
+        def _paint_joint(
+            canvas: np.ndarray,
+            ox: int,
+            oy: int,
+            *,
+            _cx: int = cx,
+            _cy: int = cy,
+            _col: Tuple[int, int, int] = pt_color,
+            _hollow: bool = is_bridged,
+            _r: int = radius,
+        ) -> None:
             cv2.circle(
-                image,
-                (point[0], point[1]),
-                3,
-                _dim_color(color),
-                thickness=1,
+                canvas,
+                (_cx - ox, _cy - oy),
+                _r,
+                _col,
+                thickness=1 if _hollow else -1,
                 lineType=cv2.LINE_AA,
             )
-        else:
-            cv2.circle(
-                image,
-                (point[0], point[1]),
-                3,
-                color,
-                thickness=-1,
-                lineType=cv2.LINE_AA,
-            )
+
+        _blend_roi(
+            image,
+            cx - pad,
+            cy - pad,
+            cx + pad,
+            cy + pad,
+            pt_alpha,
+            _paint_joint,
+        )
+
+    return state
+
+
+def _draw_person(
+    image,
+    person: Dict[str, object],
+    keypoint_conf_thresh: Optional[float] = None,
+    draw_bbox: bool = True,
+    *,
+    visibility_mode: str = "clean",
+    visibility_state: Optional[Dict[Tuple[int, int], bool]] = None,
+) -> None:
+    """Backward-compatible wrapper delegating to :func:`draw_person_pose`."""
+    draw_person_pose(
+        image,
+        person,
+        visibility_mode=visibility_mode,
+        keypoint_conf_thresh=keypoint_conf_thresh,
+        draw_bbox=draw_bbox,
+        visibility_state=visibility_state,
+    )
 
 
 def _load_frames_from_csv(
@@ -392,11 +878,20 @@ def _load_frames_from_csv(
             near = False
         t_rows = tracks_by_ts[nearest_ts] if near else tracks_df.iloc[0:0]
         p_rows = pose_by_ts.get(nearest_ts, pose_df.iloc[0:0]) if near else None
+        has_track_interp = "interpolated" in tracks_df.columns
         for _, t_row in t_rows.iterrows():
             tid = int(t_row["track_id"])
             person_pose = p_rows[p_rows["track_id"] == tid]
             has_interp = "interpolated" in person_pose.columns
+            has_vis_score = "visibility_score" in person_pose.columns
+            has_vis_state = "vis_state" in person_pose.columns
             keypoints_3d: List[Optional[List[object]]] = [None] * 17
+            visibility_scores: Optional[List[Optional[float]]] = (
+                [None] * 17 if has_vis_score else None
+            )
+            vis_states: Optional[List[Optional[str]]] = (
+                [None] * 17 if has_vis_state else None
+            )
             for r in person_pose.itertuples(index=False):
                 kp_idx = _keypoint_name_to_index(str(r.keypoint_name))
                 if kp_idx is None:
@@ -412,7 +907,12 @@ def _load_frames_from_csv(
                 if not math.isfinite(conf_val):
                     conf_val = 0.0
                 if kp_idx >= len(keypoints_3d):
-                    keypoints_3d.extend([None] * (kp_idx - len(keypoints_3d) + 1))
+                    pad_n = kp_idx - len(keypoints_3d) + 1
+                    keypoints_3d.extend([None] * pad_n)
+                    if visibility_scores is not None:
+                        visibility_scores.extend([None] * pad_n)
+                    if vis_states is not None:
+                        vis_states.extend([None] * pad_n)
                 keypoints_3d[kp_idx] = [
                     x_val,
                     y_val,
@@ -420,20 +920,35 @@ def _load_frames_from_csv(
                     conf_val,
                     bool(r.interpolated) if has_interp else False,
                 ]
-            persons.append(
-                {
-                    "track_id": tid,
-                    "track_label": str(t_row["track_label"]),
-                    "bbox_xyxy": [
-                        float(t_row["bbox_x1"]),
-                        float(t_row["bbox_y1"]),
-                        float(t_row["bbox_x2"]),
-                        float(t_row["bbox_y2"]),
-                    ],
-                    "confidence": float(t_row["track_confidence"]),
-                    "keypoints_3d": keypoints_3d,
-                }
+                if visibility_scores is not None:
+                    v_val = float(r.visibility_score)
+                    visibility_scores[kp_idx] = v_val if math.isfinite(v_val) else 0.0
+                if vis_states is not None:
+                    raw_vs = r.vis_state
+                    vis_states[kp_idx] = str(raw_vs) if pd.notna(raw_vs) else None
+            track_interp = (
+                bool(t_row["interpolated"])
+                if has_track_interp and pd.notna(t_row["interpolated"])
+                else False
             )
+            person_entry: Dict[str, object] = {
+                "track_id": tid,
+                "track_label": str(t_row["track_label"]),
+                "bbox_xyxy": [
+                    float(t_row["bbox_x1"]),
+                    float(t_row["bbox_y1"]),
+                    float(t_row["bbox_x2"]),
+                    float(t_row["bbox_y2"]),
+                ],
+                "confidence": float(t_row["track_confidence"]),
+                "interpolated": track_interp,
+                "keypoints_3d": keypoints_3d,
+            }
+            if visibility_scores is not None:
+                person_entry["visibility_scores"] = visibility_scores
+            if vis_states is not None:
+                person_entry["vis_states"] = vis_states
+            persons.append(person_entry)
 
         frames.append(
             {
@@ -507,6 +1022,7 @@ def render_pose_track_video(config: VisualizationConfig) -> Dict[str, object]:
 
     rendered = 0
     skipped = 0
+    vis_state: Dict[Tuple[int, int], bool] = {}
     try:
         for frame_entry in frames:
             image_name = frame_entry.get("image_name")
@@ -516,12 +1032,19 @@ def render_pose_track_video(config: VisualizationConfig) -> Dict[str, object]:
                 skipped += 1
                 continue
 
-            for person in frame_entry.get("persons", []):
-                _draw_person(
+            frame_persons = frame_entry.get("persons", [])
+            active_tids = {int(p.get("track_id", -1)) for p in frame_persons}
+            for stale_key in [k for k in vis_state if k[0] not in active_tids]:
+                del vis_state[stale_key]
+
+            for person in frame_persons:
+                draw_person_pose(
                     image=image,
                     person=person,
+                    visibility_mode=config.visibility_mode,
                     keypoint_conf_thresh=config.keypoint_conf_thresh,
                     draw_bbox=config.draw_bbox,
+                    visibility_state=vis_state,
                 )
 
             # Build overlay text with actual timestamp when available.
@@ -589,7 +1112,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         help="Output video FPS (default: read from frames/extraction_info.json or 5.0).",
     )
-    parser.add_argument("--keypoint-conf-thresh", default=0.0, type=float)
+    parser.add_argument(
+        "--keypoint-conf-thresh",
+        default=None,
+        type=float,
+        help=(
+            "Optional flat confidence threshold overriding per-region visibility "
+            "gating (pass 0.0 to draw all keypoints including zero-confidence ones)."
+        ),
+    )
+    parser.add_argument(
+        "--visibility-mode",
+        choices=("clean", "debug"),
+        default="clean",
+        help="Overlay visibility style: 'clean' hides occluded joints; 'debug' shows them faint dashed.",
+    )
+    parser.add_argument(
+        "--show-occluded",
+        action="store_true",
+        default=False,
+        help="Shortcut for --visibility-mode debug (render occluded joints as faint dashed rings/bones).",
+    )
     parser.add_argument("--max-frames", default=None, type=int)
     parser.add_argument("--start-frame", default=0, type=int)
     parser.add_argument(
@@ -631,6 +1174,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
+    visibility_mode = "debug" if args.show_occluded else args.visibility_mode
     cfg = VisualizationConfig(
         camera_dir=args.camera_dir,
         output_video=args.output_video,
@@ -638,6 +1182,7 @@ def main() -> None:
         frames_dir=args.frames_dir,
         output_fps=args.output_fps,
         keypoint_conf_thresh=args.keypoint_conf_thresh,
+        visibility_mode=visibility_mode,
         max_frames=args.max_frames,
         start_frame=args.start_frame,
         draw_bbox=args.draw_bbox,
