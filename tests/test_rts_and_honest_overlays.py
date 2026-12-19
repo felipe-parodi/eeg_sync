@@ -797,3 +797,52 @@ def test_portal_phase2_close_contact_writes_rts_cpu_step_and_readme_wording(
     assert "dashed" in readme
     assert "muted" in readme
     assert "Every keypoint is drawn" not in readme
+
+
+def test_rts_splits_on_whole_body_bbox_jump_zero_ringing() -> None:
+    """Whole-body track jump (445 px swap) must split RTS with 0 px Gibbs ringing."""
+    from video_inference.close_contact import rts_smooth_keypoints
+
+    n_frames = 20
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    boxes = np.zeros((n_frames, 1, 4), dtype=np.float32)
+    present = np.ones((n_frames, 1), dtype=bool)
+    ts = np.arange(n_frames, dtype=np.float64) * 0.2
+
+    for t in range(n_frames):
+        if t < 10:
+            boxes[t, 0] = [574.0, 316.0, 700.0, 496.0]
+            kps[t, 0, :, 0] = 615.0
+            kps[t, 0, :, 1] = np.linspace(340.0, 480.0, 17)
+        else:
+            boxes[t, 0] = [129.0, 241.0, 365.0, 540.0]
+            kps[t, 0, :, 0] = 206.5
+            kps[t, 0, :, 1] = np.linspace(281.0, 520.0, 17)
+        kps[t, 0, :, 2] = 0.95
+
+    out, stats = rts_smooth_keypoints(
+        kps, boxes=boxes, present=present, timestamps_s=ts
+    )
+    assert stats["vel_outliers"] == 0
+    # Zero Gibbs ringing on either side of the 408 px discontinuity!
+    np.testing.assert_allclose(out[:10, 0, 0, 0], 615.0, atol=0.5)
+    np.testing.assert_allclose(out[10:, 0, 0, 0], 206.5, atol=0.5)
+
+
+def test_rts_splits_on_whole_body_pose_jump_without_boxes() -> None:
+    """Even without bounding boxes, a whole-body pose teleport must split RTS cleanly."""
+    from video_inference.close_contact import rts_smooth_keypoints
+
+    n_frames = 16
+    kps = np.zeros((n_frames, 1, 17, 3), dtype=np.float32)
+    ts = np.arange(n_frames, dtype=np.float64) * 0.2
+    for t in range(n_frames):
+        cx = 600.0 if t < 8 else 200.0
+        kps[t, 0, :, 0] = cx
+        kps[t, 0, :, 1] = np.linspace(150.0, 350.0, 17)
+        kps[t, 0, :, 2] = 0.90
+
+    out, stats = rts_smooth_keypoints(kps, boxes=None, timestamps_s=ts)
+    assert stats["vel_outliers"] == 0
+    np.testing.assert_allclose(out[:8, 0, 0, 0], 600.0, atol=0.5)
+    np.testing.assert_allclose(out[8:, 0, 0, 0], 200.0, atol=0.5)
