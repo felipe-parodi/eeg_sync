@@ -98,7 +98,10 @@ file size; zips are usually 70 to 350 MB.
 
 **Check the clips first.** Each block has short overlay clips (start and end)
 with skeletons drawn. Make sure the boxes follow the parent and the child,
-not someone else or an object.
+not someone else or an object. If someone's legs or feet are hidden behind a
+table, beanbag, or the edge of the screen, the skeleton leaves those hidden
+parts blank on purpose — you do **not** need to exclude a task just because
+hidden legs are not drawn.
 
 **The verdict** next to each task says whether there is enough data:
 
@@ -185,6 +188,7 @@ Every column is described in [OUTPUTS.md](OUTPUTS.md); the zip also has a
 | You see | Likely cause | What to do |
 |---|---|---|
 | Low coverage in one camera only | That camera's view was blocked or the child was out of view | Use the other camera for that task |
+| Legs, feet, or an arm are not drawn in a clip | That body part is hidden behind furniture, toys, the other person, or the edge of the view | Nothing — this is expected. Keep the task as long as the boxes stay on the right people and the upper body is tracked. |
 | Boxes on the wrong person in a clip | A third person, or parent/child mixed up | Add an extra-person window, or re-submit and label more carefully |
 | A box on an object | Something close to the lens | Exclude that block; fix camera placement next time |
 | The job failed | Shown on the job page with the stage that failed | Open "technical details" and send them to Felipe |

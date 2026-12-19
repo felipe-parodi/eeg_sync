@@ -49,6 +49,7 @@ class DetCache:
     image_size: tuple[int, int]
     clutter_scores: np.ndarray | None = None
     window_names: np.ndarray | None = None
+    rle_sigma: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -76,6 +77,8 @@ class DetCache:
             payload["clutter_scores"] = self.clutter_scores
         if self.window_names is not None:
             payload["window_names"] = np.asarray(self.window_names, dtype=str)
+        if self.rle_sigma is not None:
+            payload["rle_sigma"] = np.asarray(self.rle_sigma, dtype=np.float16)
         np.savez_compressed(path, **payload)
 
     @classmethod
@@ -89,6 +92,11 @@ class DetCache:
                 if "window_names" in data.files
                 else None
             )
+            rle_sigma = (
+                data["rle_sigma"].astype(np.float16, copy=False)
+                if "rle_sigma" in data.files
+                else None
+            )
             return cls(
                 frame_idx=data["frame_idx"],
                 timestamp_s=data["timestamp_s"],
@@ -100,6 +108,7 @@ class DetCache:
                 image_size=(width, height),
                 clutter_scores=clutter,
                 window_names=window_names,
+                rle_sigma=rle_sigma,
             )
 
     def to_frames(self, conf_min: float = 0.0) -> list:
@@ -190,6 +199,205 @@ def batch_reid_features(
 VALID_REID_MODELS = ("osnet", "siglip2", "hybrid")
 
 
+class _Yolo26SigmaHook:
+    """Safe forward hook capturing YOLO26 ``one2one_cv4_sigma`` RLE uncertainties.
+
+    Attached before ``Pose26.fuse()`` deletes ``one2one_cv4_sigma``; keeps a
+    reference to the trained 1x1 sigma heads and computes per-detection
+    ``(sigma_x, sigma_y)`` in image pixels with negligible overhead.
+    """
+
+    def __init__(self, head: Any, pose_head: Any, sigma_head: Any) -> None:
+        self._head = head
+        self._pose_head = pose_head
+        self._sigma_head = sigma_head
+        self._nl = len(sigma_head)
+        self._handles: list[Any] = []
+        self._level_sigmas: dict[int, Any] = {}
+        self.last_batch_y: np.ndarray | None = None
+        self.last_batch_sigma: np.ndarray | None = None
+        self.last_input_hw: tuple[float, float] | None = None
+        self._disabled = False
+
+        for lvl in range(self._nl):
+            self._handles.append(
+                pose_head[lvl].register_forward_hook(self._make_level_hook(lvl))
+            )
+        self._handles.append(head.register_forward_hook(self._head_hook))
+
+    def _make_level_hook(self, level_idx: int) -> Any:
+        def _hook(_module: Any, _inp: Any, output: Any) -> None:
+            if self._disabled:
+                return
+            try:
+                import torch
+
+                layer = self._sigma_head[level_idx]
+                with torch.no_grad():
+                    weight = getattr(layer, "weight", None)
+                    if weight is not None and (
+                        weight.device != output.device or weight.dtype != output.dtype
+                    ):
+                        layer.to(device=output.device, dtype=output.dtype)
+                    sig = layer(output)
+                    bs = int(sig.shape[0])
+                    n_ch = int(sig.shape[1])
+                    if n_ch != 34:
+                        return
+                    self._level_sigmas[level_idx] = sig.view(bs, 17, 2, -1)
+            except Exception:
+                self._disabled = True
+
+        return _hook
+
+    def _head_hook(self, module: Any, _inp: Any, output: Any) -> None:
+        if self._disabled:
+            self._level_sigmas.clear()
+            return
+        try:
+            if len(self._level_sigmas) != self._nl:
+                self._level_sigmas.clear()
+                return
+            import torch
+
+            levels = [self._level_sigmas[i] for i in range(self._nl)]
+            self._level_sigmas.clear()
+            raw = torch.cat(levels, dim=-1)  # (B, 17, 2, A)
+            sigma = torch.sigmoid(raw.float())
+            strides = getattr(module, "strides", None)
+            if strides is not None:
+                sigma = sigma * strides.float().reshape(1, 1, 1, -1)
+
+            y = output[0] if isinstance(output, tuple) else output
+            preds = (
+                output[1] if (isinstance(output, tuple) and len(output) > 1) else None
+            )
+            if not (isinstance(preds, dict) and "one2one" in preds):
+                return
+            scores_raw = preds["one2one"].get("scores")
+            if scores_raw is None:
+                return
+            scores = scores_raw.sigmoid().permute(0, 2, 1)
+            _, _, idx = module.get_topk_index(
+                scores, int(getattr(module, "max_det", 300))
+            )
+            sigma_perm = sigma.permute(0, 3, 1, 2)  # (B, A, 17, 2)
+            gather_idx = idx.unsqueeze(-1).expand(-1, -1, 17, 2)
+            topk_sigma = sigma_perm.gather(dim=1, index=gather_idx)
+
+            self.last_batch_y = y.detach().float().cpu().numpy()
+            self.last_batch_sigma = topk_sigma.detach().float().cpu().numpy()
+            shape = getattr(module, "shape", None)
+            stride = getattr(module, "stride", None)
+            if shape is not None and stride is not None and len(shape) >= 4:
+                s0 = float(stride[0])
+                self.last_input_hw = (float(shape[2]) * s0, float(shape[3]) * s0)
+        except Exception:
+            self._disabled = True
+            self._level_sigmas.clear()
+
+    def extract_for_results(
+        self,
+        images: Sequence[np.ndarray],
+        results: Sequence[Any],
+        conf_thr: float,
+        classes: Sequence[int] = (0,),
+    ) -> list[np.ndarray] | None:
+        """Align captured top-k RLE sigmas to the kept detections in ``results``."""
+        if (
+            self._disabled
+            or self.last_batch_y is None
+            or self.last_batch_sigma is None
+            or len(self.last_batch_y) != len(results)
+        ):
+            return None
+        try:
+            cls_arr = np.asarray(list(classes), dtype=int)
+            out: list[np.ndarray] = []
+            for img, res, y_img, sig_img in zip(
+                images, results, self.last_batch_y, self.last_batch_sigma
+            ):
+                confs = res.boxes.conf.cpu().numpy().astype(np.float32)
+                n_det = len(confs)
+                if n_det == 0:
+                    out.append(np.zeros((0, 17, 2), dtype=np.float16))
+                    continue
+
+                y_scores = y_img[:, 4]
+                y_cls = np.round(y_img[:, 5]).astype(int)
+                mask = (y_scores > float(conf_thr)) & np.isin(y_cls, cls_arr)
+                if int(mask.sum()) == n_det:
+                    matched = sig_img[mask]
+                else:
+                    # Fallback score-order matching when tie/max_det count differs.
+                    cand_idx = np.flatnonzero(np.isin(y_cls, cls_arr))
+                    used = np.zeros(len(cand_idx), dtype=bool)
+                    picked = np.full((n_det, 17, 2), np.nan, dtype=np.float32)
+                    for j, sc in enumerate(confs):
+                        if cand_idx.size == 0:
+                            break
+                        diffs = np.abs(y_scores[cand_idx] - float(sc))
+                        diffs = np.where(used, np.inf, diffs)
+                        best = int(np.argmin(diffs))
+                        if np.isfinite(diffs[best]) and diffs[best] < 1e-2:
+                            used[best] = True
+                            picked[j] = sig_img[cand_idx[best]]
+                    matched = picked
+
+                if (
+                    self.last_input_hw is not None
+                    and img.shape[0] > 0
+                    and img.shape[1] > 0
+                ):
+                    in_h, in_w = self.last_input_hw
+                    gain = min(in_h / float(img.shape[0]), in_w / float(img.shape[1]))
+                    if gain > 1e-6:
+                        matched = matched / gain
+                matched = np.clip(matched, 0.0, 65000.0).astype(np.float16)
+                out.append(matched)
+            self.last_batch_y = None
+            self.last_batch_sigma = None
+            return out
+        except Exception:
+            self._disabled = True
+            return None
+
+    def close(self) -> None:
+        """Remove all registered PyTorch forward hooks."""
+        for handle in self._handles:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+        self._handles.clear()
+        self._level_sigmas.clear()
+
+
+def attach_yolo26_sigma_hook(model: Any) -> _Yolo26SigmaHook | None:
+    """Attach a safe YOLO26 ``one2one_cv4_sigma`` forward hook before ``fuse()``.
+
+    Returns ``None`` on YOLO11, already-fused models, or mock objects.
+    """
+    try:
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "model", None)
+        if layers is None:
+            return None
+        head = layers[-1]
+        sigma_head = getattr(head, "one2one_cv4_sigma", None)
+        pose_head = getattr(head, "one2one_cv4", None)
+        if (
+            sigma_head is None
+            or pose_head is None
+            or len(sigma_head) == 0
+            or len(sigma_head) != len(pose_head)
+        ):
+            return None
+        return _Yolo26SigmaHook(head, pose_head, sigma_head)
+    except Exception:
+        return None
+
+
 def build_detection_cache(
     image_paths: Sequence[Path],
     frame_idx: Sequence[int],
@@ -241,6 +449,7 @@ def build_detection_cache(
 
     use_half = half and str(device).startswith("cuda")
     model = YOLO(resolve_weights(model_path))
+    sigma_hook = attach_yolo26_sigma_hook(model)
 
     reid: Any = None
     if reid_model in ("osnet", "hybrid"):
@@ -285,6 +494,8 @@ def build_detection_cache(
 
     offsets = [0]
     boxes, confs, kpts = [], [], []
+    rle_sigmas: list[np.ndarray] = []
+    sigma_active = sigma_hook is not None
     image_size = (0, 0)
     chunks = [paths[s : s + batch_size] for s in range(0, len(paths), batch_size)]
     pool = ThreadPoolExecutor(max_workers=8)
@@ -318,6 +529,14 @@ def build_detection_cache(
                 verbose=False,
                 classes=[0],
             )
+            if sigma_active and sigma_hook is not None:
+                batch_sigmas = sigma_hook.extract_for_results(
+                    images, results, conf_thr=conf, classes=(0,)
+                )
+                if batch_sigmas is not None:
+                    rle_sigmas.extend(batch_sigmas)
+                else:
+                    sigma_active = False
             chunk_boxes = []
             for image, result in zip(images, results):
                 image_size = (image.shape[1], image.shape[0])
@@ -346,6 +565,8 @@ def build_detection_cache(
         if pending_reid is not None:
             reid_results.append(pending_reid.result())
     finally:
+        if sigma_hook is not None:
+            sigma_hook.close()
         reid_pool.shutdown(wait=True)
         pool.shutdown(wait=True)
     emb_arrays = [pair[0] for pair in reid_results]
@@ -358,11 +579,17 @@ def build_detection_cache(
             if clutter_arrays
             else np.zeros(0, np.float32)
         )
+    all_boxes = np.concatenate(boxes) if boxes else np.zeros((0, 4), np.float32)
+    rle_sigma_arr: np.ndarray | None = None
+    if sigma_active and rle_sigmas:
+        cand_sigma = np.concatenate(rle_sigmas).astype(np.float16)
+        if len(cand_sigma) == len(all_boxes):
+            rle_sigma_arr = cand_sigma
     return DetCache(
         frame_idx=np.asarray(frame_idx),
         timestamp_s=np.asarray(timestamp_s, dtype=float),
         offsets=np.asarray(offsets),
-        boxes=np.concatenate(boxes) if boxes else np.zeros((0, 4), np.float32),
+        boxes=all_boxes,
         conf=np.concatenate(confs) if confs else np.zeros(0, np.float32),
         keypoints=np.concatenate(kpts) if kpts else np.zeros((0, 17, 3), np.float32),
         embeddings=(
@@ -377,6 +604,7 @@ def build_detection_cache(
             if window_names is not None
             else None
         ),
+        rle_sigma=rle_sigma_arr,
     )
 
 

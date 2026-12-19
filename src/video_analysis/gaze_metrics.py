@@ -92,6 +92,7 @@ def _attach_depth_columns(
     depth_maps_by_frame: Dict[int, np.ndarray],
     *,
     patch_radius_px: int = 4,
+    image_size: Optional[tuple[int, int]] = None,
 ) -> pd.DataFrame:
     """Attach metric depth columns ``p_gaze_z_m``, ``c_gaze_z_m``, ``p_z_m``, ``c_z_m``."""
     from gaze_analysis.depth_metric import sample_depth_patch
@@ -110,21 +111,39 @@ def _attach_depth_columns(
         dmap = depth_maps_by_frame.get(int(row.frame_idx))
         if dmap is None:
             continue
+        dm_h, dm_w = dmap.shape[:2]
+        if image_size is not None and image_size[0] > 0 and image_size[1] > 0:
+            sx = dm_w / float(image_size[0])
+            sy = dm_h / float(image_size[1])
+        else:
+            sx = 1.0
+            sy = 1.0
+        eff_rad = (
+            max(1, int(round(patch_radius_px * min(sx, sy))))
+            if patch_radius_px > 0
+            else 0
+        )
         p_gaze_z[i] = sample_depth_patch(
-            dmap, float(row.p_gx), float(row.p_gy), radius_px=patch_radius_px
+            dmap,
+            float(row.p_gx) * sx,
+            float(row.p_gy) * sy,
+            radius_px=eff_rad,
         )
         c_gaze_z[i] = sample_depth_patch(
-            dmap, float(row.c_gx), float(row.c_gy), radius_px=patch_radius_px
+            dmap,
+            float(row.c_gx) * sx,
+            float(row.c_gy) * sy,
+            radius_px=eff_rad,
         )
         p_pt = _box_center(row.p_head) or _box_center(row.p_body)
         if p_pt is not None:
             p_z[i] = sample_depth_patch(
-                dmap, p_pt[0], p_pt[1], radius_px=patch_radius_px
+                dmap, p_pt[0] * sx, p_pt[1] * sy, radius_px=eff_rad
             )
         c_pt = _box_center(row.c_head) or _box_center(row.c_body)
         if c_pt is not None:
             c_z[i] = sample_depth_patch(
-                dmap, c_pt[0], c_pt[1], radius_px=patch_radius_px
+                dmap, c_pt[0] * sx, c_pt[1] * sy, radius_px=eff_rad
             )
 
     out["p_gaze_z_m"] = p_gaze_z
@@ -209,6 +228,8 @@ def compute_per_block_gaze_metrics(
     delta_z_m: float = 0.20,
     camera_dir: Optional[Path] = None,
     depth_maps_by_frame: Optional[Dict[int, np.ndarray]] = None,
+    depth_cache_path: Optional[Path] = None,
+    save_depth_cache_path: Optional[Path] = None,
     device: str = "auto",
 ) -> Dict[str, Any]:
     """Compute gaze categories and convergence per block.
@@ -233,6 +254,10 @@ def compute_per_block_gaze_metrics(
             is not supplied).
         depth_maps_by_frame: Optional precomputed ``{frame_idx: depth_map}``
             dict (pure-CPU path for tests or cached depth).
+        depth_cache_path: Optional path to a precomputed ``depth_cache.npz``
+            (reused when present to avoid a redundant DA3METRIC-LARGE pass).
+        save_depth_cache_path: Optional path to save freshly predicted depth
+            maps into a compact ``depth_cache.npz`` for downstream sharing.
         device: Torch device string when lazily loading DA3METRIC-LARGE.
 
     Returns:
@@ -246,6 +271,13 @@ def compute_per_block_gaze_metrics(
     head_bboxes_df = extract_head_bboxes(pose_df, tracks_df, image_width, image_height)
 
     resolved_depth_maps = depth_maps_by_frame
+    if depth_gate and resolved_depth_maps is None and depth_cache_path is not None:
+        cache_p = Path(depth_cache_path)
+        if cache_p.is_file():
+            from gaze_analysis.depth_metric import load_depth_cache
+
+            resolved_depth_maps = load_depth_cache(cache_p, resize_to_orig=False)
+
     if depth_gate and resolved_depth_maps is None and camera_dir is not None:
         needed_frames: set[int] = set()
         for block in blocks:
@@ -261,6 +293,19 @@ def compute_per_block_gaze_metrics(
             depth_model=depth_model,
             device=device,
         )
+        if save_depth_cache_path is not None and resolved_depth_maps:
+            from gaze_analysis.depth_metric import save_depth_cache
+
+            save_depth_cache(Path(save_depth_cache_path), resolved_depth_maps)
+    elif (
+        depth_gate
+        and resolved_depth_maps
+        and save_depth_cache_path is not None
+        and not Path(save_depth_cache_path).is_file()
+    ):
+        from gaze_analysis.depth_metric import save_depth_cache
+
+        save_depth_cache(Path(save_depth_cache_path), resolved_depth_maps)
 
     for block in blocks:
         # Filter gaze data to block
@@ -288,7 +333,11 @@ def compute_per_block_gaze_metrics(
             child_id,
         )
         if depth_gate and resolved_depth_maps and not frames.empty:
-            frames = _attach_depth_columns(frames, resolved_depth_maps)
+            frames = _attach_depth_columns(
+                frames,
+                resolved_depth_maps,
+                image_size=(image_width, image_height),
+            )
         cat_df = (
             gaze_categories(frames, depth_gate=depth_gate, delta_z_m=delta_z_m)
             if not frames.empty
@@ -603,12 +652,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max |Z_gaze - Z_partner| in meters when --depth-gate is enabled.",
     )
     parser.add_argument(
+        "--depth-cache",
+        default=None,
+        type=str,
+        help="Optional precomputed depth_cache.npz to reuse when --depth-gate is enabled.",
+    )
+    parser.add_argument(
+        "--save-depth-cache",
+        default=None,
+        type=str,
+        help="Optional output path to save predicted depth maps as depth_cache.npz.",
+    )
+    parser.add_argument(
         "--device",
         default="auto",
         type=str,
         help="Device for optional DA3METRIC-LARGE inference (auto, cuda, cpu).",
     )
     return parser
+
+
+def _resolve_cache_path(camera_dir: Path, raw: Optional[str]) -> Optional[Path]:
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.is_absolute() else (camera_dir / p)
 
 
 def main() -> None:
@@ -656,6 +724,8 @@ def main() -> None:
         depth_model=args.depth_model,
         delta_z_m=args.delta_z_m,
         camera_dir=camera_dir,
+        depth_cache_path=_resolve_cache_path(camera_dir, args.depth_cache),
+        save_depth_cache_path=_resolve_cache_path(camera_dir, args.save_depth_cache),
         device=args.device,
     )
 

@@ -467,6 +467,234 @@ def depth_gate_gaze_labels(
 
 
 # ---------------------------------------------------------------------------
+# Compact shared depth cache (feeds both visibility.py and gaze_metrics.py)
+# ---------------------------------------------------------------------------
+
+DEFAULT_DEPTH_CACHE_MAX_WIDTH = 240
+_KP_NAME_TO_IDX: dict[str, int] = {f"kp_{k:03d}": k for k in range(17)}
+
+
+def save_depth_cache(
+    path: Path | str,
+    depth_maps_by_frame: dict[int, np.ndarray],
+    *,
+    max_width: int | None = DEFAULT_DEPTH_CACHE_MAX_WIDTH,
+) -> Path:
+    """Save per-frame metric depth maps as a compact ``float16`` ``.npz`` cache.
+
+    Args:
+        path: Output ``.npz`` file path (e.g. ``intermediate/depth_cache.npz``).
+        depth_maps_by_frame: Mapping ``{frame_idx: (H, W) depth_map_m}``.
+        max_width: Optional maximum width for downsampling before ``float16``
+            storage (preserves aspect ratio; ``None`` keeps native resolution).
+
+    Returns:
+        Written cache path.
+    """
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not depth_maps_by_frame:
+        np.savez_compressed(
+            out_path,
+            frame_idx=np.zeros(0, dtype=np.int32),
+            depth_maps=np.zeros((0, 0, 0), dtype=np.float16),
+            orig_size=np.zeros(2, dtype=np.int32),
+        )
+        return out_path
+
+    ordered = sorted(int(f) for f in depth_maps_by_frame.keys())
+    first = np.asarray(depth_maps_by_frame[ordered[0]], dtype=np.float32)
+    orig_h, orig_w = int(first.shape[0]), int(first.shape[1])
+
+    target_w, target_h = orig_w, orig_h
+    if max_width is not None and orig_w > int(max_width) > 0:
+        target_w = int(max_width)
+        target_h = max(1, int(round(orig_h * (target_w / float(orig_w)))))
+
+    if (target_w, target_h) != (orig_w, orig_h):
+        import cv2
+
+        stacked = np.stack(
+            [
+                cv2.resize(
+                    np.asarray(depth_maps_by_frame[f], dtype=np.float32),
+                    (target_w, target_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+                for f in ordered
+            ],
+            axis=0,
+        )
+    else:
+        stacked = np.stack(
+            [np.asarray(depth_maps_by_frame[f], dtype=np.float32) for f in ordered],
+            axis=0,
+        )
+
+    stacked = np.where(np.isfinite(stacked), np.clip(stacked, 0.0, 65000.0), np.nan)
+    np.savez_compressed(
+        out_path,
+        frame_idx=np.asarray(ordered, dtype=np.int32),
+        depth_maps=stacked.astype(np.float16),
+        orig_size=np.asarray([orig_w, orig_h], dtype=np.int32),
+    )
+    return out_path
+
+
+def load_depth_cache(
+    path: Path | str,
+    *,
+    resize_to_orig: bool = True,
+    target_size: tuple[int, int] | None = None,
+) -> dict[int, np.ndarray]:
+    """Load per-frame metric depth maps written by :func:`save_depth_cache`.
+
+    Args:
+        path: Path to ``depth_cache.npz``.
+        resize_to_orig: When True (default) and ``target_size`` is omitted,
+            bilinearly upsample cached maps back to the stored ``orig_size``.
+            Set False to keep compact maps in RAM (coordinate scaling handled
+            by callers).
+        target_size: Optional ``(width, height)`` override to resize maps to.
+
+    Returns:
+        Dict mapping ``frame_idx -> (H, W) float32`` depth map in meters.
+    """
+    with np.load(Path(path), allow_pickle=False) as data:
+        frame_idx = data["frame_idx"].astype(np.int64)
+        maps = data["depth_maps"].astype(np.float32)
+        orig_size = (
+            tuple(int(v) for v in data["orig_size"].ravel()[:2])
+            if "orig_size" in data.files
+            else (0, 0)
+        )
+
+    if len(frame_idx) == 0:
+        return {}
+
+    desired: tuple[int, int] | None = None
+    if target_size is not None and target_size[0] > 0 and target_size[1] > 0:
+        desired = (int(target_size[0]), int(target_size[1]))
+    elif resize_to_orig and orig_size[0] > 0 and orig_size[1] > 0:
+        desired = orig_size
+
+    out: dict[int, np.ndarray] = {}
+    if desired is not None and (maps.shape[2], maps.shape[1]) != desired:
+        import cv2
+
+        for f, dmap in zip(frame_idx, maps):
+            out[int(f)] = cv2.resize(
+                dmap, desired, interpolation=cv2.INTER_LINEAR
+            ).astype(np.float32)
+    else:
+        for f, dmap in zip(frame_idx, maps):
+            out[int(f)] = np.asarray(dmap, dtype=np.float32)
+    return out
+
+
+def extract_keypoint_depth_cues(
+    depth_maps: dict[int, np.ndarray] | Path | str,
+    pose_df: Any,
+    *,
+    image_size: tuple[int, int] | None = None,
+    patch_radius_px: int = 4,
+) -> dict[str, np.ndarray]:
+    """Sample per-keypoint median metric depth ``kp_depth_m`` for ``visibility.py``.
+
+    Accepts either an in-memory ``{frame_idx: (H, W) depth_map}`` dict or a path
+    to ``depth_cache.npz``. Automatically scales pixel coordinates when the
+    cached depth map is downsampled relative to ``image_size`` (or the cache's
+    stored ``orig_size``).
+
+    Returns:
+        Dict with ``frame_idx`` ``(M,) int32``, ``track_id`` ``(M,) int32``,
+        and ``kp_depth_m`` ``(M, 17) float32`` (``nan`` where unavailable).
+    """
+    resolved_size = image_size
+    if isinstance(depth_maps, (str, Path)):
+        p = Path(depth_maps)
+        if not p.is_file():
+            return {
+                "frame_idx": np.zeros(0, dtype=np.int32),
+                "track_id": np.zeros(0, dtype=np.int32),
+                "kp_depth_m": np.zeros((0, 17), dtype=np.float32),
+            }
+        with np.load(p, allow_pickle=False) as data:
+            f_arr = data["frame_idx"].astype(np.int64)
+            m_arr = data["depth_maps"].astype(np.float32)
+            if resolved_size is None and "orig_size" in data.files:
+                sz = data["orig_size"].ravel()
+                if sz.size >= 2 and int(sz[0]) > 0 and int(sz[1]) > 0:
+                    resolved_size = (int(sz[0]), int(sz[1]))
+        maps_dict = {int(f): m_arr[i] for i, f in enumerate(f_arr)}
+    else:
+        maps_dict = {
+            int(f): np.asarray(m, dtype=np.float32) for f, m in depth_maps.items()
+        }
+
+    if pose_df is None or len(pose_df) == 0 or not maps_dict:
+        return {
+            "frame_idx": np.zeros(0, dtype=np.int32),
+            "track_id": np.zeros(0, dtype=np.int32),
+            "kp_depth_m": np.zeros((0, 17), dtype=np.float32),
+        }
+
+    kp_idx = pose_df["keypoint_name"].map(_KP_NAME_TO_IDX)
+    work = pose_df.assign(_k=kp_idx)
+    f_list: list[int] = []
+    t_list: list[int] = []
+    z_list: list[np.ndarray] = []
+
+    for (fidx, tid), grp in work.groupby(["frame_idx", "track_id"], sort=True):
+        f_int = int(fidx)
+        dmap = maps_dict.get(f_int)
+        if dmap is None or dmap.ndim != 2 or dmap.size == 0:
+            continue
+        dm_h, dm_w = dmap.shape
+        if resolved_size is not None and resolved_size[0] > 0 and resolved_size[1] > 0:
+            sx = dm_w / float(resolved_size[0])
+            sy = dm_h / float(resolved_size[1])
+        else:
+            sx = 1.0
+            sy = 1.0
+        eff_rad = (
+            max(1, int(round(patch_radius_px * min(sx, sy))))
+            if patch_radius_px > 0
+            else 0
+        )
+
+        z_vec = np.full(17, np.nan, dtype=np.float32)
+        ks = grp["_k"].to_numpy()
+        xs = grp["x_m"].to_numpy(dtype=np.float64)
+        ys = grp["y_m"].to_numpy(dtype=np.float64)
+        for k_val, x_val, y_val in zip(ks, xs, ys):
+            if k_val is None or (isinstance(k_val, float) and math.isnan(k_val)):
+                continue
+            if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                continue
+            k_int = int(k_val)
+            if 0 <= k_int < 17:
+                z_vec[k_int] = sample_depth_patch(
+                    dmap, x_val * sx, y_val * sy, radius_px=eff_rad
+                )
+        f_list.append(f_int)
+        t_list.append(int(tid))
+        z_list.append(z_vec)
+
+    if not f_list:
+        return {
+            "frame_idx": np.zeros(0, dtype=np.int32),
+            "track_id": np.zeros(0, dtype=np.int32),
+            "kp_depth_m": np.zeros((0, 17), dtype=np.float32),
+        }
+    return {
+        "frame_idx": np.asarray(f_list, dtype=np.int32),
+        "track_id": np.asarray(t_list, dtype=np.int32),
+        "kp_depth_m": np.stack(z_list, axis=0),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 1:1 Transformers loader & batched FP16 inference for DA3METRIC-LARGE
 # ---------------------------------------------------------------------------
 
