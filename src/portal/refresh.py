@@ -16,11 +16,13 @@ finished, still marked outdated) and is retried at the next start.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
+import uuid
 from datetime import date
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from portal.jobs import (
     CommandStep,
@@ -196,6 +198,96 @@ def refresh_steps(
     return steps
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write a JSON dict atomically via temp file + ``os.replace``."""
+    path = Path(path)
+    tmp = path.parent / (
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def backfill_session_config_exclusions(job_dir: Path) -> bool:
+    """Backfill input blocks and extra-person windows into ``session_config.json``.
+
+    Older portal jobs wrote ``input_analysis_blocks_by_camera`` and
+    ``extra_person_windows_by_camera`` into ``submission_metadata.json`` but
+    predated writing ``input_blocks_by_camera`` and
+    ``extra_person_windows_by_camera`` into ``session_config.json``. When those
+    fields are missing on refresh, copy them across atomically while preserving
+    every existing key in ``session_config.json`` so ``session_report`` can
+    populate ``excluded_seconds``.
+
+    Args:
+        job_dir: Portal job folder.
+
+    Returns:
+        True if ``session_config.json`` was updated, False otherwise.
+    """
+    job_dir = Path(job_dir)
+    config_path = job_dir / "session_config.json"
+    meta_path = job_dir / "submission_metadata.json"
+    if not config_path.is_file() or not meta_path.is_file():
+        return False
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict) or not isinstance(meta, dict):
+        return False
+
+    camera_ids: list[str] = []
+    for mapping in config.get("camera_mappings") or []:
+        if isinstance(mapping, dict) and mapping.get("camera_id"):
+            camera_ids.append(str(mapping["camera_id"]))
+    if not camera_ids and isinstance(config.get("session_blocks_by_camera"), dict):
+        camera_ids = [str(k) for k in config["session_blocks_by_camera"]]
+    if not camera_ids and isinstance(meta.get("videos"), dict):
+        camera_ids = [str(k) for k in meta["videos"]]
+
+    changed = False
+    if not config.get("input_blocks_by_camera"):
+        raw_input_blocks = meta.get("input_blocks_by_camera") or meta.get(
+            "input_analysis_blocks_by_camera"
+        )
+        if isinstance(raw_input_blocks, dict) and raw_input_blocks:
+            config["input_blocks_by_camera"] = raw_input_blocks
+            changed = True
+        else:
+            legacy_blocks = meta.get("input_analysis_blocks")
+            if isinstance(legacy_blocks, list) and legacy_blocks and camera_ids:
+                config["input_blocks_by_camera"] = {
+                    cam: list(legacy_blocks) for cam in camera_ids
+                }
+                changed = True
+
+    if not config.get("extra_person_windows_by_camera"):
+        raw_exclusions = meta.get("extra_person_windows_by_camera")
+        if isinstance(raw_exclusions, dict) and raw_exclusions:
+            config["extra_person_windows_by_camera"] = raw_exclusions
+            changed = True
+        else:
+            legacy_exclusions = meta.get("extra_person_windows")
+            if isinstance(legacy_exclusions, list) and legacy_exclusions and camera_ids:
+                config["extra_person_windows_by_camera"] = {
+                    cam: list(legacy_exclusions) for cam in camera_ids
+                }
+                changed = True
+
+    if changed:
+        _atomic_write_json(config_path, config)
+    return changed
+
+
 def refresh_job(
     job_dir: Path,
     output_root: Path,
@@ -217,6 +309,7 @@ def refresh_job(
     """
     job_dir = Path(job_dir)
     session_id = str(_session_id(job_dir))
+    backfill_session_config_exclusions(job_dir)
     log_path = job_dir / "job.log"
     with log_path.open("a", encoding="utf-8") as log:
         log.write(

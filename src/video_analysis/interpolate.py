@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -369,9 +370,12 @@ def _read_achieved_fps(camera_dir: Path) -> Optional[float]:
         return None
     try:
         info = json.loads(info_path.read_text(encoding="utf-8"))
-        val = info.get("achieved_fps")
-        if val is not None and float(val) > 0:
-            return float(val)
+        for key in ("achieved_frame_rate", "achieved_fps"):
+            val = info.get(key)
+            if val is not None:
+                fps = float(val)
+                if math.isfinite(fps) and fps > 0:
+                    return fps
     except Exception:
         pass
     return None
