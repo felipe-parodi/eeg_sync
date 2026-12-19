@@ -39,6 +39,8 @@ class InterpolationConfig:
     tracks_output: str = "tracks_2d_interpolated.csv"
     pose_output: str = "pose_3d_interpolated.csv"
     summary_output: str = "interpolation_summary.json"
+    fill_confidence: Optional[float] = None
+    min_endpoint_conf: float = 0.30
 
 
 def _validate_required_columns(
@@ -100,6 +102,7 @@ def _interpolate_group(
     window_by_time: Optional[Dict[float, str]] = None,
     confidence_column: Optional[str] = None,
     fill_confidence: Optional[float] = None,
+    min_endpoint_conf: Optional[float] = None,
 ) -> pd.DataFrame:
     """Fill one track (or one keypoint) at the target times.
 
@@ -109,6 +112,14 @@ def _interpolate_group(
     ``max_gap_seconds``, and (when blocks are known) both observations and the
     target are in the same block. Longer gaps stay empty: nothing is filled
     partway into them. Observed rows are always kept.
+
+    When ``min_endpoint_conf`` is supplied (for pose keypoints), linear
+    bridging is gated on BOTH bracketing observations having finite
+    coordinates and visibility/confidence ``>= min_endpoint_conf``. When either
+    bracketing observation is occluded, a finite row is still emitted using
+    nearest-observation coordinates with zero confidence/visibility and
+    ``vis_state = "occluded"`` (when present), preserving the 17-keypoints-per-
+    person-frame invariant without linearly interpolating occluded noise.
 
     Args:
         group_df: Rows for one track or one track/keypoint.
@@ -121,6 +132,8 @@ def _interpolate_group(
         fill_confidence: If set alongside ``confidence_column``, assign this
             explicit confidence (e.g. ``0.0``) to interpolated gap rows
             instead of linearly fabricating high detector confidence.
+        min_endpoint_conf: Optional minimum visibility/confidence required on
+            both bracketing endpoints to allow linear coordinate bridging.
 
     Returns:
         One row per observed or filled time, with an ``interpolated`` flag.
@@ -149,10 +162,16 @@ def _interpolate_group(
     values[observed] = obs_v[pos[observed]]
 
     fill = np.zeros(len(target), dtype=bool)
+    bridged_fill = np.zeros(len(target), dtype=bool)
+    occluded_fill = np.zeros(len(target), dtype=bool)
+    nearest_obs = np.full(len(target), -1, dtype=int)
+
     if max_gap_seconds > 0 and len(obs_t) >= 2:
         has_both = (~observed) & (pos > 0) & (pos < len(obs_t))
-        prev_t = np.where(has_both, obs_t[np.clip(pos - 1, 0, None)], np.nan)
-        next_t = np.where(has_both, obs_t[np.clip(pos, None, len(obs_t) - 1)], np.nan)
+        prev_idx_all = np.clip(pos - 1, 0, len(obs_t) - 1)
+        next_idx_all = np.clip(pos, 0, len(obs_t) - 1)
+        prev_t = np.where(has_both, obs_t[prev_idx_all], np.nan)
+        next_t = np.where(has_both, obs_t[next_idx_all], np.nan)
         missing_span = next_t - prev_t - step
         fill = has_both & (missing_span <= max_gap_seconds + 1e-6)
         if window_by_time:
@@ -163,22 +182,142 @@ def _interpolate_group(
                 known = [w for w in (here, before, after) if w is not None]
                 if len(set(known)) > 1:
                     fill[i] = False
-        for col, col_name in enumerate(numeric_columns):
-            if (
-                fill_confidence is not None
-                and confidence_column is not None
-                and col_name == confidence_column
-            ):
-                values[fill, col] = float(fill_confidence)
-            else:
-                values[fill, col] = np.interp(target[fill], obs_t, obs_v[:, col])
+
+        if fill.any():
+            coord_cols = [
+                c
+                for c, name in enumerate(numeric_columns)
+                if confidence_column is None or name != confidence_column
+            ]
+            obs_coords_finite = (
+                np.all(np.isfinite(obs_v[:, coord_cols]), axis=1)
+                if coord_cols
+                else np.ones(len(obs_t), dtype=bool)
+            )
+            obs_score: Optional[np.ndarray] = None
+            if min_endpoint_conf is not None:
+                if "visibility_score" in indexed.columns:
+                    obs_score = indexed["visibility_score"].to_numpy(dtype=float)
+                elif (
+                    confidence_column is not None
+                    and confidence_column in indexed.columns
+                ):
+                    obs_score = indexed[confidence_column].to_numpy(dtype=float)
+
+            for i in np.flatnonzero(fill):
+                pi = int(prev_idx_all[i])
+                ni = int(next_idx_all[i])
+                dt_prev = float(target[i] - obs_t[pi])
+                dt_next = float(obs_t[ni] - target[i])
+                p_fin = bool(obs_coords_finite[pi])
+                n_fin = bool(obs_coords_finite[ni])
+
+                if p_fin and not n_fin:
+                    near_i = pi
+                elif n_fin and not p_fin:
+                    near_i = ni
+                elif dt_prev < dt_next - 1e-9:
+                    near_i = pi
+                elif dt_next < dt_prev - 1e-9:
+                    near_i = ni
+                elif obs_score is not None:
+                    p_sc = float(obs_score[pi]) if np.isfinite(obs_score[pi]) else -1.0
+                    n_sc = float(obs_score[ni]) if np.isfinite(obs_score[ni]) else -1.0
+                    near_i = pi if p_sc >= n_sc else ni
+                else:
+                    near_i = pi
+                nearest_obs[i] = near_i
+
+                both_valid = p_fin and n_fin
+                if (
+                    both_valid
+                    and min_endpoint_conf is not None
+                    and obs_score is not None
+                ):
+                    p_ok = bool(
+                        np.isfinite(obs_score[pi])
+                        and obs_score[pi] >= min_endpoint_conf
+                    )
+                    n_ok = bool(
+                        np.isfinite(obs_score[ni])
+                        and obs_score[ni] >= min_endpoint_conf
+                    )
+                    both_valid = p_ok and n_ok
+
+                if both_valid:
+                    bridged_fill[i] = True
+                    span = float(obs_t[ni] - obs_t[pi])
+                    alpha = dt_prev / span if span > 1e-12 else 0.0
+                    for col, col_name in enumerate(numeric_columns):
+                        if (
+                            fill_confidence is not None
+                            and confidence_column is not None
+                            and col_name == confidence_column
+                        ):
+                            values[i, col] = float(fill_confidence)
+                        else:
+                            values[i, col] = (1.0 - alpha) * obs_v[
+                                pi, col
+                            ] + alpha * obs_v[ni, col]
+                else:
+                    occluded_fill[i] = True
+                    for col, col_name in enumerate(numeric_columns):
+                        if (
+                            confidence_column is not None
+                            and col_name == confidence_column
+                        ):
+                            values[i, col] = 0.0
+                        else:
+                            values[i, col] = obs_v[near_i, col]
 
     keep = observed | fill
-    expanded = indexed.reindex(target[keep])
+    expanded = indexed.reindex(target[keep]).reset_index(drop=True)
     expanded[numeric_columns] = values[keep]
-    expanded["interpolated"] = ~observed[keep]
+
+    kept_obs = observed[keep]
+    kept_bridged = bridged_fill[keep]
+    kept_occluded = occluded_fill[keep]
+    kept_fill = kept_bridged | kept_occluded
+    kept_nearest = nearest_obs[keep]
+
+    orig_interp = np.zeros(len(expanded), dtype=bool)
+    if "interpolated" in indexed.columns:
+        obs_interp = indexed["interpolated"].fillna(False).astype(bool).to_numpy()
+        orig_interp[kept_obs] = obs_interp[pos[keep][kept_obs]]
+    expanded["interpolated"] = orig_interp | (~kept_obs)
     expanded["timestamp_s"] = target[keep]
-    return expanded.reset_index(drop=True)
+
+    if kept_fill.any():
+        if "visibility_score" in expanded.columns:
+            expanded.loc[kept_fill, "visibility_score"] = 0.0
+        if "raw_keypoint_confidence" in expanded.columns:
+            expanded.loc[kept_fill, "raw_keypoint_confidence"] = 0.0
+        if "vis_state" in expanded.columns:
+            if kept_bridged.any():
+                expanded.loc[kept_bridged, "vis_state"] = "inferred"
+            if kept_occluded.any():
+                expanded.loc[kept_occluded, "vis_state"] = "occluded"
+        handled = {
+            *numeric_columns,
+            "interpolated",
+            "timestamp_s",
+            "frame_idx",
+            "track_id",
+            "track_label",
+            "keypoint_name",
+            "visibility_score",
+            "raw_keypoint_confidence",
+            "vis_state",
+        }
+        fill_rows = np.flatnonzero(kept_fill)
+        near_rows = kept_nearest[fill_rows]
+        for col in expanded.columns:
+            if col in handled:
+                continue
+            col_vals = indexed[col].to_numpy()
+            expanded.loc[fill_rows, col] = col_vals[near_rows]
+
+    return expanded
 
 
 def _assign_frame_indices(
@@ -218,14 +357,17 @@ def interpolate_tracks_2d(
         ],
         "tracks_2d",
     )
-    out_cols = [
+    base_cols = [
         "frame_idx",
         "timestamp_s",
         "track_id",
         "track_label",
         *TRACK_NUMERIC_COLUMNS,
-        "interpolated",
     ]
+    extra_cols = [
+        c for c in tracks_df.columns if c not in base_cols and c != "interpolated"
+    ]
+    out_cols = [*base_cols, "interpolated", *extra_cols]
     if tracks_df.empty or target_timestamps.size == 0:
         empty = tracks_df.copy()
         if "interpolated" not in empty.columns:
@@ -268,6 +410,7 @@ def interpolate_pose_3d(
     window_by_time: Optional[Dict[float, str]] = None,
     frame_idx_by_time: Optional[Dict[float, int]] = None,
     fill_confidence: Optional[float] = None,
+    min_endpoint_conf: float = 0.30,
 ) -> pd.DataFrame:
     _validate_required_columns(
         pose_df,
@@ -281,15 +424,18 @@ def interpolate_pose_3d(
         ],
         "pose_3d",
     )
-    out_cols = [
+    base_cols = [
         "frame_idx",
         "timestamp_s",
         "track_id",
         "track_label",
         "keypoint_name",
         *POSE_NUMERIC_COLUMNS,
-        "interpolated",
     ]
+    extra_cols = [
+        c for c in pose_df.columns if c not in base_cols and c != "interpolated"
+    ]
+    out_cols = [*base_cols, "interpolated", *extra_cols]
     if pose_df.empty or target_timestamps.size == 0:
         empty = pose_df.copy()
         if "interpolated" not in empty.columns:
@@ -308,6 +454,7 @@ def interpolate_pose_3d(
             window_by_time,
             confidence_column="keypoint_confidence",
             fill_confidence=fill_confidence,
+            min_endpoint_conf=min_endpoint_conf,
         )
         out["track_id"] = int(track_id)
         out["track_label"] = _mode_or_default(group["track_label"], "unknown")
@@ -412,10 +559,14 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
             target_fps=config.target_fps,
         )
 
-    # When gap-filling against real extracted frames (frame_index.csv), missing
-    # detections were not observed by the detector, so assign 0.0 confidence
-    # rather than fabricating ~0.9 interpolated confidence.
-    fill_confidence = 0.0 if has_frame_index else None
+    # When gap-filling against real extracted frames (frame_index.csv) or when
+    # explicitly configured (e.g. CLI default 0.0), missing detections were not
+    # observed by the detector, so assign explicit fill_confidence rather than
+    # fabricating ~0.9 interpolated confidence.
+    if config.fill_confidence is not None:
+        fill_confidence: Optional[float] = float(config.fill_confidence)
+    else:
+        fill_confidence = 0.0 if has_frame_index else None
 
     tracks_interp = interpolate_tracks_2d(
         tracks_df=tracks_df,
@@ -434,6 +585,7 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
         window_by_time=window_by_time,
         frame_idx_by_time=frame_idx_by_time,
         fill_confidence=fill_confidence,
+        min_endpoint_conf=config.min_endpoint_conf,
     )
 
     tracks_out = camera_dir / config.tracks_output
@@ -486,6 +638,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="interpolation_summary.json",
         type=str,
     )
+    parser.add_argument(
+        "--fill-confidence",
+        default=0.0,
+        type=float,
+        help="Confidence assigned to gap-filled rows (default: 0.0).",
+    )
+    parser.add_argument(
+        "--min-endpoint-conf",
+        default=0.30,
+        type=float,
+        help="Minimum endpoint visibility/confidence required to linearly "
+        "bridge missing pose frames (default: 0.30).",
+    )
     return parser
 
 
@@ -501,6 +666,8 @@ def main() -> None:
         tracks_output=args.tracks_output,
         pose_output=args.pose_output,
         summary_output=args.summary_output,
+        fill_confidence=args.fill_confidence,
+        min_endpoint_conf=args.min_endpoint_conf,
     )
     interpolate_camera_outputs(cfg)
 

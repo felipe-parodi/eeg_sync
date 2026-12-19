@@ -385,12 +385,13 @@ def test_conf_gate_preserves_high_confidence_positions():
 
 
 def test_conf_gate_smooths_low_confidence_positions():
-    """Low-confidence rows should be smoothed when conf_gate > 0."""
-    # Frame 2 has low confidence and a spike value.
+    """Bridged low-confidence rows are smoothed when conf_gate > 0; un-infilled occluded stay untouched."""
+    # Frame 2 is a bridged (interpolated=True) low-confidence row with a spike value.
     df = _make_pose_df(
         x_values=[10.0, 10.0, 50.0, 10.0, 10.0],
         confidences=[0.9, 0.9, 0.05, 0.9, 0.9],
     )
+    df["interpolated"] = [False, False, True, False, False]
     result = smooth_pose_3d(df, tau=_TAU_HALF, conf_gate=0.3)
     vals = result["x_m"].values
     # High-confidence frames should be untouched.
@@ -398,8 +399,19 @@ def test_conf_gate_smooths_low_confidence_positions():
     assert vals[1] == 10.0
     assert vals[3] == 10.0
     assert vals[4] == 10.0
-    # Low-confidence frame should be smoothed (pulled toward neighbors).
+    # Bridged low-confidence frame should be smoothed (pulled toward neighbors).
     assert vals[2] < 50.0
+
+    # Without interpolated=True, an un-infilled occluded frame stays untouched
+    # so occluded outliers never smear into drifting trajectories or bleed.
+    occ_df = _make_pose_df(
+        x_values=[10.0, 10.0, 50.0, 10.0, 10.0],
+        confidences=[0.9, 0.9, 0.05, 0.9, 0.9],
+    )
+    occ_result = smooth_pose_3d(occ_df, tau=_TAU_HALF, conf_gate=0.3)
+    np.testing.assert_array_equal(
+        occ_result["x_m"].values, [10.0, 10.0, 50.0, 10.0, 10.0]
+    )
 
 
 def test_conf_gate_zero_disables_gating():
