@@ -155,6 +155,75 @@ def block_coverage(
     }
 
 
+_UPPER_BODY_KP_NAMES: frozenset[str] = frozenset(f"kp_{k:03d}" for k in range(11))
+_LOWER_BODY_KP_NAMES: frozenset[str] = frozenset(f"kp_{k:03d}" for k in range(11, 17))
+_HIP_KP_NAMES: frozenset[str] = frozenset({"kp_011", "kp_012"})
+
+VIS_DIAGNOSTIC_COLUMNS: tuple[str, ...] = (
+    "upper_body_vis_parent",
+    "upper_body_vis_child",
+    "lower_body_vis_parent",
+    "lower_body_vis_child",
+    "hip_vis_parent",
+    "hip_vis_child",
+)
+
+
+def block_body_visibility(
+    block_pose: pd.DataFrame,
+    parent_id: int = 0,
+    child_id: int = 1,
+    *,
+    conf_thresh: float = 0.3,
+) -> Dict[str, float]:
+    """Per-region visibility shares over frames where both people are tracked.
+
+    Uses ``visibility_score`` when present, otherwise ``keypoint_confidence``.
+    Returns additive diagnostics (``upper_body_vis_parent/child``,
+    ``lower_body_vis_parent/child``, ``hip_vis_parent/child``) in ``[0, 1]``;
+    never alters ``quality_verdict`` or existing metric definitions.
+    """
+    if block_pose.empty or "keypoint_name" not in block_pose.columns:
+        return {}
+    score_col = (
+        "visibility_score"
+        if "visibility_score" in block_pose.columns
+        else "keypoint_confidence"
+    )
+    if score_col not in block_pose.columns:
+        return {}
+
+    key_col = "frame_idx" if "frame_idx" in block_pose.columns else "timestamp_s"
+    parent_rows = block_pose[block_pose["track_id"] == parent_id]
+    child_rows = block_pose[block_pose["track_id"] == child_id]
+    if parent_rows.empty or child_rows.empty:
+        return {}
+    both_keys = set(parent_rows[key_col].unique()) & set(child_rows[key_col].unique())
+    if not both_keys:
+        return {}
+
+    out: Dict[str, float] = {}
+    groups: tuple[tuple[str, frozenset[str]], ...] = (
+        ("upper_body", _UPPER_BODY_KP_NAMES),
+        ("lower_body", _LOWER_BODY_KP_NAMES),
+        ("hip", _HIP_KP_NAMES),
+    )
+    for role, sub_df in (
+        ("parent", parent_rows[parent_rows[key_col].isin(both_keys)]),
+        ("child", child_rows[child_rows[key_col].isin(both_keys)]),
+    ):
+        kp_series = sub_df["keypoint_name"]
+        scores = pd.to_numeric(sub_df[score_col], errors="coerce").to_numpy(dtype=float)
+        for grp_name, kp_set in groups:
+            mask = kp_series.isin(kp_set).to_numpy()
+            if not np.any(mask):
+                continue
+            vals = scores[mask]
+            vis_share = float(np.mean(np.isfinite(vals) & (vals >= conf_thresh)))
+            out[f"{grp_name}_vis_{role}"] = round(vis_share, 4)
+    return out
+
+
 def _finite_or_none(value: Any) -> Optional[float]:
     """``float(value)`` when it is a finite number, else None."""
     try:
@@ -316,6 +385,7 @@ def compute_per_block_metrics(
 
         # Per-block summary
         stats: Dict[str, Any] = {"block": block.name, **coverage}
+        stats.update(block_body_visibility(block_pose, parent_id, child_id))
         if not prox.empty:
             dist = prox["torso_distance_px"]
             stats["proximity_mean"] = float(dist.mean())

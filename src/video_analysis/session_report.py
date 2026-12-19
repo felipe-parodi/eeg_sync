@@ -34,6 +34,7 @@ from video_analysis.pose_metrics import (  # noqa: F401 (re-exported names)
     METRICS_VERSION,
     MIN_SYNC_WINDOWS,
     TASK_SYNC_CHANCE_CSV,
+    VIS_DIAGNOSTIC_COLUMNS,
     body_scaled_proximity,
     quality_verdict,
     task_name,
@@ -340,6 +341,23 @@ def collect_task_rows(
             )
         if "longest_segment_s" in parts:
             row["longest_segment_s"] = float(parts["longest_segment_s"].max())
+
+        # Pool additive per-region visibility diagnostics weighted by both-tracked frames.
+        if "frames_with_both" in parts:
+            vis_weight = pd.to_numeric(parts["frames_with_both"], errors="coerce")
+        elif "block_frames" in parts:
+            vis_weight = pd.to_numeric(parts["block_frames"], errors="coerce")
+        else:
+            vis_weight = pd.Series(1.0, index=parts.index)
+        if not (vis_weight.fillna(0) > 0).any():
+            vis_weight = pd.Series(1.0, index=parts.index)
+        for col in VIS_DIAGNOSTIC_COLUMNS:
+            if col in parts.columns and parts[col].notna().any():
+                val = _weighted_mean(
+                    pd.to_numeric(parts[col], errors="coerce"), vis_weight
+                )
+                if not _is_missing(val):
+                    row[col] = round(float(val), 4)
 
         prox = _read_csv(
             camera_dir / "pose_metrics_proximity.csv", dtype={"block": str}
@@ -756,6 +774,51 @@ def _fmt_duration(seconds: Any) -> str:
     return f"{minutes} min {secs} s" if secs else f"{minutes} min"
 
 
+def _visibility_note(row: pd.Series) -> str:
+    """Calm muted note for hidden lower limbs, or rare warning if upper body is hidden."""
+    up_p = row.get("upper_body_vis_parent")
+    up_c = row.get("upper_body_vis_child")
+    lo_p = row.get("lower_body_vis_parent")
+    lo_c = row.get("lower_body_vis_child")
+
+    avail_up = [float(v) for v in (up_p, up_c) if not _is_missing(v)]
+    if not avail_up:
+        return ""
+    upper_both = min(avail_up)
+    if upper_both < 0.70:
+        pct = int(round((1.0 - max(0.0, upper_both)) * 100))
+        return (
+            f"Upper body was partly hidden for {pct}% of this task — "
+            "watch the clips to check that the torso is tracked cleanly."
+        )
+    if upper_both < 0.80:
+        return ""
+
+    child_low = (not _is_missing(lo_c)) and (float(lo_c) < 0.50)
+    parent_low = (not _is_missing(lo_p)) and (float(lo_p) < 0.50)
+    if child_low and parent_low:
+        return (
+            "Lower bodies were out of view for much of this task "
+            "(normal when seated or behind furniture). Distance, movement, "
+            "and gaze still use visible body parts."
+        )
+    if child_low:
+        pct = int(round((1.0 - max(0.0, float(lo_c))) * 100))
+        return (
+            f"Child's lower body was out of view for {pct}% of this task "
+            "(normal when seated or behind furniture). Distance, movement, "
+            "and gaze still use visible body parts."
+        )
+    if parent_low:
+        pct = int(round((1.0 - max(0.0, float(lo_p))) * 100))
+        return (
+            f"Parent's lower body was out of view for {pct}% of this task "
+            "(normal when seated or behind furniture). Distance, movement, "
+            "and gaze still use visible body parts."
+        )
+    return ""
+
+
 def _verdict_cell(row: pd.Series) -> str:
     """Verdict chip (text and symbol) with its reasons as plain sentences."""
     verdict = row.get("quality_verdict")
@@ -766,12 +829,16 @@ def _verdict_cell(row: pd.Series) -> str:
         f'<span class="chip chip--{kind}"><span class="chip__icon" '
         f'aria-hidden="true">{glyph}</span>{label}</span>'
     )
+    parts = [chip]
     reasons = row.get("quality_reasons")
-    if _is_missing(reasons) or not str(reasons).strip():
-        return chip
-    sentences = [r.strip() for r in str(reasons).split(";") if r.strip()]
-    text = " ".join(f"{s[0].upper()}{s[1:]}." for s in sentences)
-    return f'{chip}<div class="reasons">{html.escape(text)}</div>'
+    if not _is_missing(reasons) and str(reasons).strip():
+        sentences = [r.strip() for r in str(reasons).split(";") if r.strip()]
+        text = " ".join(f"{s[0].upper()}{s[1:]}." for s in sentences)
+        parts.append(f'<div class="reasons">{html.escape(text)}</div>')
+    vis_note = _visibility_note(row)
+    if vis_note:
+        parts.append(f'<div class="reasons">{html.escape(vis_note)}</div>')
+    return "".join(parts)
 
 
 def _clip_groups(camera_dir: Path, blocks: list[str]) -> list[tuple[str, list[Path]]]:
@@ -947,9 +1014,12 @@ def render_report_html(
         )
         media.append(
             f'<section class="card"><h2>{cam}: clips and figures</h2>'
-            '<p class="muted">Overlay clips show the video with skeletons drawn. '
-            "Check that the boxes follow the parent and the child, not someone "
-            "else or an object.</p>"
+            '<p class="muted">Overlay clips show the video with boxes and '
+            "skeletons drawn. Check that the boxes follow the parent and the "
+            "child, not someone else or an object. Body parts hidden behind "
+            "furniture, another person, or the edge of the frame are left "
+            "undrawn on purpose — that is normal and does not mean tracking "
+            "failed.</p>"
             f"{_clips_html(camera_dir, blocks)}"
             f'<div class="figs">{figures}</div></section>'
         )
@@ -1007,6 +1077,11 @@ measure with the child's movement taken from other moments. A value above
 chance means more synchrony than that reference; it is not a significance
 test. It is not shown when there are fewer
 than {MIN_SYNC_WINDOWS} unbroken 20-second stretches.</li>
+<li><strong>Hidden body parts</strong>: When arms, legs, or feet are blocked by
+furniture, toys, or the edge of the camera view, those parts are left out of
+the overlay and out of movement measurements automatically. Distance, movement
+synchrony, and gaze rely on the visible parts of the body, so a seated child
+whose legs are hidden still gives usable data.</li>
 {gaze_note}
 </ul>
 </section>
