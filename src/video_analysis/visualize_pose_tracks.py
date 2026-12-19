@@ -110,7 +110,7 @@ def _resolve_output_fps(frames_dir: Path, configured_fps: Optional[float]) -> fl
     if info_path.is_file():
         try:
             info = json.loads(info_path.read_text(encoding="utf-8"))
-            for key in ("achieved_fps", "target_fps", "fps"):
+            for key in ("achieved_frame_rate", "achieved_fps", "target_fps", "fps"):
                 val = info.get(key)
                 if val is not None:
                     fps = float(val)

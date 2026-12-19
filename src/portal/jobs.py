@@ -143,6 +143,7 @@ class PortalJobConfig:
     frame_rate: float = PORTAL_DEFAULT_FRAME_RATE
     image_width: int = PORTAL_DEFAULT_IMAGE_WIDTH
     image_height: int = PORTAL_DEFAULT_IMAGE_HEIGHT
+    frame_sizes_by_camera: dict[str, list[int]] = field(default_factory=dict)
     max_persons: int = PORTAL_DEFAULT_MAX_PERSONS
     device: str = "cuda"
     model_path: str = PORTAL_DEFAULT_MODEL_PATH
@@ -671,6 +672,37 @@ def validate_direct_chunked_upload(
     return output_path
 
 
+def probe_camera_frame_sizes(config: PortalJobConfig) -> dict[str, list[int]]:
+    """Probe the extracted frame size for every active camera and update ``config``.
+
+    Updates ``config.frame_sizes_by_camera`` with each camera's ``[width, height]``
+    and keeps ``config.image_width`` / ``config.image_height`` synchronized to the
+    primary active camera (``active_camera_ids(config)[0]``) for backward
+    compatibility.
+
+    Args:
+        config: Portal job configuration (after phase 1 frame extraction).
+
+    Returns:
+        Mapping of ``camera_id -> [width, height]`` in pixels.
+    """
+    from gaze_analysis.config import frame_image_size
+
+    fallback = (config.image_width, config.image_height)
+    camera_ids = active_camera_ids(config)
+    sizes: dict[str, list[int]] = {}
+    for camera_id in camera_ids:
+        width, height = frame_image_size(
+            config.session_output_dir / camera_id,
+            fallback,
+        )
+        sizes[camera_id] = [int(width), int(height)]
+    config.frame_sizes_by_camera = sizes
+    primary_w, primary_h = sizes[camera_ids[0]]
+    config.image_width, config.image_height = primary_w, primary_h
+    return sizes
+
+
 def write_session_config(config: PortalJobConfig) -> None:
     """Write the session_config.json consumed by downstream CLIs.
 
@@ -682,7 +714,7 @@ def write_session_config(config: PortalJobConfig) -> None:
         camera_mappings.append(
             {"camera_id": camera_id, "parent_track_id": 0, "child_track_id": 1}
         )
-    payload = {
+    payload: dict[str, Any] = {
         "session_id": config.session_id,
         "output_dir": str(config.session_output_dir),
         "image_width": config.image_width,
@@ -703,6 +735,11 @@ def write_session_config(config: PortalJobConfig) -> None:
             for camera_id, windows in config.extra_person_windows_by_camera.items()
         },
     }
+    if config.frame_sizes_by_camera:
+        payload["frame_sizes_by_camera"] = {
+            camera_id: [int(size[0]), int(size[1])]
+            for camera_id, size in config.frame_sizes_by_camera.items()
+        }
     config.session_config_path.parent.mkdir(parents=True, exist_ok=True)
     config.session_config_path.write_text(
         json.dumps(payload, indent=2), encoding="utf-8"
@@ -2271,14 +2308,9 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
             write_status(config.job_dir, running_status(step.name, phase=1))
             run_command_step(step, cwd=repo_root, log_path=log_path)
 
-        # Record the real frame size (uploads are often 960x540, not the
-        # 854x480 default); gaze head boxes are normalized by it.
-        from gaze_analysis.config import frame_image_size
-
-        config.image_width, config.image_height = frame_image_size(
-            config.session_output_dir / active_camera_ids(config)[0],
-            (config.image_width, config.image_height),
-        )
+        # Record the real frame size for every active camera (uploads can differ
+        # from the 854x480 default and even between camera A and camera B).
+        probe_camera_frame_sizes(config)
         # Use the frame rate extraction actually achieved from here on.
         config.frame_rate = achieved_session_frame_rate(config)
         write_session_config(config)

@@ -43,6 +43,8 @@ def fuse_person_keypoints(
     min_similarity: float = 0.5,
     min_refined_score: float = 0.3,
     box_width: float | None = None,
+    box_xyxy: Sequence[float] | np.ndarray | None = None,
+    max_oob_margin_frac: float = 0.15,
 ) -> tuple[np.ndarray, bool]:
     """Combine one person's YOLO and top-down keypoints.
 
@@ -57,6 +59,13 @@ def fuse_person_keypoints(
         box_width: Optional person box width in pixels. When supplied, OKS
             scale uses ``sqrt(box_width * box_height)`` (standard COCO area
             scale) instead of ``0.7 * box_height``.
+        box_xyxy: Optional person bounding box ``[x1, y1, x2, y2]`` in pixels.
+            When supplied, any refined joint landing more than
+            ``max_oob_margin_frac * max(box_w, box_h)`` outside the box is
+            rejected and falls back to the YOLO keypoint (preventing ViTPose
+            crop bleed onto an adjacent person).
+        max_oob_margin_frac: Allowed out-of-box margin as a fraction of
+            ``max(box_w, box_h)``.
 
     Returns:
         ``(keypoints, used_refined)``; confidences are always the YOLO ones.
@@ -69,7 +78,25 @@ def fuse_person_keypoints(
     if np.isnan(sim) or sim < min_similarity:
         return student.copy(), False
     fused = student.copy()
-    take = refined[:, 2] >= min_refined_score
+    take = (
+        (refined[:, 2] >= min_refined_score)
+        & np.isfinite(refined[:, 0])
+        & np.isfinite(refined[:, 1])
+    )
+    if box_xyxy is not None:
+        x1, y1, x2, y2 = (float(box_xyxy[i]) for i in range(4))
+        bw = max(x2 - x1, 0.0)
+        bh = max(y2 - y1, 0.0)
+        margin = max(0.0, float(max_oob_margin_frac)) * max(bw, bh)
+        in_bounds = (
+            (refined[:, 0] >= x1 - margin)
+            & (refined[:, 0] <= x2 + margin)
+            & (refined[:, 1] >= y1 - margin)
+            & (refined[:, 1] <= y2 + margin)
+        )
+        take = take & in_bounds
+    if not np.any(take):
+        return student.copy(), False
     fused[take, :2] = refined[take, :2]
     return fused, True
 
@@ -135,6 +162,7 @@ def refine_pose_table(
                     ref,
                     box_height=float(box[3] - box[1]),
                     box_width=float(box[2] - box[0]),
+                    box_xyxy=box,
                 )
                 if used:
                     xy[start : start + 17] = fused
