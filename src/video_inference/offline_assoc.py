@@ -331,11 +331,32 @@ def keypoint_similarity(
     return float(np.mean(np.exp(-d2 / (2 * scale**2 * k2))))
 
 
+_TORSO_KPS: tuple[int, ...] = (5, 6, 11, 12)
+_CLOSEUP_DEDUP_IOU: float = 0.75
+_TORSO_DEDUP_IOU: float = 0.65
+_TORSO_DEDUP_CENTER_FRAC: float = 0.15
+
+
+def _torso_center(kps: np.ndarray, vis_thresh: float = 0.3) -> np.ndarray | None:
+    """Mean ``(x, y)`` of visible COCO torso keypoints (5, 6, 11, 12), or ``None``."""
+    if kps.ndim != 2 or kps.shape[0] <= max(_TORSO_KPS):
+        return None
+    pts = [
+        kps[k, :2]
+        for k in _TORSO_KPS
+        if np.isfinite(kps[k, :2]).all() and float(kps[k, 2]) > vis_thresh
+    ]
+    if not pts:
+        return None
+    return np.mean(pts, axis=0)
+
+
 def dedup_frame(frame: FrameDetections, cfg: AssocConfig) -> np.ndarray:
     """Return indices of non-duplicate detections in one frame, by confidence.
 
     Unlike box NMS, two strongly overlapping boxes are both kept when their
-    skeletons differ (child on lap, hug), and dropped when the skeletons match.
+    skeletons differ (child on lap, hug), and dropped when the skeletons match
+    or when two near-identical close-up boxes overlap on the same person.
     """
     order = np.argsort(-frame.conf)
     order = order[frame.conf[order] >= cfg.conf_min]
@@ -343,11 +364,23 @@ def dedup_frame(frame: FrameDetections, cfg: AssocConfig) -> np.ndarray:
     keep: list[int] = []
     for j in order:
         duplicate = False
+        bj = frame.boxes[j]
+        hj = max(float(bj[3] - bj[1]), 1.0)
         for i in keep:
-            if iou[i, j] > cfg.dedup_iou:
+            if iou[i, j] > cfg.dedup_iou or iou[i, j] >= _CLOSEUP_DEDUP_IOU:
                 duplicate = True
                 break
             bi = frame.boxes[i]
+            hi = max(float(bi[3] - bi[1]), 1.0)
+            if iou[i, j] >= _TORSO_DEDUP_IOU:
+                tc_i = _torso_center(frame.keypoints[i])
+                tc_j = _torso_center(frame.keypoints[j])
+                if tc_i is not None and tc_j is not None:
+                    if float(
+                        np.linalg.norm(tc_i - tc_j)
+                    ) < _TORSO_DEDUP_CENTER_FRAC * min(hi, hj):
+                        duplicate = True
+                        break
             scale = float(np.sqrt(max((bi[2] - bi[0]) * (bi[3] - bi[1]), 1.0)))
             oks = keypoint_similarity(frame.keypoints[i], frame.keypoints[j], scale)
             if not np.isnan(oks) and oks > cfg.dedup_oks:
@@ -757,18 +790,54 @@ def _is_static_false_positive(
     return motion < cfg.static_max_motion
 
 
+_BORDERLINE_STATIC_CLUTTER_THR: float = 0.55
+_STATIONARY_MIN_S: float = 5.0
+_STATIONARY_MAX_MOTION_DIAG: float = 0.03
+
+
+def _is_stationary_tracklet(
+    tr: Tracklet,
+    times: np.ndarray,
+    *,
+    min_s: float = _STATIONARY_MIN_S,
+    max_motion_diag: float = _STATIONARY_MAX_MOTION_DIAG,
+) -> bool:
+    """Return True if a tracklet spans >= ``min_s`` with center std < ``max_motion_diag * diag``."""
+    if len(tr.frames) < 2:
+        return False
+    duration = float(times[tr.frames[-1]] - times[tr.frames[0]])
+    if duration < min_s:
+        return False
+    boxes = np.asarray(tr.boxes, dtype=np.float64)
+    centers = 0.5 * (boxes[:, :2] + boxes[:, 2:])
+    widths = np.maximum(boxes[:, 2] - boxes[:, 0], 1.0)
+    heights = np.maximum(boxes[:, 3] - boxes[:, 1], 1.0)
+    diag = float(np.median(np.hypot(widths, heights)))
+    motion = float(np.max(np.std(centers, axis=0))) / max(diag, 1.0)
+    return motion < max_motion_diag
+
+
 def _is_clutter_tracklet(tr: Tracklet, times: np.ndarray, cfg: AssocConfig) -> bool:
     """Decide whether a tracklet is background clutter.
 
     When ``cfg.siglip2_clutter_gate`` is enabled and the tracklet carries
     SigLIP 2 ``p_person_bank`` scores, rejects crops below ``cfg.clutter_bank_thr``
-    and rescues still-seated humans above it. Otherwise falls back to
-    :func:`_is_static_false_positive`.
+    as well as completely stationary borderline tracklets (``median < 0.55``
+    with near-zero motion over ``>= 5 s``), while keeping seated humans above
+    ``0.55`` and moving humans above ``cfg.clutter_bank_thr``. Otherwise falls
+    back to :func:`_is_static_false_positive`.
     """
     if cfg.siglip2_clutter_gate:
         med = tr.median_clutter_score()
         if med is not None:
-            return med < cfg.clutter_bank_thr
+            if med < cfg.clutter_bank_thr:
+                return True
+            if med < _BORDERLINE_STATIC_CLUTTER_THR and (
+                _is_static_false_positive(tr, times, cfg)
+                or _is_stationary_tracklet(tr, times)
+            ):
+                return True
+            return False
     return _is_static_false_positive(tr, times, cfg)
 
 
