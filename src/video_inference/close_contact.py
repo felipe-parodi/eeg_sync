@@ -1091,6 +1091,84 @@ def _find_invalid_runs(valid_seg: np.ndarray) -> list[tuple[int, int]]:
     return runs
 
 
+def _split_person_jump_segments(
+    time_segments: list[tuple[int, int]],
+    present_p: np.ndarray,
+    boxes_p: np.ndarray | None,
+    kps_p: np.ndarray,
+    valid_p: np.ndarray,
+    frame_h: np.ndarray,
+    *,
+    bbox_jump_diag_frac: float = 0.65,
+    pose_jump_h_frac: float = 0.65,
+) -> list[tuple[int, int]]:
+    """Split time segments on whole-body track jumps (e.g. ID swaps / camera cuts).
+
+    Without splitting on whole-body discontinuities, a bidirectional constant-velocity
+    RTS smoother smears and Gibbs-rings every joint (including the head) by 50-80 px
+    across a 1-frame track swap while jump-gated bbox smoothing snaps cleanly.
+    """
+    out_segments: list[tuple[int, int]] = []
+    for seg_s, seg_e in time_segments:
+        cur_s = seg_s
+        prev_t: int | None = None
+        for t in range(seg_s, seg_e):
+            if not present_p[t]:
+                continue
+            if prev_t is not None:
+                jumped = False
+                use_box = (
+                    boxes_p is not None
+                    and np.isfinite(boxes_p[prev_t]).all()
+                    and np.isfinite(boxes_p[t]).all()
+                )
+                if use_box and boxes_p is not None:
+                    b0 = boxes_p[prev_t]
+                    b1 = boxes_p[t]
+                    bw0 = max(float(b0[2] - b0[0]), 1.0)
+                    bh0 = max(float(b0[3] - b0[1]), 1.0)
+                    bw1 = max(float(b1[2] - b1[0]), 1.0)
+                    bh1 = max(float(b1[3] - b1[1]), 1.0)
+                    cx0, cy0 = 0.5 * (float(b0[0]) + float(b0[2])), 0.5 * (
+                        float(b0[1]) + float(b0[3])
+                    )
+                    cx1, cy1 = 0.5 * (float(b1[0]) + float(b1[2])), 0.5 * (
+                        float(b1[1]) + float(b1[3])
+                    )
+                    dist = float(np.hypot(cx1 - cx0, cy1 - cy0))
+                    diag = max(
+                        float(np.hypot(bw0, bh0)), float(np.hypot(bw1, bh1)), 1.0
+                    )
+                    ix1 = max(float(b0[0]), float(b1[0]))
+                    iy1 = max(float(b0[1]), float(b1[1]))
+                    ix2 = min(float(b0[2]), float(b1[2]))
+                    iy2 = min(float(b0[3]), float(b1[3]))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    if dist > bbox_jump_diag_frac * diag or (
+                        inter <= 0.0 and dist > 0.50 * max(bw0, bh0, bw1, bh1, 1.0)
+                    ):
+                        jumped = True
+                else:
+                    both_v = valid_p[prev_t] & valid_p[t]
+                    if int(both_v.sum()) >= 3:
+                        d_all = np.hypot(
+                            kps_p[t, both_v, 0] - kps_p[prev_t, both_v, 0],
+                            kps_p[t, both_v, 1] - kps_p[prev_t, both_v, 1],
+                        )
+                        med_jump = float(np.median(d_all))
+                        ref_h = max(float(frame_h[prev_t]), float(frame_h[t]), 1.0)
+                        if med_jump > pose_jump_h_frac * ref_h:
+                            jumped = True
+                if jumped:
+                    if t > cur_s:
+                        out_segments.append((cur_s, t))
+                    cur_s = t
+            prev_t = t
+        if seg_e > cur_s:
+            out_segments.append((cur_s, seg_e))
+    return out_segments
+
+
 def _split_bridgeable_subsegments(
     seg_s: int,
     seg_e: int,
@@ -1372,10 +1450,19 @@ def rts_smooth_keypoints(
                     valid[t, k] = True
                     stats["total_joint_frames"] += 1
 
-        # 1) Velocity / 1-frame teleport gate within each time-continuous segment.
+        person_segments = _split_person_jump_segments(
+            time_segments,
+            present_arr[:, p],
+            None if boxes_arr is None else boxes_arr[:, p, :],
+            arr[:, p, :, :2],
+            valid,
+            frame_h,
+        )
+
+        # 1) Velocity / 1-frame teleport gate within each jump-free time segment.
         for k in range(n_joints):
             pts = arr[:, p, k, :2]
-            for seg_s, seg_e in time_segments:
+            for seg_s, seg_e in person_segments:
                 for t in range(seg_s, seg_e):
                     if not valid[t, k]:
                         continue
@@ -1474,9 +1561,9 @@ def rts_smooth_keypoints(
                         stats["mask_steal_outliers"] += 1
 
         # 4) Zero-Lag Confidence-Weighted Bidirectional RTS Kalman Smoother per joint,
-        #    split on true time gaps and capped to short interior bridges <= max_bridge_s.
+        #    split on time gaps & whole-body track jumps and capped to <= max_bridge_s.
         for k in range(n_joints):
-            for seg_s, seg_e in time_segments:
+            for seg_s, seg_e in person_segments:
                 subsegments = _split_bridgeable_subsegments(
                     seg_s,
                     seg_e,
