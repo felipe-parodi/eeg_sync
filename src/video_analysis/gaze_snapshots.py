@@ -19,10 +19,14 @@ import numpy as np
 import pandas as pd
 
 from gaze_analysis.config import SessionBlock, frame_image_size, load_session_config
-from gaze_analysis.gaze_categories import INOUT_THRESHOLD
+from gaze_analysis.gaze_categories import (
+    INOUT_THRESHOLD,
+)
+from gaze_analysis.gaze_categories import (
+    load_gaze_heatmaps as load_gaze_heatmaps,
+)
 from gaze_analysis.gazelle_runner import (
-    _find_frame_paths,
-    _find_frame_paths_by_timestamp,
+    _resolve_frame_paths,
 )
 from video_analysis.visualize_pose_tracks import (
     DEBUG_OCCLUDED_ALPHA,
@@ -289,19 +293,7 @@ def generate_block_snapshots(
     Returns:
         List of saved file paths.
     """
-    frame_paths: Dict[int, Path] = dict(_find_frame_paths(camera_dir, frame_rate))
-    ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
-    if ts_frame_paths and not gaze_df.empty:
-        for fidx, ts in (
-            gaze_df[["frame_idx", "timestamp_s"]]
-            .drop_duplicates("frame_idx")
-            .itertuples(index=False)
-        ):
-            fidx_int = int(fidx)
-            if fidx_int not in frame_paths:
-                matched = ts_frame_paths.get(round(float(ts), 6))
-                if matched is not None:
-                    frame_paths[fidx_int] = matched
+    frame_paths: Dict[int, Path] = _resolve_frame_paths(camera_dir, frame_rate, gaze_df)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []

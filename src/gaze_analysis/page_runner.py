@@ -20,7 +20,6 @@ the frames (portal configs say 854x480 while portal frames are 960x540).
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,11 +36,18 @@ from gaze_analysis.config import (
     load_session_config,
     resolve_time_range,
 )
+from gaze_analysis.gaze_categories import (
+    load_gaze_heatmaps as load_gaze_heatmaps,
+)
+from gaze_analysis.gaze_categories import (
+    save_gaze_heatmaps,
+)
 from gaze_analysis.gaze_schema import GAZE_HEATMAP_COLUMNS
 from gaze_analysis.gazelle_runner import (
     _find_frame_paths,
     _find_frame_paths_by_timestamp,
     _resolve_device,
+    _resolve_frame_paths,
 )
 from gaze_analysis.head_bbox import extract_head_bboxes
 
@@ -181,12 +187,190 @@ def prepare_frame(
     return scene_arr, heads, boxes
 
 
-def load_page_model(model_name: str, device: str) -> Any:
+def _decode_rgb_u8_chw(frame_path: Path) -> Any:
+    """Decode an image to a ``(3, H, W)`` uint8 RGB torch tensor.
+
+    Uses ``torchvision.io.decode_jpeg`` (GIL-free C++ libjpeg-turbo) when
+    available, falling back cleanly to PIL on CPU-only environments or
+    non-JPEG images.
+    """
+    import torch
+
+    try:
+        from torchvision.io import ImageReadMode, decode_jpeg
+
+        raw = np.fromfile(frame_path, dtype=np.uint8)
+        return decode_jpeg(torch.from_numpy(raw), mode=ImageReadMode.RGB)
+    except Exception:
+        from PIL import Image
+
+        with Image.open(frame_path) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        return torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1).contiguous()
+
+
+def _decode_frame_for_gpu(
+    frame_path: Path, norm_boxes: Sequence[Sequence[float]]
+) -> Tuple[
+    Any,
+    List[Optional[Tuple[int, int, int, int]]],
+    List[Optional[Tuple[float, ...]]],
+]:
+    """Decode one frame to uint8 CHW tensor and precompute pixel/norm head boxes."""
+    img_u8 = _decode_rgb_u8_chw(frame_path)
+    height, width = int(img_u8.shape[1]), int(img_u8.shape[2])
+    pix_boxes: List[Optional[Tuple[int, int, int, int]]] = []
+    norm_out: List[Optional[Tuple[float, ...]]] = []
+    for norm_box in norm_boxes:
+        parsed = pixel_head_box(norm_box, width, height)
+        if parsed is None:
+            pix_boxes.append(None)
+            norm_out.append(None)
+        else:
+            pix_boxes.append(parsed[0])
+            norm_out.append(parsed[1])
+    return img_u8, pix_boxes, norm_out
+
+
+def _build_gpu_inputs(
+    decoded: Sequence[
+        Tuple[
+            Any,
+            List[Optional[Tuple[int, int, int, int]]],
+            List[Optional[Tuple[float, ...]]],
+        ]
+    ],
+    kept: Sequence[List[int]],
+    keep_frames: Sequence[int],
+    *,
+    device: str,
+    mean_gpu: Any,
+    std_gpu: Any,
+    in_dtype: Any,
+) -> Dict[str, Any]:
+    """Resize scenes & head crops on GPU via ``F.interpolate`` and normalize."""
+    import torch
+    import torch.nn.functional as nn_f
+
+    on_cuda = str(device).startswith("cuda")
+    kept_imgs = [decoded[j][0] for j in keep_frames]
+    same_shape = len({tuple(t.shape) for t in kept_imgs}) == 1
+    head_tensors: List[Any] = []
+
+    if same_shape:
+        batch_u8 = torch.stack(kept_imgs, dim=0)
+        if on_cuda:
+            batch_u8 = batch_u8.pin_memory()
+        imgs_f = batch_u8.to(device=device, non_blocking=on_cuda).float()
+        scenes_raw = nn_f.interpolate(
+            imgs_f,
+            size=SCENE_SIZE,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        )
+        scenes = ((scenes_raw * (1.0 / 255.0) - mean_gpu) / std_gpu).to(in_dtype)
+        for out_i, j in enumerate(keep_frames):
+            pix_boxes = decoded[j][1]
+            for idx_i in kept[j]:
+                box = pix_boxes[idx_i]
+                assert box is not None
+                x1, y1, x2, y2 = box
+                crop = imgs_f[out_i : out_i + 1, :, y1:y2, x1:x2]
+                head_tensors.append(
+                    nn_f.interpolate(
+                        crop,
+                        size=HEAD_SIZE,
+                        mode="bilinear",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                )
+    else:
+        scene_list: List[Any] = []
+        for j in keep_frames:
+            img_u8 = decoded[j][0].unsqueeze(0)
+            if on_cuda:
+                img_u8 = img_u8.pin_memory()
+            img_f = img_u8.to(device=device, non_blocking=on_cuda).float()
+            scene_list.append(
+                nn_f.interpolate(
+                    img_f,
+                    size=SCENE_SIZE,
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+            )
+            pix_boxes = decoded[j][1]
+            for idx_i in kept[j]:
+                box = pix_boxes[idx_i]
+                assert box is not None
+                x1, y1, x2, y2 = box
+                crop = img_f[:, :, y1:y2, x1:x2]
+                head_tensors.append(
+                    nn_f.interpolate(
+                        crop,
+                        size=HEAD_SIZE,
+                        mode="bilinear",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                )
+        scenes_raw = torch.cat(scene_list, dim=0)
+        scenes = ((scenes_raw * (1.0 / 255.0) - mean_gpu) / std_gpu).to(in_dtype)
+
+    heads_raw = torch.cat(head_tensors, dim=0)
+    heads = ((heads_raw * (1.0 / 255.0) - mean_gpu) / std_gpu).to(in_dtype)
+    return {
+        "images": scenes,
+        "head_images": [heads],
+        "bboxes": [[decoded[j][2][i] for i in kept[j]] for j in keep_frames],
+    }
+
+
+def _extract_batch_outputs(
+    out: Dict[str, Any], total_heads: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract all heatmaps and inout scores with a single fused ``.cpu()`` D2H."""
+    import torch
+
+    raw_hm = out["heatmap"]
+    if isinstance(raw_hm, torch.Tensor):
+        hm_cat = raw_hm.reshape(total_heads, raw_hm.shape[-2], raw_hm.shape[-1])
+    else:
+        hm_cat = torch.cat(
+            [h.reshape(-1, h.shape[-2], h.shape[-1]) for h in raw_hm], dim=0
+        )
+    hm_h, hm_w = int(hm_cat.shape[-2]), int(hm_cat.shape[-1])
+    raw_io = out.get("inout")
+    if raw_io is not None:
+        if isinstance(raw_io, torch.Tensor):
+            io_cat = raw_io.reshape(total_heads, 1)
+        else:
+            io_cat = torch.cat([t.reshape(-1) for t in raw_io], dim=0).reshape(
+                total_heads, 1
+            )
+        packed = (
+            torch.cat([hm_cat.float().reshape(total_heads, -1), io_cat.float()], dim=1)
+            .cpu()
+            .numpy()
+        )
+        hms_all = packed[:, :-1].reshape(total_heads, hm_h, hm_w)
+        inouts_all = packed[:, -1]
+    else:
+        hms_all = hm_cat.float().cpu().numpy()
+        inouts_all = np.ones(total_heads, dtype=np.float32)
+    return hms_all, inouts_all
+
+
+def load_page_model(model_name: str, device: str, *, half: bool = False) -> Any:
     """Load a PaGE checkpoint at its pinned revision.
 
     Args:
         model_name: Key of :data:`PAGE_MODELS` or a Hugging Face repo id.
         device: Torch device.
+        half: Cast model weights to native FP16 when running on CUDA.
 
     Returns:
         The model in eval mode on ``device``.
@@ -212,7 +396,10 @@ def load_page_model(model_name: str, device: str) -> Any:
             )
     finally:
         hf_logging.set_verbosity(old)
-    return model.eval().to(device)
+    model = model.eval().to(device)
+    if half and str(device).startswith("cuda") and hasattr(model, "half"):
+        model = model.half()
+    return model
 
 
 def _frame_size(frame_paths: Dict[int, Path]) -> Tuple[int, int]:
@@ -253,24 +440,15 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
     if not frame_paths and not ts_frame_paths:
         raise FileNotFoundError(f"No frames/frame_index.csv under {camera_dir}")
-    width, height = _frame_size(frame_paths or ts_frame_paths)
+    width, height = _frame_size(ts_frame_paths or frame_paths)
 
     head_df = extract_head_bboxes(
         pose_df, tracks_df, image_width=width, image_height=height
     )
     head_df = head_df[head_df["track_id"].isin(target_track_ids)].copy()
-    resolved_paths: Dict[int, Path] = dict(frame_paths)
-    if ts_frame_paths and not head_df.empty:
-        for fidx, ts in (
-            head_df[["frame_idx", "timestamp_s"]]
-            .drop_duplicates("frame_idx")
-            .itertuples(index=False)
-        ):
-            fidx_int = int(fidx)
-            if fidx_int not in resolved_paths:
-                matched = ts_frame_paths.get(round(float(ts), 6))
-                if matched is not None:
-                    resolved_paths[fidx_int] = matched
+    resolved_paths = _resolve_frame_paths(
+        camera_dir, session_config.frame_rate, head_df
+    )
     head_df = head_df[head_df["frame_idx"].isin(set(resolved_paths))].copy()
     t_start, t_end = resolve_time_range(
         session_config,
@@ -285,9 +463,12 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
         head_df = head_df[head_df["frame_idx"].isin(keep)].copy()
 
     device = _resolve_device(config.device)
-    use_half = config.half and str(device).startswith("cuda")
+    on_cuda = str(device).startswith("cuda")
+    use_half = config.half and on_cuda
     print(f"Loading PaGE model '{config.model_name}' on {device}...")
     model = load_page_model(config.model_name, device)
+    if use_half and hasattr(model, "half"):
+        model = model.half()
 
     groups = {int(k): g for k, g in head_df.groupby("frame_idx", sort=True)}
     frame_indices = sorted(groups)
@@ -303,9 +484,31 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     keys: List[str] = []
     print(f"Running PaGE on {len(frame_indices)} frames (batch_size={batch_size})...")
     started = time.perf_counter()
+
+    mean_gpu = (
+        torch.tensor(IMAGE_MEAN, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        if on_cuda
+        else None
+    )
+    std_gpu = (
+        torch.tensor(IMAGE_STD, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        if on_cuda
+        else None
+    )
+    in_dtype = torch.float16 if use_half else torch.float32
+
     with ThreadPoolExecutor(max_workers=8) as pool:
 
         def _prep(batch: List[int]) -> list:
+            if on_cuda:
+                return list(
+                    pool.map(
+                        lambda f: _decode_frame_for_gpu(
+                            resolved_paths[f], groups[f][box_cols].to_numpy()
+                        ),
+                        batch,
+                    )
+                )
             return list(
                 pool.map(
                     lambda f: prepare_frame(
@@ -325,60 +528,70 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
                 [i for i, b in enumerate(boxes) if b is not None]
                 for _, _, boxes in prepared
             ]
-            scenes = torch.from_numpy(np.stack([p[0] for p in prepared]))
-            heads = (
-                torch.from_numpy(
-                    np.stack([p[1][i] for p, idx in zip(prepared, kept) for i in idx])
-                )
-                if any(kept)
-                else None
-            )
-            if heads is None:
+            if not any(kept):
                 continue
-            inputs = {
-                "images": scenes.to(device),
-                "head_images": [heads.to(device)],
-                "bboxes": [[p[2][i] for i in idx] for p, idx in zip(prepared, kept)],
-            }
-            # Frames with no usable head still need a placeholder list entry.
-            if any(len(idx) == 0 for idx in kept):
-                keep_frames = [j for j, idx in enumerate(kept) if idx]
-                inputs["images"] = inputs["images"][keep_frames]
-                inputs["bboxes"] = [inputs["bboxes"][j] for j in keep_frames]
-            else:
-                keep_frames = list(range(len(batch)))
-            autocast_ctx = (
-                torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
-                if use_half
-                else contextlib.nullcontext()
-            )
-            with torch.inference_mode(), autocast_ctx:
+            keep_frames = [j for j, idx in enumerate(kept) if idx]
+            total_heads = sum(len(kept[j]) for j in keep_frames)
+
+            with torch.inference_mode():
+                if on_cuda:
+                    inputs = _build_gpu_inputs(
+                        prepared,
+                        kept,
+                        keep_frames,
+                        device=device,
+                        mean_gpu=mean_gpu,
+                        std_gpu=std_gpu,
+                        in_dtype=in_dtype,
+                    )
+                else:
+                    scenes = torch.from_numpy(
+                        np.stack([prepared[j][0] for j in keep_frames])
+                    )
+                    heads = torch.from_numpy(
+                        np.stack(
+                            [prepared[j][1][i] for j in keep_frames for i in kept[j]]
+                        )
+                    )
+                    inputs = {
+                        "images": scenes.to(device),
+                        "head_images": [heads.to(device)],
+                        "bboxes": [
+                            [prepared[j][2][i] for i in kept[j]] for j in keep_frames
+                        ],
+                    }
                 out = model(inputs)
-            for out_i, j in enumerate(keep_frames):
+                hms_all, inouts_all = _extract_batch_outputs(out, total_heads)
+
+            # Vectorized peak extraction across all heads in the batch.
+            hm_h, hm_w = hms_all.shape[1], hms_all.shape[2]
+            flat_hm = hms_all.reshape(total_heads, -1)
+            arg_max = flat_hm.argmax(axis=1)
+            peak_vals = flat_hm[np.arange(total_heads), arg_max]
+            peak_ys, peak_xs = np.divmod(arg_max, hm_w)
+            gxs = peak_xs.astype(np.float64) / float(hm_w - 1)
+            gys = peak_ys.astype(np.float64) / float(hm_h - 1)
+
+            cursor = 0
+            for j in keep_frames:
                 fidx = batch[j]
                 meta = groups[fidx].iloc[kept[j]]
-                hms = out["heatmap"][out_i].float().cpu().numpy()
-                inouts = (
-                    out["inout"][out_i].float().cpu().numpy()
-                    if out.get("inout") is not None
-                    else np.ones(len(meta), dtype=np.float32)
-                )
-                for k, row in enumerate(meta.itertuples(index=False)):
-                    gx, gy, peak = heatmap_peak(hms[k])
+                for row in meta.itertuples(index=False):
                     rows.append(
                         {
                             "frame_idx": int(row.frame_idx),
                             "timestamp_s": float(row.timestamp_s),
                             "track_id": int(row.track_id),
-                            "gaze_peak_x": gx,
-                            "gaze_peak_y": gy,
-                            "gaze_peak_value": peak,
-                            "inout_score": float(inouts[k]),
+                            "gaze_peak_x": float(gxs[cursor]),
+                            "gaze_peak_y": float(gys[cursor]),
+                            "gaze_peak_value": float(peak_vals[cursor]),
+                            "inout_score": float(inouts_all[cursor]),
                             "head_source": row.head_source,
                         }
                     )
-                    heatmaps.append(hms[k].astype(np.float16))
+                    heatmaps.append(hms_all[cursor])
                     keys.append(f"f{int(row.frame_idx):06d}_t{int(row.track_id)}")
+                    cursor += 1
             if (n + 1) % 20 == 0 or n + 1 == len(batches):
                 done = min((n + 1) * batch_size, len(frame_indices))
                 print(f"  Processed {done}/{len(frame_indices)} frames", flush=True)
@@ -390,11 +603,7 @@ def run_page_inference(config: PageConfig) -> Dict[str, Any]:
     npz_size_mb = 0.0
     if heatmaps:
         npz_path = out_dir / config.output_npz
-        np.savez_compressed(
-            npz_path,
-            heatmaps=np.stack(heatmaps).astype(np.float16, copy=False),
-            keys=np.array(keys),
-        )
+        save_gaze_heatmaps(npz_path, heatmaps, keys)
         npz_size_mb = npz_path.stat().st_size / (1024 * 1024)
 
     summary = {

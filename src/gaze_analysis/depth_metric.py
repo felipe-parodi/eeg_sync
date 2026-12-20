@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import math
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ DEFAULT_DA3_MODEL = "depth-anything/DA3METRIC-LARGE"
 DEFAULT_DA3_INPUT_SIZE: tuple[int, int] = (504, 280)  # (width, height) = 36x20 patches
 DEFAULT_HFOV_DEG = 86.0
 DEFAULT_DEPTH_GATE_DELTA_Z_M = 0.20
+DEFAULT_DA3_STRIDE = 2
 TORSO_KP_INDICES: tuple[int, ...] = (5, 6, 11, 12)
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -498,7 +500,7 @@ def save_depth_cache(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not depth_maps_by_frame:
-        np.savez_compressed(
+        np.savez(
             out_path,
             frame_idx=np.zeros(0, dtype=np.int32),
             depth_maps=np.zeros((0, 0, 0), dtype=np.float16),
@@ -547,7 +549,7 @@ def save_depth_cache(
         )
 
     stacked = np.where(np.isfinite(stacked), np.clip(stacked, 0.0, 65000.0), np.nan)
-    np.savez_compressed(
+    np.savez(
         out_path,
         frame_idx=np.asarray(ordered, dtype=np.int32),
         depth_maps=stacked.astype(np.float16),
@@ -1022,29 +1024,171 @@ def predict_metric_depth_batch(
 # ---------------------------------------------------------------------------
 
 
-def _list_indexed_frames(frames_dir: Path) -> list[tuple[int, Path]]:
-    """Return sorted ``(frame_idx, image_path)`` pairs from ``frames_dir``."""
+def _list_indexed_frames_with_ts(
+    frames_dir: Path,
+) -> list[tuple[int, Path, float | None]]:
+    """Return sorted ``(frame_idx, image_path, timestamp_s)`` tuples from ``frames_dir``."""
     frames_dir = Path(frames_dir)
     if not frames_dir.is_dir():
         return []
     index_csv = frames_dir / "frame_index.csv"
-    pairs: list[tuple[int, Path]] = []
+    items: list[tuple[int, Path, float | None]] = []
     if index_csv.is_file():
         import pandas as pd
 
         idx_df = pd.read_csv(index_csv)
         if {"frame_idx", "image_name"} <= set(idx_df.columns):
-            for fidx, img_name in zip(
-                idx_df["frame_idx"].astype(int), idx_df["image_name"].astype(str)
+            has_ts = "timestamp_s" in idx_df.columns
+            ts_iter = (
+                idx_df["timestamp_s"].to_numpy(dtype=float)
+                if has_ts
+                else [None] * len(idx_df)
+            )
+            for fidx, img_name, ts_val in zip(
+                idx_df["frame_idx"].astype(int),
+                idx_df["image_name"].astype(str),
+                ts_iter,
             ):
                 img_path = frames_dir / img_name
                 if img_path.is_file():
-                    pairs.append((int(fidx), img_path))
-            pairs.sort(key=lambda item: item[0])
-            return pairs
+                    t_opt = (
+                        float(ts_val)
+                        if ts_val is not None and math.isfinite(float(ts_val))
+                        else None
+                    )
+                    items.append((int(fidx), img_path, t_opt))
+            items.sort(key=lambda item: item[0])
+            return items
     for pos, img_path in enumerate(sorted(frames_dir.glob("*.jpg"))):
-        pairs.append((pos, img_path))
-    return pairs
+        items.append((pos, img_path, None))
+    return items
+
+
+def _list_indexed_frames(frames_dir: Path) -> list[tuple[int, Path]]:
+    """Return sorted ``(frame_idx, image_path)`` pairs from ``frames_dir``."""
+    return [(fidx, path) for fidx, path, _ in _list_indexed_frames_with_ts(frames_dir)]
+
+
+def _select_strided_keyframes(
+    items: Sequence[tuple[int, Path, float | None]],
+    stride: int,
+) -> tuple[list[int], list[list[int]]]:
+    """Split frames into contiguous segments and select strided keyframes per segment.
+
+    Always includes both endpoints of each contiguous segment so intermediate
+    frames are strictly linearly interpolated (never extrapolated or blended
+    across block boundaries).
+    """
+    n = len(items)
+    if n == 0:
+        return [], []
+    step = max(1, int(stride))
+
+    ts_list = [it[2] for it in items]
+    all_ts = all(t is not None and math.isfinite(t) for t in ts_list)
+    gap_thr: float | None = None
+    if all_ts and n >= 2:
+        ts_arr = np.asarray(ts_list, dtype=float)
+        diffs = np.diff(ts_arr)
+        pos = diffs[diffs > 0.0]
+        if pos.size > 0:
+            small = pos[pos <= 1.0]
+            med_dt = (
+                float(np.median(small)) if small.size > 0 else float(np.median(pos))
+            )
+            gap_thr = max(1.0, 3.0 * med_dt)
+
+    segments: list[list[int]] = [[0]]
+    for pos_i in range(1, n):
+        is_break = False
+        if gap_thr is not None:
+            t_prev = items[pos_i - 1][2]
+            t_curr = items[pos_i][2]
+            assert t_prev is not None and t_curr is not None
+            is_break = (t_curr - t_prev) > gap_thr
+        else:
+            is_break = (items[pos_i][0] - items[pos_i - 1][0]) > max(step * 2, 5)
+        if is_break:
+            segments.append([pos_i])
+        else:
+            segments[-1].append(pos_i)
+
+    kf_positions: list[int] = []
+    for seg in segments:
+        if step <= 1 or len(seg) <= 2:
+            kf_positions.extend(seg)
+        else:
+            seg_kfs = list(seg[::step])
+            if seg_kfs[-1] != seg[-1]:
+                seg_kfs.append(seg[-1])
+            kf_positions.extend(seg_kfs)
+    return kf_positions, segments
+
+
+def interpolate_strided_depth_maps(
+    items: Sequence[tuple[int, Path, float | None]],
+    segments: Sequence[Sequence[int]],
+    kf_maps: dict[int, np.ndarray],
+) -> dict[int, np.ndarray]:
+    """Linearly interpolate intermediate depth maps between strided keyframes."""
+    out: dict[int, np.ndarray] = dict(kf_maps)
+    for seg in segments:
+        avail = [pos for pos in seg if items[pos][0] in kf_maps]
+        if len(avail) < 2:
+            continue
+        seg_pos_to_rank = {pos: r for r, pos in enumerate(seg)}
+        for left_pos, right_pos in zip(avail[:-1], avail[1:]):
+            r_left = seg_pos_to_rank[left_pos]
+            r_right = seg_pos_to_rank[right_pos]
+            if r_right - r_left <= 1:
+                continue
+            z_left = kf_maps[items[left_pos][0]]
+            z_right = kf_maps[items[right_pos][0]]
+            t_left = items[left_pos][2]
+            t_right = items[right_pos][2]
+            use_ts = (
+                t_left is not None
+                and t_right is not None
+                and math.isfinite(t_left)
+                and math.isfinite(t_right)
+                and t_right > t_left
+            )
+            for mid_rank in range(r_left + 1, r_right):
+                mid_pos = seg[mid_rank]
+                f_mid = items[mid_pos][0]
+                if f_mid in out:
+                    continue
+                t_mid = items[mid_pos][2]
+                if use_ts and t_mid is not None and math.isfinite(t_mid):
+                    assert t_left is not None and t_right is not None
+                    alpha = float(
+                        np.clip((t_mid - t_left) / (t_right - t_left), 0.0, 1.0)
+                    )
+                else:
+                    alpha = float(mid_rank - r_left) / float(r_right - r_left)
+                out[f_mid] = (
+                    np.float32(1.0 - alpha) * z_left + np.float32(alpha) * z_right
+                ).astype(np.float32)
+    return out
+
+
+def _decode_rgb_u8_chw_for_da3(img_path: Path) -> Any | None:
+    """Decode one JPEG to ``(3, H, W)`` uint8 RGB tensor via torchvision (cv2 fallback)."""
+    import torch
+
+    try:
+        from torchvision.io import ImageReadMode, decode_jpeg
+
+        raw = np.fromfile(img_path, dtype=np.uint8)
+        return decode_jpeg(torch.from_numpy(raw), mode=ImageReadMode.RGB)
+    except Exception:
+        import cv2
+
+        bgr = cv2.imread(str(img_path))
+        if bgr is None:
+            return None
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).contiguous()
 
 
 def build_depth_cache_for_frames(
@@ -1055,13 +1199,15 @@ def build_depth_cache_for_frames(
     device: str = "auto",
     batch_size: int = 16,
     max_width: int = DEFAULT_DEPTH_CACHE_MAX_WIDTH,
+    stride: int = DEFAULT_DA3_STRIDE,
     predictor: Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]] | None = None,
 ) -> Path:
-    """Run DA3METRIC-LARGE once over extracted frames and save ``depth_cache.npz``.
+    """Run DA3METRIC-LARGE over extracted frames and save ``depth_cache.npz``.
 
-    Streams frames in batches and downsamples each predicted map immediately to
-    ``max_width`` (recording the real source ``orig_size``) so peak RAM stays
-    small even on long sessions.
+    Uses 8-thread async JPEG prefetch, temporal striding (``stride=2`` default
+    for 2.5 fps with linear temporal interpolation across intermediate frames),
+    pinned uint8 H2D + GPU resize/exp/area-pool on CUDA, and uncompressed
+    ``np.savez`` for fast I/O.
 
     Args:
         frames_dir: Directory holding extracted JPEGs and optional ``frame_index.csv``.
@@ -1070,6 +1216,8 @@ def build_depth_cache_for_frames(
         device: Torch device (``"auto"``, ``"cuda"``, ``"cuda:0"``, ``"cpu"``).
         batch_size: Frames per forward batch.
         max_width: Maximum width of cached ``float16`` depth maps (default 240).
+        stride: Run DA3 every N-th frame per contiguous segment and linearly
+            interpolate intermediate frames (default ``2``; ``1`` for every frame).
         predictor: Optional injectable callable ``images -> depth_maps`` for
             CPU unit testing without loading torch/DA3.
 
@@ -1078,66 +1226,205 @@ def build_depth_cache_for_frames(
     """
     import cv2
 
-    pairs = _list_indexed_frames(Path(frames_dir))
-    if not pairs:
+    items = _list_indexed_frames_with_ts(Path(frames_dir))
+    if not items:
         return save_depth_cache(output_path, {}, max_width=None)
 
-    run_batch: Callable[[Sequence[np.ndarray]], Sequence[np.ndarray]]
-    if predictor is not None:
-        run_batch = predictor
-    else:
+    stride_val = max(1, int(stride))
+    kf_positions, segments = _select_strided_keyframes(items, stride_val)
+    kf_pairs = [(items[pos][0], items[pos][1]) for pos in kf_positions]
+    step = max(1, int(batch_size))
+    batches = [kf_pairs[s : s + step] for s in range(0, len(kf_pairs), step)]
+
+    compact_maps: dict[int, np.ndarray] = {}
+    orig_size: tuple[int, int] | None = None
+    target_size: tuple[int, int] | None = None
+
+    def _compute_sizes(
+        orig_w: int, orig_h: int
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        if max_width and orig_w > int(max_width) > 0:
+            tw = int(max_width)
+            th = max(1, int(round(orig_h * (tw / float(orig_w)))))
+            return (orig_w, orig_h), (tw, th)
+        return (orig_w, orig_h), (orig_w, orig_h)
+
+    if predictor is None:
+        import torch
+        import torch.nn.functional as nn_f
+
         from video_inference.device import resolve_device
 
         resolved = resolve_device(device)
         if resolved == "cuda":
             resolved = "cuda:0"
+        on_cuda = str(resolved).startswith("cuda")
         model = load_da3_metric_large(depth_model, device=resolved)
 
-        def _predict(imgs: Sequence[np.ndarray]) -> list[np.ndarray]:
-            return predict_metric_depth_batch(
-                model,
-                imgs,
-                batch_size=len(imgs),
-                device=resolved,
-                resize_to_orig=False,
+        if on_cuda:
+            try:
+                model_dtype = next(model.parameters()).dtype
+            except (AttributeError, StopIteration):
+                model_dtype = torch.float16
+            in_w, in_h = DEFAULT_DA3_INPUT_SIZE
+            coeff = float(focal_px_from_hfov(in_w, DEFAULT_HFOV_DEG) / 300.0)
+            mean_gpu = torch.tensor(
+                _IMAGENET_MEAN, device=resolved, dtype=torch.float32
+            ).view(1, 3, 1, 1)
+            std_gpu = torch.tensor(
+                _IMAGENET_STD, device=resolved, dtype=torch.float32
+            ).view(1, 3, 1, 1)
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+
+                def _decode_gpu_batch(
+                    chunk: list[tuple[int, Path]],
+                ) -> tuple[list[int], list[Any]]:
+                    decoded = list(
+                        pool.map(
+                            lambda item: (item[0], _decode_rgb_u8_chw_for_da3(item[1])),
+                            chunk,
+                        )
+                    )
+                    fidxs = [f for f, t in decoded if t is not None]
+                    tensors = [t for _, t in decoded if t is not None]
+                    return fidxs, tensors
+
+                pending = (
+                    pool.submit(_decode_gpu_batch, batches[0]) if batches else None
+                )
+                for b_idx in range(len(batches)):
+                    assert pending is not None
+                    chunk_fidxs, chunk_tensors = pending.result()
+                    if b_idx + 1 < len(batches):
+                        pending = pool.submit(_decode_gpu_batch, batches[b_idx + 1])
+                    if not chunk_tensors:
+                        continue
+                    if orig_size is None:
+                        orig_h = int(chunk_tensors[0].shape[1])
+                        orig_w = int(chunk_tensors[0].shape[2])
+                        orig_size, target_size = _compute_sizes(orig_w, orig_h)
+                    assert target_size is not None
+                    tw, th = target_size
+
+                    with torch.inference_mode():
+                        same_shape = len({tuple(t.shape) for t in chunk_tensors}) == 1
+                        if same_shape:
+                            batch_u8 = torch.stack(chunk_tensors, dim=0).pin_memory()
+                            x_f = batch_u8.to(
+                                device=resolved, non_blocking=True
+                            ).float()
+                            x_res = nn_f.interpolate(
+                                x_f,
+                                size=(in_h, in_w),
+                                mode="bicubic",
+                                align_corners=False,
+                                antialias=True,
+                            )
+                        else:
+                            resized_list = []
+                            for t_u8 in chunk_tensors:
+                                x1 = (
+                                    t_u8.unsqueeze(0)
+                                    .pin_memory()
+                                    .to(device=resolved, non_blocking=True)
+                                    .float()
+                                )
+                                resized_list.append(
+                                    nn_f.interpolate(
+                                        x1,
+                                        size=(in_h, in_w),
+                                        mode="bicubic",
+                                        align_corners=False,
+                                        antialias=True,
+                                    )
+                                )
+                            x_res = torch.cat(resized_list, dim=0)
+                        pixel_values = (
+                            (x_res * (1.0 / 255.0) - mean_gpu) / std_gpu
+                        ).to(model_dtype)
+                        pred = model(pixel_values=pixel_values).predicted_depth
+                        raw_gpu = pred.float().clamp(-10.0, 10.0)
+                        z_gpu = coeff * torch.exp(raw_gpu)
+                        if z_gpu.ndim == 2:
+                            z_gpu = z_gpu.unsqueeze(0)
+                        if (int(z_gpu.shape[2]), int(z_gpu.shape[1])) != (tw, th):
+                            if int(z_gpu.shape[2]) >= tw and int(z_gpu.shape[1]) >= th:
+                                z_gpu = nn_f.interpolate(
+                                    z_gpu.unsqueeze(1), size=(th, tw), mode="area"
+                                ).squeeze(1)
+                            else:
+                                z_gpu = nn_f.interpolate(
+                                    z_gpu.unsqueeze(1),
+                                    size=(th, tw),
+                                    mode="bilinear",
+                                    align_corners=False,
+                                ).squeeze(1)
+                        z_np = z_gpu.cpu().numpy()
+
+                    for fidx, arr in zip(chunk_fidxs, z_np):
+                        compact_maps[int(fidx)] = arr
+        else:
+
+            def _predict_cpu(imgs: Sequence[np.ndarray]) -> list[np.ndarray]:
+                return predict_metric_depth_batch(
+                    model,
+                    imgs,
+                    batch_size=len(imgs),
+                    device=resolved,
+                    resize_to_orig=False,
+                )
+
+            predictor = _predict_cpu
+
+    if predictor is not None:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+
+            def _decode_bgr_batch(
+                chunk: list[tuple[int, Path]],
+            ) -> tuple[list[int], list[np.ndarray]]:
+                decoded = list(
+                    pool.map(
+                        lambda item: (item[0], cv2.imread(str(item[1]))),
+                        chunk,
+                    )
+                )
+                fidxs = [f for f, im in decoded if im is not None]
+                imgs = [im for _, im in decoded if im is not None]
+                return fidxs, imgs
+
+            pending_cpu = (
+                pool.submit(_decode_bgr_batch, batches[0]) if batches else None
             )
+            for b_idx in range(len(batches)):
+                assert pending_cpu is not None
+                chunk_fidxs, chunk_imgs = pending_cpu.result()
+                if b_idx + 1 < len(batches):
+                    pending_cpu = pool.submit(_decode_bgr_batch, batches[b_idx + 1])
+                if not chunk_imgs:
+                    continue
+                if orig_size is None:
+                    orig_h, orig_w = (
+                        int(chunk_imgs[0].shape[0]),
+                        int(chunk_imgs[0].shape[1]),
+                    )
+                    orig_size, target_size = _compute_sizes(orig_w, orig_h)
+                assert target_size is not None
+                preds = predictor(chunk_imgs)
+                tw, th = target_size
+                for fidx, z_map in zip(chunk_fidxs, preds):
+                    arr = np.asarray(z_map, dtype=np.float32)
+                    if (arr.shape[1], arr.shape[0]) != (tw, th):
+                        interp = (
+                            cv2.INTER_AREA if arr.shape[1] >= tw else cv2.INTER_LINEAR
+                        )
+                        arr = cv2.resize(arr, (tw, th), interpolation=interp).astype(
+                            np.float32
+                        )
+                    compact_maps[int(fidx)] = arr
 
-        run_batch = _predict
-
-    step = max(1, int(batch_size))
-    compact_maps: dict[int, np.ndarray] = {}
-    orig_size: tuple[int, int] | None = None
-    target_size: tuple[int, int] | None = None
-
-    for start in range(0, len(pairs), step):
-        chunk_pairs = pairs[start : start + step]
-        chunk_fidxs: list[int] = []
-        chunk_imgs: list[np.ndarray] = []
-        for fidx, img_path in chunk_pairs:
-            img = cv2.imread(str(img_path))
-            if img is None:
-                continue
-            if orig_size is None:
-                orig_h, orig_w = int(img.shape[0]), int(img.shape[1])
-                orig_size = (orig_w, orig_h)
-                if max_width and orig_w > int(max_width) > 0:
-                    tw = int(max_width)
-                    th = max(1, int(round(orig_h * (tw / float(orig_w)))))
-                    target_size = (tw, th)
-                else:
-                    target_size = (orig_w, orig_h)
-            chunk_fidxs.append(fidx)
-            chunk_imgs.append(img)
-        if not chunk_imgs or target_size is None:
-            continue
-        preds = run_batch(chunk_imgs)
-        tw, th = target_size
-        for fidx, z_map in zip(chunk_fidxs, preds):
-            arr = np.asarray(z_map, dtype=np.float32)
-            if (arr.shape[1], arr.shape[0]) != (tw, th):
-                interp = cv2.INTER_AREA if arr.shape[1] >= tw else cv2.INTER_LINEAR
-                arr = cv2.resize(arr, (tw, th), interpolation=interp).astype(np.float32)
-            compact_maps[int(fidx)] = arr
+    if stride_val > 1 and compact_maps:
+        compact_maps = interpolate_strided_depth_maps(items, segments, compact_maps)
 
     return save_depth_cache(
         output_path,
@@ -1195,6 +1482,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DEPTH_CACHE_MAX_WIDTH,
         help="Maximum width for compact float16 cached maps (default: 240).",
     )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=DEFAULT_DA3_STRIDE,
+        help="Run DA3 every N-th frame and linearly interpolate intermediate frames (default: 2; use 1 for full rate).",
+    )
     return parser
 
 
@@ -1225,6 +1518,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         device=args.device,
         batch_size=args.batch_size,
         max_width=args.max_width,
+        stride=args.stride,
     )
     print(f"[depth-metric] wrote {written}")
 

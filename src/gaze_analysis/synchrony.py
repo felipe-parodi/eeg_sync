@@ -31,7 +31,8 @@ from gaze_analysis.gaze_categories import (
     MIN_CHANCE_SHIFT_S,
     build_frame_table,
     gaze_categories,
-    heatmap_overlap,
+    load_gaze_heatmaps,
+    prenormalize_heatmaps,
 )
 from gaze_analysis.head_bbox import extract_head_bboxes
 
@@ -1131,6 +1132,33 @@ def compute_gaze_categories(
 # ====================================================================
 
 
+def _overlap_pairs_from_prenorm(
+    norm_flat: np.ndarray,
+    valid_mask: np.ndarray,
+    p_indices: np.ndarray,
+    c_indices: np.ndarray,
+    chunk_size: int = 512,
+) -> np.ndarray:
+    """Compute heatmap overlap for ``(p_indices, c_indices)`` pairs from pre-normalized maps."""
+    n_pairs = len(p_indices)
+    scores = np.zeros(n_pairs, dtype=np.float32)
+    if n_pairs == 0 or norm_flat.size == 0:
+        return scores
+    both_valid = valid_mask[p_indices] & valid_mask[c_indices]
+    if not both_valid.any():
+        return scores
+    vp = p_indices[both_valid]
+    vc = c_indices[both_valid]
+    out = np.empty(len(vp), dtype=np.float32)
+    for start in range(0, len(vp), chunk_size):
+        end = start + chunk_size
+        out[start:end] = np.minimum(
+            norm_flat[vp[start:end]], norm_flat[vc[start:end]]
+        ).sum(axis=1, dtype=np.float32)
+    scores[both_valid] = out
+    return scores
+
+
 def compute_gaze_convergence(
     heatmaps: np.ndarray,
     keys: list[str],
@@ -1139,9 +1167,10 @@ def compute_gaze_convergence(
 ) -> pd.DataFrame:
     """Compute the overlap of parent and child gaze heatmaps per frame.
 
-    Uses :func:`gaze_analysis.gaze_categories.heatmap_overlap` (background
-    removed, maps normalized to sum to 1, summed elementwise minimum): 1 means
-    identical gaze distributions and 0 disjoint ones.
+    Pre-normalizes paired heatmaps once in ``float32`` via
+    :func:`gaze_analysis.gaze_categories.prenormalize_heatmaps` (using
+    ``np.partition`` median background removal) and sums elementwise minima:
+    1 means identical gaze distributions and 0 disjoint ones.
 
     Args:
         heatmaps: Array of shape [N, 64, 64] from gaze_heatmaps.npz.
@@ -1152,38 +1181,46 @@ def compute_gaze_convergence(
     Returns:
         DataFrame with frame_idx, gaze_convergence_score columns.
     """
-    # Build lookup: key → index
-    key_to_idx = {k: i for i, k in enumerate(keys)}
-
-    # Find all frames where both parent and child have heatmaps
     parent_suffix = f"_t{parent_track_id}"
     child_suffix = f"_t{child_track_id}"
 
-    parent_keys = {k: key_to_idx[k] for k in keys if k.endswith(parent_suffix)}
-    child_keys = {k: key_to_idx[k] for k in keys if k.endswith(child_suffix)}
+    parent_frames: Dict[str, int] = {}
+    child_frames: Dict[str, int] = {}
+    for idx, k in enumerate(keys):
+        if k.endswith(parent_suffix):
+            parent_frames[k[: -len(parent_suffix)]] = idx
+        elif k.endswith(child_suffix):
+            child_frames[k[: -len(child_suffix)]] = idx
 
-    # Extract frame indices
-    parent_frames = {k.split("_t")[0]: idx for k, idx in parent_keys.items()}
-    child_frames = {k.split("_t")[0]: idx for k, idx in child_keys.items()}
+    common_frames = sorted(set(parent_frames) & set(child_frames))
+    if not common_frames or np.asarray(heatmaps).size == 0:
+        return pd.DataFrame(columns=["frame_idx", "gaze_convergence_score"])
 
-    common_frames = sorted(set(parent_frames.keys()) & set(child_frames.keys()))
+    p_idx = np.fromiter(
+        (parent_frames[fk] for fk in common_frames),
+        dtype=np.intp,
+        count=len(common_frames),
+    )
+    c_idx = np.fromiter(
+        (child_frames[fk] for fk in common_frames),
+        dtype=np.intp,
+        count=len(common_frames),
+    )
+    used, inv = np.unique(np.concatenate([p_idx, c_idx]), return_inverse=True)
+    p_local = inv[: len(p_idx)]
+    c_local = inv[len(p_idx) :]
+    norm_flat, valid_mask = prenormalize_heatmaps(heatmaps[used])
+    scores = _overlap_pairs_from_prenorm(norm_flat, valid_mask, p_local, c_local)
 
-    rows = []
-    for frame_key in common_frames:
-        overlap = heatmap_overlap(
-            heatmaps[parent_frames[frame_key]], heatmaps[child_frames[frame_key]]
-        )
-
-        # Extract frame index from key like "f000001"
-        frame_idx = int(frame_key[1:])
-        rows.append(
-            {
-                "frame_idx": frame_idx,
-                "gaze_convergence_score": overlap,
-            }
-        )
-
-    return pd.DataFrame(rows, columns=["frame_idx", "gaze_convergence_score"])
+    frame_ids = np.fromiter(
+        (int(fk[1:]) for fk in common_frames), dtype=np.int64, count=len(common_frames)
+    )
+    return pd.DataFrame(
+        {
+            "frame_idx": frame_ids,
+            "gaze_convergence_score": scores.astype(np.float64),
+        }
+    )
 
 
 # ====================================================================
@@ -1286,9 +1323,7 @@ def main() -> None:
 
     npz_path = camera_dir / args.gaze_npz
     if npz_path.exists():
-        npz_data = np.load(npz_path)
-        heatmaps = npz_data["heatmaps"].astype(np.float32, copy=False)
-        hm_keys = list(npz_data["keys"])
+        heatmaps, hm_keys = load_gaze_heatmaps(npz_path)
     else:
         heatmaps = np.array([])
         hm_keys = []
