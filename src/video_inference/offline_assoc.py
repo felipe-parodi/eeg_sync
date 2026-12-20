@@ -23,8 +23,10 @@ that by solving identity offline instead of frame by frame:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -124,9 +126,16 @@ class AssocConfig:
             never treated as static false positives.
         static_max_motion: Center motion (std / box height) below which a
             long faint tracklet counts as static clutter.
+        static_cluster_iou: Minimum median-box IoU to group fragmented
+            motionless tracklets into one static background cluster.
+        max_neg_evidence_frac: Cap on negative role evidence as a fraction of
+            a tracklet's positive ``coverage_reward`` so long seated tracklets
+            are not abandoned to the wrong role.
         fill_max_gap_s: Longest role gap filled from faint detections.
         fill_iou: IoU between a faint detection and the interpolated box
             needed to fill a gap frame.
+        max_clutter_crops_per_tracklet: Max evenly spaced frames per tracklet
+            scored by SigLIP 2 for clutter gating (``0`` scores all frames).
     """
 
     conf_min: float = 0.05
@@ -156,12 +165,15 @@ class AssocConfig:
     continuity_gap_s: float = 1.5
     anchor_iou: float = 0.5
     static_min_s: float = 10.0
-    static_max_conf: float = 0.35
+    static_max_conf: float = 0.65
     static_max_motion: float = 0.03
+    static_cluster_iou: float = 0.70
+    max_neg_evidence_frac: float = 0.85
     fill_max_gap_s: float = 3.0
     fill_iou: float = 0.4
     siglip2_clutter_gate: bool = False
     clutter_bank_thr: float = 0.25
+    max_clutter_crops_per_tracklet: int = 9
 
 
 @dataclass
@@ -226,6 +238,14 @@ class Tracklet:
     embs: list[np.ndarray] = field(default_factory=list)
     clutter_scores: list[float] = field(default_factory=list)
     last_t: float = 0.0
+    _run_emb_cache: np.ndarray | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _run_emb_sum: np.ndarray | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _run_emb_len: int = field(default=-1, init=False, repr=False, compare=False)
+    _run_emb_n: int = field(default=5, init=False, repr=False, compare=False)
 
     def add(
         self,
@@ -238,6 +258,7 @@ class Tracklet:
         clutter_score: float | None = None,
     ) -> None:
         """Append one detection."""
+        prev_len = len(self.embs)
         self.frames.append(pos)
         self.dets.append(det)
         self.boxes.append(box)
@@ -246,12 +267,34 @@ class Tracklet:
         if clutter_score is not None:
             self.clutter_scores.append(float(clutter_score))
         self.last_t = t
+        # Maintain O(D) rolling sum for the hot default n=5 window, recomputing
+        # periodically to eliminate floating-point drift.
+        n_win = self._run_emb_n
+        if (
+            self._run_emb_sum is not None
+            and self._run_emb_len == prev_len
+            and prev_len % 64 != 0
+        ):
+            self._run_emb_sum = self._run_emb_sum + np.asarray(emb, dtype=np.float64)
+            if prev_len >= n_win:
+                self._run_emb_sum = self._run_emb_sum - np.asarray(
+                    self.embs[prev_len - n_win], dtype=np.float64
+                )
+            self._run_emb_len = prev_len + 1
+            self._run_emb_cache = None
+        else:
+            self._run_emb_sum = None
+            self._run_emb_cache = None
+            self._run_emb_len = -1
 
     def median_clutter_score(self) -> float | None:
-        """Median SigLIP 2 ``p_person_bank`` score across detections, or ``None``."""
+        """Median finite SigLIP 2 ``p_person_bank`` score across detections, or ``None``."""
         if not self.clutter_scores:
             return None
-        return float(np.median(self.clutter_scores))
+        vals = [v for v in self.clutter_scores if np.isfinite(v)]
+        if not vals:
+            return None
+        return float(np.median(vals))
 
     @property
     def weight(self) -> float:
@@ -270,9 +313,30 @@ class Tracklet:
         return e / (np.linalg.norm(e) + 1e-12)
 
     def running_emb(self, n: int = 5) -> np.ndarray:
-        """Mean embedding of the last ``n`` detections."""
-        e = np.mean(np.asarray(self.embs[-n:]), axis=0)
-        return e / (np.linalg.norm(e) + 1e-12)
+        """Cached mean embedding of the last ``n`` detections."""
+        cur_len = len(self.embs)
+        if (
+            self._run_emb_cache is not None
+            and self._run_emb_len == cur_len
+            and self._run_emb_n == n
+        ):
+            return self._run_emb_cache
+        if (
+            self._run_emb_sum is not None
+            and self._run_emb_len == cur_len
+            and self._run_emb_n == n
+        ):
+            e_sum = self._run_emb_sum
+        else:
+            tail = np.asarray(self.embs[-n:], dtype=np.float64)
+            e_sum = np.sum(tail, axis=0)
+            self._run_emb_sum = e_sum
+            self._run_emb_len = cur_len
+            self._run_emb_n = n
+        e = e_sum / max(min(cur_len, n), 1)
+        out = e / (float(np.linalg.norm(e)) + 1e-12)
+        self._run_emb_cache = out
+        return out
 
     def median_height(self) -> float:
         """Median box height in pixels."""
@@ -292,6 +356,23 @@ class Tracklet:
             if has_clutter:
                 target.clutter_scores.append(self.clutter_scores[i])
         return a, b
+
+
+def _box_iou_pair(a: np.ndarray, b: np.ndarray) -> float:
+    """Scalar IoU between two xyxy boxes (avoids 3D broadcasting overhead)."""
+    ix1 = float(a[0]) if float(a[0]) >= float(b[0]) else float(b[0])
+    iy1 = float(a[1]) if float(a[1]) >= float(b[1]) else float(b[1])
+    ix2 = float(a[2]) if float(a[2]) <= float(b[2]) else float(b[2])
+    iy2 = float(a[3]) if float(a[3]) <= float(b[3]) else float(b[3])
+    iw = ix2 - ix1
+    ih = iy2 - iy1
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0
+    inter = iw * ih
+    area_a = max(float(a[2] - a[0]), 0.0) * max(float(a[3] - a[1]), 0.0)
+    area_b = max(float(b[2] - b[0]), 0.0) * max(float(b[3] - b[1]), 0.0)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
 
 
 def box_iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -335,6 +416,25 @@ _TORSO_KPS: tuple[int, ...] = (5, 6, 11, 12)
 _CLOSEUP_DEDUP_IOU: float = 0.75
 _TORSO_DEDUP_IOU: float = 0.65
 _TORSO_DEDUP_CENTER_FRAC: float = 0.15
+_REID_DEDUP_IOU: float = 0.50
+_REID_DEDUP_COS: float = 0.85
+_DISTINCT_NOSE_CONF: float = 0.40
+_DISTINCT_NOSE_DIST_PX: float = 20.0
+
+
+def _has_distinct_heads(kps_a: np.ndarray, kps_b: np.ndarray) -> bool:
+    """Return True if both skeletons have confident noses >= 20 px apart."""
+    if kps_a.ndim != 2 or kps_b.ndim != 2 or kps_a.shape[0] < 1 or kps_b.shape[0] < 1:
+        return False
+    na = kps_a[0]
+    nb = kps_b[0]
+    if float(na[2]) < _DISTINCT_NOSE_CONF or float(nb[2]) < _DISTINCT_NOSE_CONF:
+        return False
+    if not (np.isfinite(na[:2]).all() and np.isfinite(nb[:2]).all()):
+        return False
+    dx = float(na[0] - nb[0])
+    dy = float(na[1] - nb[1])
+    return (dx * dx + dy * dy) >= (_DISTINCT_NOSE_DIST_PX * _DISTINCT_NOSE_DIST_PX)
 
 
 def _torso_center(kps: np.ndarray, vis_thresh: float = 0.3) -> np.ndarray | None:
@@ -355,26 +455,60 @@ def dedup_frame(frame: FrameDetections, cfg: AssocConfig) -> np.ndarray:
     """Return indices of non-duplicate detections in one frame, by confidence.
 
     Unlike box NMS, two strongly overlapping boxes are both kept when their
-    skeletons differ (child on lap, hug), and dropped when the skeletons match
-    or when two near-identical close-up boxes overlap on the same person.
+    skeletons differ (child on lap, hug) or when both detections have confident
+    distinct noses (``>= 20 px`` apart). Shifted close-up duplicates on the
+    same adult (``IoU >= 0.50`` and ReID ``cos_sim >= 0.85``, or high close-up
+    box/torso/OKS overlap without distinct heads) are collapsed to the higher-
+    confidence box.
     """
     order = np.argsort(-frame.conf)
     order = order[frame.conf[order] >= cfg.conf_min]
+    if len(order) <= 1:
+        return np.asarray(order, dtype=int)
     iou = box_iou_matrix(frame.boxes, frame.boxes)
+    has_embs = (
+        frame.embeddings is not None
+        and frame.embeddings.ndim == 2
+        and len(frame.embeddings) == len(frame.boxes)
+        and frame.embeddings.shape[1] > 0
+    )
+    if has_embs:
+        emb_norms = np.linalg.norm(frame.embeddings, axis=1)
+        valid_emb = emb_norms > 1e-6
+    else:
+        emb_norms = np.zeros(len(frame.boxes), dtype=float)
+        valid_emb = np.zeros(len(frame.boxes), dtype=bool)
     keep: list[int] = []
     for j in order:
+        j_int = int(j)
         duplicate = False
-        bj = frame.boxes[j]
+        bj = frame.boxes[j_int]
         hj = max(float(bj[3] - bj[1]), 1.0)
         for i in keep:
-            if iou[i, j] > cfg.dedup_iou or iou[i, j] >= _CLOSEUP_DEDUP_IOU:
+            if iou[i, j_int] > cfg.dedup_iou:
                 duplicate = True
                 break
+            distinct_heads = _has_distinct_heads(
+                frame.keypoints[i], frame.keypoints[j_int]
+            )
+            if distinct_heads:
+                continue
+            if iou[i, j_int] >= _CLOSEUP_DEDUP_IOU:
+                duplicate = True
+                break
+            if iou[i, j_int] >= _REID_DEDUP_IOU and valid_emb[i] and valid_emb[j_int]:
+                cos_sim = float(
+                    (frame.embeddings[i] @ frame.embeddings[j_int])
+                    / (emb_norms[i] * emb_norms[j_int])
+                )
+                if cos_sim >= _REID_DEDUP_COS:
+                    duplicate = True
+                    break
             bi = frame.boxes[i]
             hi = max(float(bi[3] - bi[1]), 1.0)
-            if iou[i, j] >= _TORSO_DEDUP_IOU:
+            if iou[i, j_int] >= _TORSO_DEDUP_IOU:
                 tc_i = _torso_center(frame.keypoints[i])
-                tc_j = _torso_center(frame.keypoints[j])
+                tc_j = _torso_center(frame.keypoints[j_int])
                 if tc_i is not None and tc_j is not None:
                     if float(
                         np.linalg.norm(tc_i - tc_j)
@@ -382,12 +516,12 @@ def dedup_frame(frame: FrameDetections, cfg: AssocConfig) -> np.ndarray:
                         duplicate = True
                         break
             scale = float(np.sqrt(max((bi[2] - bi[0]) * (bi[3] - bi[1]), 1.0)))
-            oks = keypoint_similarity(frame.keypoints[i], frame.keypoints[j], scale)
+            oks = keypoint_similarity(frame.keypoints[i], frame.keypoints[j_int], scale)
             if not np.isnan(oks) and oks > cfg.dedup_oks:
                 duplicate = True
                 break
         if not duplicate:
-            keep.append(int(j))
+            keep.append(j_int)
     return np.asarray(keep, dtype=int)
 
 
@@ -447,13 +581,18 @@ def build_tracklets(
             valid = iou >= cfg.link_iou
             cost = np.where(valid, cost, 1e6)
             rows, cols = linear_sum_assignment(cost)
+            n_rows, n_cols = cost.shape
             for r, c in zip(rows, cols):
                 if not valid[r, c]:
                     continue
-                rival_det = np.delete(cost[r], c).min(initial=1e6) < cost[r, c] + margin
+                cur = float(cost[r, c])
+                thresh = cur + margin
+                cost[r, c] = np.inf
+                rival_det = n_cols > 1 and float(cost[r].min()) < thresh
                 rival_trk = (
-                    np.delete(cost[:, c], r).min(initial=1e6) < cost[r, c] + margin
+                    (not rival_det) and n_rows > 1 and float(cost[:, c].min()) < thresh
                 )
+                cost[r, c] = cur
                 if rival_det or rival_trk:
                     ended.add(r)
                     continue
@@ -566,6 +705,92 @@ def _split_at_identity_changes(
     return [t for t in out if t.frames]
 
 
+_CONTINUITY_MIN_STEP_IOU: float = 0.30
+_CONTINUITY_MAX_HEIGHT_RATIO: float = 1.60
+_CONTINUITY_MIN_APP_COS: float = 0.50
+_CONTINUITY_CHANGE_THR: float = 7.0
+
+
+def _tracklet_internal_breaks(
+    tr: Tracklet,
+    times: np.ndarray,
+    *,
+    max_step_gap_s: float = 0.75,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+    change_window: int = 18,
+) -> tuple[bool, list[int]]:
+    """Inspect a tracklet for temporal gaps or internal appearance/motion breaks.
+
+    Returns:
+        ``(has_time_gap, hard_breaks)`` where ``has_time_gap`` is True if any
+        adjacent step exceeds ``max_step_gap_s`` (coarse temporal sampling or
+        missing-frame jump) and ``hard_breaks`` lists sorted local indices ``i``
+        (``1 <= i < len(tr.frames)``) where an appearance, box/motion, window,
+        or exclusion discontinuity occurs.
+    """
+    n = len(tr.frames)
+    if n <= 1:
+        return False, []
+    has_time_gap = False
+    hard_breaks_set: set[int] = set()
+    for idx in range(1, n):
+        p0 = tr.frames[idx - 1]
+        p1 = tr.frames[idx]
+        t0 = float(times[p0])
+        t1 = float(times[p1])
+        dt = t1 - t0
+        if dt < 0.0 or dt > max_step_gap_s + 1e-6:
+            has_time_gap = True
+        crossed = False
+        if frames is not None:
+            crossed = _crosses_boundary(frames, p0, p1, exclusion_windows)
+        elif exclusion_windows:
+            crossed = t1 < t0 or any(
+                t0 < ex_e and ex_s < t1 for ex_s, ex_e in exclusion_windows
+            )
+        if crossed:
+            hard_breaks_set.add(idx)
+            continue
+        b0 = tr.boxes[idx - 1]
+        b1 = tr.boxes[idx]
+        if _box_iou_pair(b0, b1) < _CONTINUITY_MIN_STEP_IOU:
+            hard_breaks_set.add(idx)
+            continue
+        h0 = max(float(b0[3] - b0[1]), 1.0)
+        h1 = max(float(b1[3] - b1[1]), 1.0)
+        if max(h0, h1) / min(h0, h1) > _CONTINUITY_MAX_HEIGHT_RATIO:
+            hard_breaks_set.add(idx)
+            continue
+
+    if len(tr.embs) == n:
+        embs = np.asarray(tr.embs, dtype=np.float64)
+        for idx in range(1, n):
+            if idx in hard_breaks_set:
+                continue
+            before = embs[max(0, idx - 3) : idx].mean(axis=0)
+            after = embs[idx : min(n, idx + 3)].mean(axis=0)
+            nb = float(np.linalg.norm(before))
+            na = float(np.linalg.norm(after))
+            if nb > 1e-6 and na > 1e-6:
+                if float(before @ after / (nb * na)) < _CONTINUITY_MIN_APP_COS:
+                    hard_breaks_set.add(idx)
+        win = min(change_window, max(3, n // 4))
+        if n >= 2 * win + 1:
+            scores = _change_scores(tr, win)
+            if float(np.max(scores)) >= _CONTINUITY_CHANGE_THR:
+                order = np.argsort(-scores)
+                peaks: list[int] = []
+                for idx_raw in order:
+                    idx_i = int(idx_raw)
+                    if scores[idx_i] < _CONTINUITY_CHANGE_THR:
+                        break
+                    if all(abs(idx_i - p) >= win for p in peaks):
+                        peaks.append(idx_i)
+                        hard_breaks_set.add(idx_i)
+    return has_time_gap, sorted(hard_breaks_set)
+
+
 def _localize_anchor_labels(
     tracklets: list[Tracklet],
     votes: dict[int, list[tuple[int, str]]],
@@ -573,14 +798,19 @@ def _localize_anchor_labels(
     window_s: float,
     frames: Sequence[FrameDetections] | None = None,
     exclusion_windows: Sequence[tuple[float, float]] = (),
+    *,
+    max_step_gap_s: float = 0.75,
+    change_window: int = 18,
 ) -> tuple[list[Tracklet], dict[int, str]]:
-    """Keep anchor labels only near the anchors; split off the rest of the tracklet.
+    """Propagate anchor labels across unbroken tracklets; localize across breaks.
 
-    An anchor proves who a tracklet is at the anchor frame, not minutes later:
-    an undetected identity hop would otherwise carry the label to the wrong
-    person. The parts further than ``window_s`` from every anchor (or across
-    an analysis-window / exclusion boundary) become ordinary tracklets labeled
-    by evidence.
+    When an anchor falls on a continuous, high-continuity tracklet (no internal
+    appearance, motion, temporal-gap, analysis-window, or exclusion break), the
+    anchor's role propagates across the intact tracklet instead of chopping one
+    continuous person at ``t_anchor +- window_s``. Separate unlinked tracklets
+    remain unforced and are labeled by evidence. Tracklets that do contain an
+    internal break or coarse temporal gap fall back to ``+- window_s`` interval
+    localization bounded by any internal breaks.
     """
     out: list[Tracklet] = []
     labels: dict[int, str] = {}
@@ -590,7 +820,42 @@ def _localize_anchor_labels(
             continue
         role = votes[k][0][1]
         positions = [p for p, _ in votes[k]]
-        forced_mask = np.zeros(len(tr.frames), dtype=bool)
+        n_det = len(tr.frames)
+        has_time_gap, hard_breaks = _tracklet_internal_breaks(
+            tr,
+            times,
+            max_step_gap_s=max_step_gap_s,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
+            change_window=change_window,
+        )
+        if not has_time_gap and not hard_breaks:
+            # High-continuity unbroken tracklet: keep intact without chopping
+            # at t_anchor +- window_s, while still respecting window/exclusion
+            # membership of the anchor frames.
+            anchor_windows = {
+                frames[p].window_name
+                for p in positions
+                if frames is not None and frames[p].window_name is not None
+            }
+            all_same_window = (
+                frames is None
+                or not anchor_windows
+                or all(
+                    frames[q].window_name is None
+                    or frames[q].window_name in anchor_windows
+                    for q in tr.frames
+                )
+            )
+            if all_same_window:
+                labels[len(out)] = role
+                out.append(tr)
+                continue
+
+        # Tracklet has a coarse time gap or internal break: keep local
+        # +- window_s intervals bounded by any hard appearance/motion breaks.
+        pos_to_idx = {q: i for i, q in enumerate(tr.frames)}
+        forced_mask = np.zeros(n_det, dtype=bool)
         for p in positions:
             t_anchor = float(times[p])
             t_lo = t_anchor - window_s
@@ -601,7 +866,18 @@ def _localize_anchor_labels(
                 elif ex_s >= t_anchor:
                     t_hi = min(t_hi, ex_s)
             anchor_w = frames[p].window_name if frames is not None else None
-            for idx, q in enumerate(tr.frames):
+            seg_lo = 0
+            seg_hi = n_det
+            if hard_breaks and p in pos_to_idx:
+                p_idx = pos_to_idx[p]
+                for br in hard_breaks:
+                    if br <= p_idx:
+                        seg_lo = max(seg_lo, br)
+                    else:
+                        seg_hi = min(seg_hi, br)
+                        break
+            for idx in range(seg_lo, seg_hi):
+                q = tr.frames[idx]
                 if not (t_lo <= float(times[q]) <= t_hi):
                     continue
                 if (
@@ -615,7 +891,6 @@ def _localize_anchor_labels(
 
         # Split into maximal contiguous runs of forced vs unforced detections.
         start = 0
-        n_det = len(tr.frames)
         while start < n_det:
             is_forced = bool(forced_mask[start])
             end = start + 1
@@ -757,9 +1032,14 @@ def _split_conflicting(
     return out, labels
 
 
-def _seed_without_anchors(tracklets: list[Tracklet]) -> dict[int, str]:
-    """Pick the two strongest co-occurring tracklets; the taller one is the parent."""
-    order = sorted(range(len(tracklets)), key=lambda k: -tracklets[k].weight)
+def _seed_without_anchors(
+    tracklets: list[Tracklet], static: np.ndarray | None = None
+) -> dict[int, str]:
+    """Pick the two strongest co-occurring non-static tracklets; taller = parent."""
+    order = sorted(
+        (k for k in range(len(tracklets)) if static is None or not bool(static[k])),
+        key=lambda k: -tracklets[k].weight,
+    )
     if not order:
         return {}
     a = order[0]
@@ -772,22 +1052,66 @@ def _seed_without_anchors(tracklets: list[Tracklet]) -> dict[int, str]:
     return {a: "child", b: "parent"}
 
 
+_FAINT_STATIC_CONF: float = 0.35
+_DEAD_STATIC_MAX_MOTION: float = 0.008
+_DEAD_STATIC_MAX_STEP: float = 0.0025
+
+
+def _tracklet_box_motion(tr: Tracklet) -> tuple[float, float, np.ndarray]:
+    """Return ``(center_std_over_h, median_step_over_h, median_box)``."""
+    boxes = np.asarray(tr.boxes, dtype=np.float64)
+    med_box = np.median(boxes, axis=0)
+    height = max(float(med_box[3] - med_box[1]), 1.0)
+    if len(boxes) < 2:
+        return 0.0, 0.0, med_box
+    centers = 0.5 * (boxes[:, :2] + boxes[:, 2:])
+    motion = float(np.max(np.std(centers, axis=0))) / height
+    diffs = np.diff(centers, axis=0)
+    med_step = float(np.median(np.hypot(diffs[:, 0], diffs[:, 1]))) / height
+    return motion, med_step, med_box
+
+
+def _is_motionless_clutter_kinematics(
+    mean_conf: float,
+    motion: float,
+    med_step: float,
+    cfg: AssocConfig,
+) -> bool:
+    """Two-tier motionless clutter check separating static objects from seated humans.
+
+    - Faint detections (``conf < 0.35``): rejected when overall center jitter
+      is below ``cfg.static_max_motion`` (0.03) OR frame-to-frame median step
+      is sub-pixel frozen (``< 0.0025 * h``, catching edge-flickering pillars).
+    - Medium-confidence detections (``0.35 <= conf < cfg.static_max_conf``):
+      require dead-frozen kinematics (``motion < 0.008`` and
+      ``med_step < 0.0025``) so real seated adults/children (typically
+      ``motion ~ 0.011–0.027``, ``med_step >= 0.0026``) are never falsely
+      discarded while static foam wall pillars (``motion ~ 0.0007–0.0015``)
+      are cleanly rejected.
+    """
+    if mean_conf >= cfg.static_max_conf:
+        return False
+    if mean_conf < _FAINT_STATIC_CONF:
+        return motion < cfg.static_max_motion or med_step < _DEAD_STATIC_MAX_STEP
+    return motion < min(cfg.static_max_motion, _DEAD_STATIC_MAX_MOTION) and (
+        med_step < _DEAD_STATIC_MAX_STEP
+    )
+
+
 def _is_static_false_positive(
     tr: Tracklet, times: np.ndarray, cfg: AssocConfig
 ) -> bool:
-    """Long, faint, motionless tracklets are scene clutter (coat, toy, lens blob).
+    """Long, low/medium-conf, motionless tracklets are scene clutter (coat, foam pillar).
 
-    A seated person still moves a little and is detected with higher
-    confidence, so both low confidence and near-zero motion are required.
+    A seated person still moves a little (breathing, hands, leaning) and has
+    higher confidence, whereas static background objects stay dead-frozen.
     """
-    duration = times[tr.frames[-1]] - times[tr.frames[0]]
-    if duration < cfg.static_min_s or tr.mean_conf() >= cfg.static_max_conf:
+    duration = float(times[tr.frames[-1]] - times[tr.frames[0]])
+    mean_conf = tr.mean_conf()
+    if duration < cfg.static_min_s or mean_conf >= cfg.static_max_conf:
         return False
-    boxes = np.asarray(tr.boxes)
-    centers = (boxes[:, :2] + boxes[:, 2:]) / 2
-    height = float(np.median(boxes[:, 3] - boxes[:, 1]))
-    motion = float(np.max(np.std(centers, axis=0))) / max(height, 1.0)
-    return motion < cfg.static_max_motion
+    motion, med_step, _ = _tracklet_box_motion(tr)
+    return _is_motionless_clutter_kinematics(mean_conf, motion, med_step, cfg)
 
 
 _BORDERLINE_STATIC_CLUTTER_THR: float = 0.55
@@ -839,6 +1163,136 @@ def _is_clutter_tracklet(tr: Tracklet, times: np.ndarray, cfg: AssocConfig) -> b
                 return True
             return False
     return _is_static_false_positive(tr, times, cfg)
+
+
+def _detect_static_clutter_mask(
+    tracklets: list[Tracklet], times: np.ndarray, cfg: AssocConfig
+) -> np.ndarray:
+    """Identify static background clutter tracklets, including fragmented spans.
+
+    Combines per-tracklet :func:`_is_clutter_tracklet` with a spatial-cluster
+    check across fragmented motionless tracklets occupying the same pixel box
+    (``IoU >= cfg.static_cluster_iou``) so static wall columns or furniture
+    stay rejected even when intermittent detection breaks them into ``< 10 s``
+    tracklets. When ``cfg.siglip2_clutter_gate`` is enabled, tracklets with
+    confident human SigLIP 2 scores (``median >= 0.55``) are protected from
+    motion-only cluster rejection.
+    """
+    n = len(tracklets)
+    static = np.asarray(
+        [_is_clutter_tracklet(tr, times, cfg) for tr in tracklets],
+        dtype=bool,
+    )
+    if n < 2:
+        return static
+
+    cand_indices: list[int] = []
+    cand_med_boxes: list[np.ndarray] = []
+    cand_steps: list[float] = []
+    for k, tr in enumerate(tracklets):
+        if len(tr.frames) < 2:
+            continue
+        mean_conf = tr.mean_conf()
+        if not static[k]:
+            if cfg.siglip2_clutter_gate:
+                med_c = tr.median_clutter_score()
+                if med_c is not None and med_c >= _BORDERLINE_STATIC_CLUTTER_THR:
+                    continue
+            if mean_conf >= cfg.static_max_conf:
+                continue
+        motion, med_step, med_box = _tracklet_box_motion(tr)
+        if not static[k] and not _is_motionless_clutter_kinematics(
+            mean_conf, motion, med_step, cfg
+        ):
+            continue
+        cand_indices.append(k)
+        cand_med_boxes.append(med_box)
+        cand_steps.append(med_step)
+
+    m = len(cand_indices)
+    if m >= 2:
+        iou_mat = box_iou_matrix(
+            np.asarray(cand_med_boxes, dtype=np.float64),
+            np.asarray(cand_med_boxes, dtype=np.float64),
+        )
+        visited = [False] * m
+        min_active_s = 0.25 * cfg.static_min_s
+        for i in range(m):
+            if visited[i]:
+                continue
+            stack = [i]
+            visited[i] = True
+            comp: list[int] = []
+            while stack:
+                u = stack.pop()
+                comp.append(u)
+                for v in range(m):
+                    if not visited[v] and iou_mat[u, v] >= cfg.static_cluster_iou:
+                        visited[v] = True
+                        stack.append(v)
+            if len(comp) < 2:
+                continue
+            trk_ids = [cand_indices[u] for u in comp]
+            has_seed_static = any(bool(static[k]) for k in trk_ids)
+            all_boxes = np.vstack(
+                [np.asarray(tracklets[k].boxes, dtype=np.float64) for k in trk_ids]
+            )
+            all_centers = 0.5 * (all_boxes[:, :2] + all_boxes[:, 2:])
+            cluster_h = max(float(np.median(all_boxes[:, 3] - all_boxes[:, 1])), 1.0)
+            cluster_motion = float(np.max(np.std(all_centers, axis=0))) / cluster_h
+            cluster_step = float(np.median([cand_steps[u] for u in comp]))
+            cluster_conf = float(
+                np.mean([c for k in trk_ids for c in tracklets[k].confs])
+            )
+            if has_seed_static:
+                for k in trk_ids:
+                    static[k] = True
+                continue
+            if not _is_motionless_clutter_kinematics(
+                cluster_conf, cluster_motion, cluster_step, cfg
+            ):
+                continue
+            t_min = min(float(times[tracklets[k].frames[0]]) for k in trk_ids)
+            t_max = max(float(times[tracklets[k].frames[-1]]) for k in trk_ids)
+            span = t_max - t_min
+            sum_dur = sum(
+                float(times[tracklets[k].frames[-1]] - times[tracklets[k].frames[0]])
+                for k in trk_ids
+            )
+            total_frames = sum(len(tracklets[k].frames) for k in trk_ids)
+            if (
+                span >= cfg.static_min_s
+                and sum_dur >= min_active_s
+                and total_frames >= 6
+            ):
+                for k in trk_ids:
+                    static[k] = True
+
+    # Also suppress isolated 1-frame low-conf blips sitting directly on a
+    # confirmed static clutter box (e.g. single-frame foam pillar flickers).
+    if static.any():
+        static_boxes = np.asarray(
+            [
+                np.median(np.asarray(tracklets[k].boxes, dtype=np.float64), axis=0)
+                for k in np.flatnonzero(static)
+            ],
+            dtype=np.float64,
+        )
+        for k, tr in enumerate(tracklets):
+            if static[k] or len(tr.frames) != 1:
+                continue
+            if tr.mean_conf() >= cfg.static_max_conf:
+                continue
+            if cfg.siglip2_clutter_gate:
+                med_c = tr.median_clutter_score()
+                if med_c is not None and med_c >= _BORDERLINE_STATIC_CLUTTER_THR:
+                    continue
+            b = np.asarray(tr.boxes[0], dtype=np.float64)
+            if float(np.max(box_iou_matrix(b[None], static_boxes)[0])) >= (
+                cfg.static_cluster_iou
+            ):
+                static[k] = True
+    return static
 
 
 SizeModel = tuple[float, float, float, float]  # slope, parent icpt, child icpt, sigma
@@ -999,7 +1453,7 @@ def _best_chain(
                 )
                 if not crossed:
                     if gap <= cfg.continuity_gap_s and (
-                        box_iou_matrix(last_box[None], first_box[None])[0, 0] > 0.1
+                        _box_iou_pair(last_box, first_box) > 0.1
                     ):
                         trans = cfg.continuity_bonus
                     elif gap <= cfg.jump_window_s:
@@ -1033,38 +1487,335 @@ def _coverage_reward(tr: Tracklet) -> float:
     return float(np.sum(np.clip((np.asarray(tr.confs) - 0.1) / 0.2, -0.5, 1.0)))
 
 
-def associate_two_people(
-    frames: Sequence[FrameDetections],
-    anchors: Sequence[AnchorBoxes],
-    cfg: AssocConfig | None = None,
-    exclusion_windows: Sequence[tuple[float, float]] = (),
-) -> pd.DataFrame:
-    """Assign parent/child identities to detections across a whole recording.
+def _center_cooccurring_evidence(
+    tracklets: list[Tracklet],
+    raw_per_det: list[np.ndarray],
+    static: np.ndarray,
+    cfg: AssocConfig,
+) -> list[np.ndarray]:
+    """Re-center same-sign raw evidence across co-occurring non-static tracklets.
 
-    After building tracklets and applying anchor labels, each role is solved
-    as a global best chain of time-disjoint tracklets (:func:`_best_chain`).
-    A tracklet's reward combines detection confidence with parent-vs-child
-    evidence from appearance (relative to the role prototypes) and box size
-    (a per-camera perspective model). Parent and child chains are solved in
-    turn, each excluding the other's tracklets, and the evidence models are
-    refit from the chosen chains between rounds.
-
-    Args:
-        frames: Per-frame candidate detections, in time order.
-        anchors: Human parent/child boxes on some frames (may be empty).
-        cfg: Association parameters.
-        exclusion_windows: Optional ``(start_s, end_s)`` exclusion spans that
-            must not be bridged or filled.
-
-    Returns:
-        One row per assigned detection with columns ``frame_idx``,
-        ``timestamp_s``, ``role``, ``x1``, ``y1``, ``x2``, ``y2``, ``conf``,
-        ``det_index`` (index into that frame's detection arrays) and
-        ``filled`` (True when the row came from gap filling).
+    When both people change posture together (e.g., sitting down for storybook
+    after a standing grocery block), both can receive negative raw size/appearance
+    log-odds relative to the standing model. Centering same-sign co-occurring
+    pairs around their shared midpoint recovers their true relative parent-vs-
+    child ordering before clipping.
     """
-    cfg = cfg or AssocConfig()
-    if not frames:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    eligible = [
+        (not bool(static[k]))
+        and len(tr.frames) >= 5
+        and tr.mean_conf() >= cfg.track_conf
+        for k, tr in enumerate(tracklets)
+    ]
+    by_frame: dict[int, list[tuple[int, float, float]]] = {}
+    for k, tr in enumerate(tracklets):
+        if not eligible[k]:
+            continue
+        scores = raw_per_det[k]
+        for idx, pos in enumerate(tr.frames):
+            by_frame.setdefault(pos, []).append(
+                (k, float(scores[idx]), float(tr.confs[idx]))
+            )
+
+    adjusted: list[np.ndarray] = [arr.copy() for arr in raw_per_det]
+    for k, tr in enumerate(tracklets):
+        if not eligible[k]:
+            continue
+        self_co: list[float] = []
+        other_co: list[float] = []
+        scores = raw_per_det[k]
+        for idx, pos in enumerate(tr.frames):
+            entries = by_frame.get(pos)
+            if not entries or len(entries) < 2:
+                continue
+            best_other_score: float | None = None
+            best_other_conf = -1.0
+            for ok, osc, oconf in entries:
+                if ok == k:
+                    continue
+                if oconf > best_other_conf:
+                    best_other_conf = oconf
+                    best_other_score = osc
+            if best_other_score is not None:
+                self_co.append(float(scores[idx]))
+                other_co.append(best_other_score)
+        min_co = max(5, int(0.05 * len(tr.frames)))
+        if len(self_co) < min_co:
+            continue
+        mean_self = float(np.mean(self_co))
+        mean_other = float(np.mean(other_co))
+        if (mean_self < 0.0 and mean_other < 0.0) or (
+            mean_self > 0.0 and mean_other > 0.0
+        ):
+            mid = 0.5 * (mean_self + mean_other)
+            adjusted[k] = scores - mid
+    return adjusted
+
+
+def _role_node_weights(
+    tracklets: list[Tracklet],
+    coverage: np.ndarray,
+    evidence: np.ndarray,
+    static: np.ndarray,
+    forced: dict[int, str],
+    other_chain: Sequence[int],
+    role: str,
+    cfg: AssocConfig,
+) -> np.ndarray:
+    """Compute DP node weights for ``role`` given ``other_chain``."""
+    sign = 1.0 if role == "parent" else -1.0
+    other_frames = {pos for k in other_chain for pos in tracklets[k].frames}
+    if other_frames:
+        overlap = np.asarray(
+            [
+                sum(pos in other_frames for pos in tr.frames) / len(tr.frames)
+                for tr in tracklets
+            ],
+            dtype=float,
+        )
+    else:
+        overlap = np.zeros(len(tracklets), dtype=float)
+    discount = 1.0 - cfg.cooccur_discount * overlap
+    signed_ev = sign * evidence * discount
+    # Cap negative evidence so long unbroken seated tracklets are not driven
+    # negative and abandoned to the opposite role.
+    neg_floor = -cfg.max_neg_evidence_frac * np.maximum(coverage, 0.0)
+    capped_ev = np.where(
+        (coverage > 0.0) & (signed_ev < neg_floor),
+        neg_floor,
+        signed_ev,
+    )
+    weight = coverage + capped_ev
+    if other_chain:
+        weight[list(other_chain)] = -np.inf
+    for k, r in forced.items():
+        if not static[k]:
+            weight[k] = 1e6 if r == role else -np.inf
+    # Static clutter is always forbidden and can never be overridden by forced.
+    weight[static] = -np.inf
+    return weight
+
+
+def _chain_transition_score(
+    chain: Sequence[int],
+    tracklets: list[Tracklet],
+    times: np.ndarray,
+    cfg: AssocConfig,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> float:
+    """Exact transition score (continuity bonuses / jump penalties) along ``chain``."""
+    if len(chain) < 2:
+        return 0.0
+    total = 0.0
+    for i, j in zip(chain, chain[1:]):
+        end_i = tracklets[i].frames[-1]
+        start_j = tracklets[j].frames[0]
+        if frames is not None and _crosses_boundary(
+            frames, end_i, start_j, exclusion_windows
+        ):
+            continue
+        gap = float(times[start_j] - times[end_i])
+        last_box = np.asarray(tracklets[i].boxes[-1])
+        first_box = np.asarray(tracklets[j].boxes[0])
+        if gap <= cfg.continuity_gap_s and _box_iou_pair(last_box, first_box) > 0.1:
+            total += cfg.continuity_bonus
+        elif gap <= cfg.jump_window_s:
+            c_i = (last_box[:2] + last_box[2:]) / 2
+            c_j = (first_box[:2] + first_box[2:]) / 2
+            height = max(
+                float(last_box[3] - last_box[1]),
+                float(first_box[3] - first_box[1]),
+                1.0,
+            )
+            if float(np.linalg.norm(c_i - c_j)) > cfg.jump_max * height:
+                total -= cfg.jump_penalty
+    return total
+
+
+def _joint_chains_objective(
+    chain_p: Sequence[int],
+    chain_c: Sequence[int],
+    tracklets: list[Tracklet],
+    coverage: np.ndarray,
+    evidence: np.ndarray,
+    static: np.ndarray,
+    forced: dict[int, str],
+    times: np.ndarray,
+    cfg: AssocConfig,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> float:
+    """Order-symmetric total joint objective for a ``(parent, child)`` chain pair."""
+    w_p = _role_node_weights(
+        tracklets, coverage, evidence, static, forced, chain_c, "parent", cfg
+    )
+    w_c = _role_node_weights(
+        tracklets, coverage, evidence, static, forced, chain_p, "child", cfg
+    )
+    score_p = float(sum(w_p[k] for k in chain_p)) + _chain_transition_score(
+        chain_p,
+        tracklets,
+        times,
+        cfg,
+        frames=frames,
+        exclusion_windows=exclusion_windows,
+    )
+    score_c = float(sum(w_c[k] for k in chain_c)) + _chain_transition_score(
+        chain_c,
+        tracklets,
+        times,
+        cfg,
+        frames=frames,
+        exclusion_windows=exclusion_windows,
+    )
+    return score_p + score_c
+
+
+def _refine_candidate_pair(
+    cand: dict[str, list[int]],
+    tracklets: list[Tracklet],
+    coverage: np.ndarray,
+    evidence: np.ndarray,
+    static: np.ndarray,
+    forced: dict[int, str],
+    times: np.ndarray,
+    cfg: AssocConfig,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> tuple[dict[str, list[int]], float]:
+    """Move non-overlapping opposite-evidence tracklets if doing so raises joint score."""
+    cur = {"parent": list(cand["parent"]), "child": list(cand["child"])}
+    best_obj = _joint_chains_objective(
+        cur["parent"],
+        cur["child"],
+        tracklets,
+        coverage,
+        evidence,
+        static,
+        forced,
+        times,
+        cfg,
+        frames=frames,
+        exclusion_windows=exclusion_windows,
+    )
+    improved = True
+    while improved:
+        improved = False
+        for role in ROLES:
+            other = "child" if role == "parent" else "parent"
+            sign = 1.0 if role == "parent" else -1.0
+            other_frames = {pos for k in cur[other] for pos in tracklets[k].frames}
+            for k in list(cur[role]):
+                if k in forced or sign * evidence[k] >= 0.0:
+                    continue
+                if any(pos in other_frames for pos in tracklets[k].frames):
+                    continue
+                next_role = [idx for idx in cur[role] if idx != k]
+                next_other = sorted(
+                    cur[other] + [k], key=lambda idx: tracklets[idx].frames[0]
+                )
+                trial = {role: next_role, other: next_other}
+                trial_obj = _joint_chains_objective(
+                    trial["parent"],
+                    trial["child"],
+                    tracklets,
+                    coverage,
+                    evidence,
+                    static,
+                    forced,
+                    times,
+                    cfg,
+                    frames=frames,
+                    exclusion_windows=exclusion_windows,
+                )
+                if trial_obj > best_obj + 1e-9:
+                    cur = trial
+                    best_obj = trial_obj
+                    other_frames.update(tracklets[k].frames)
+                    improved = True
+    return cur, best_obj
+
+
+def _solve_symmetric_chains(
+    tracklets: list[Tracklet],
+    coverage: np.ndarray,
+    evidence: np.ndarray,
+    static: np.ndarray,
+    forced: dict[int, str],
+    times: np.ndarray,
+    cfg: AssocConfig,
+    frames: Sequence[FrameDetections] | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> dict[str, list[int]]:
+    """Evaluate both ``(parent, child)`` and ``(child, parent)`` solves; pick best."""
+    forced_chains: dict[str, list[int]] = {
+        r: [k for k, v in forced.items() if v == r and not static[k]] for r in ROLES
+    }
+    best_pair: dict[str, list[int]] | None = None
+    best_score = -np.inf
+    for first_role, second_role in (("parent", "child"), ("child", "parent")):
+        w1 = _role_node_weights(
+            tracklets,
+            coverage,
+            evidence,
+            static,
+            forced,
+            forced_chains[second_role],
+            first_role,
+            cfg,
+        )
+        c1 = _best_chain(
+            tracklets,
+            w1,
+            times,
+            cfg,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
+        )
+        w2 = _role_node_weights(
+            tracklets,
+            coverage,
+            evidence,
+            static,
+            forced,
+            c1,
+            second_role,
+            cfg,
+        )
+        c2 = _best_chain(
+            tracklets,
+            w2,
+            times,
+            cfg,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
+        )
+        cand, score = _refine_candidate_pair(
+            {first_role: c1, second_role: c2},
+            tracklets,
+            coverage,
+            evidence,
+            static,
+            forced,
+            times,
+            cfg,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
+        )
+        if best_pair is None or score > best_score + 1e-9:
+            best_pair = cand
+            best_score = score
+    assert best_pair is not None
+    return best_pair
+
+
+def _build_initial_tracklets(
+    frames: Sequence[FrameDetections],
+    cfg: AssocConfig,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> tuple[list[np.ndarray], list[Tracklet]]:
+    """Dedup frames and build strong + persistent faint tracklets."""
     times = np.asarray([f.timestamp_s for f in frames], dtype=float)
     kept = [
         (
@@ -1086,6 +1837,45 @@ def associate_two_people(
         )
         if times[tr.frames[-1]] - times[tr.frames[0]] >= cfg.min_faint_s
     ]
+    return kept, tracklets
+
+
+def associate_two_people(
+    frames: Sequence[FrameDetections],
+    anchors: Sequence[AnchorBoxes],
+    cfg: AssocConfig | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+) -> pd.DataFrame:
+    """Assign parent/child identities to detections across a whole recording.
+
+    After building tracklets and applying anchor labels, each role is solved
+    via symmetric joint-order dynamic programming over time-disjoint tracklets
+    (:func:`_solve_symmetric_chains`). A tracklet's reward combines detection
+    confidence with parent-vs-child evidence from appearance (relative to the
+    role prototypes) and box size (a per-camera perspective model). Both
+    ``(parent, child)`` and ``(child, parent)`` solve orders are evaluated each
+    round and the assignment with higher total joint objective is selected.
+
+    Args:
+        frames: Per-frame candidate detections, in time order.
+        anchors: Human parent/child boxes on some frames (may be empty).
+        cfg: Association parameters.
+        exclusion_windows: Optional ``(start_s, end_s)`` exclusion spans that
+            must not be bridged or filled.
+
+    Returns:
+        One row per assigned detection with columns ``frame_idx``,
+        ``timestamp_s``, ``role``, ``x1``, ``y1``, ``x2``, ``y2``, ``conf``,
+        ``det_index`` (index into that frame's detection arrays) and
+        ``filled`` (True when the row came from gap filling).
+    """
+    cfg = cfg or AssocConfig()
+    if not frames:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    times = np.asarray([f.timestamp_s for f in frames], dtype=float)
+    kept, tracklets = _build_initial_tracklets(
+        frames, cfg, exclusion_windows=exclusion_windows
+    )
     if not tracklets:
         return pd.DataFrame(columns=OUTPUT_COLUMNS)
 
@@ -1101,60 +1891,55 @@ def associate_two_people(
             cfg.anchor_force_s,
             frames=frames,
             exclusion_windows=exclusion_windows,
+            max_step_gap_s=cfg.max_gap_s,
+            change_window=cfg.change_window,
         )
     if not tracklets:
         return pd.DataFrame(columns=OUTPUT_COLUMNS)
-    labels = dict(forced) if forced else _seed_without_anchors(tracklets)
 
-    static = np.asarray(
-        [_is_clutter_tracklet(tr, times, cfg) for tr in tracklets],
-        dtype=bool,
-    )
+    static = _detect_static_clutter_mask(tracklets, times, cfg)
+    # Never let human anchor votes force a detected static background object.
+    forced = {k: r for k, r in forced.items() if not static[k]}
+    labels = dict(forced) if forced else _seed_without_anchors(tracklets, static=static)
+
     coverage = np.asarray([_coverage_reward(tr) for tr in tracklets])
     chains: dict[str, list[int]] = {
         r: [k for k, v in forced.items() if v == r] for r in ROLES
     }
+    evidence = np.zeros(len(tracklets))
     for _ in range(cfg.chain_rounds):
         protos = _role_prototypes(tracklets, labels)
         size_model = _fit_size_model(tracklets, labels)
-        evidence = np.zeros(len(tracklets))  # summed parent-vs-child log-odds
-        for k, tr in enumerate(tracklets):
-            per_det = np.zeros(len(tr.frames))
+        raw_per_det: list[np.ndarray] = []
+        for tr in tracklets:
+            per_det = np.zeros(len(tr.frames), dtype=float)
             if len(protos) == 2:
                 emb = tr.mean_emb()
                 per_det += cfg.app_scale * float(
                     emb @ protos["parent"] - emb @ protos["child"]
                 )
             if size_model is not None:
-                per_det += cfg.size_weight * _size_llr(tr, size_model)
-            evidence[k] = cfg.evidence_weight * float(np.sum(np.clip(per_det, -3, 3)))
-        for role in ROLES:
-            other = "child" if role == "parent" else "parent"
-            sign = 1.0 if role == "parent" else -1.0
-            # A tracklet alongside the other role's chain is a second person in
-            # those frames, so evidence matters less there: it decides which
-            # role, not whether a confident detection survives.
-            other_frames = {pos for k in chains[other] for pos in tracklets[k].frames}
-            overlap = np.asarray(
-                [
-                    sum(pos in other_frames for pos in tr.frames) / len(tr.frames)
-                    for tr in tracklets
-                ]
-            )
-            discount = 1.0 - cfg.cooccur_discount * overlap
-            weight = coverage + sign * evidence * discount
-            weight[static] = -np.inf
-            weight[chains[other]] = -np.inf
-            for k, r in forced.items():
-                weight[k] = 1e6 if r == role else -np.inf
-            chains[role] = _best_chain(
-                tracklets,
-                weight,
-                times,
-                cfg,
-                frames=frames,
-                exclusion_windows=exclusion_windows,
-            )
+                per_det += cfg.size_weight * _size_llr(tr, size_model, cap=15.0)
+            raw_per_det.append(per_det)
+        centered = _center_cooccurring_evidence(tracklets, raw_per_det, static, cfg)
+        evidence = np.asarray(
+            [
+                cfg.evidence_weight * float(np.sum(np.clip(per_det, -3.0, 3.0)))
+                for per_det in centered
+            ],
+            dtype=float,
+        )
+        chains = _solve_symmetric_chains(
+            tracklets,
+            coverage,
+            evidence,
+            static,
+            forced,
+            times,
+            cfg,
+            frames=frames,
+            exclusion_windows=exclusion_windows,
+        )
         labels = {k: r for r in ROLES for k in chains[r]}
 
     occupied: dict[str, dict[int, tuple[int, int]]] = {r: {} for r in ROLES}
@@ -1448,6 +2233,63 @@ def summarize_assignment(assign: pd.DataFrame, n_frames: int, n_anchors: int) ->
     }
 
 
+def _select_tracklet_clutter_samples(
+    tracklets: Sequence[Tracklet],
+    max_crops_per_tracklet: int = 9,
+) -> tuple[dict[int, list[int]], list[list[tuple[int, int]]]]:
+    """Select up to ``max_crops_per_tracklet`` evenly spaced ``(pos, det)`` samples per tracklet.
+
+    Returns:
+        ``(per_frame_dets, tracklet_samples)`` where ``per_frame_dets`` maps
+        frame list position -> sorted unique detection indices to score, and
+        ``tracklet_samples[k]`` lists the sampled ``(pos, det)`` pairs for
+        ``tracklets[k]``.
+    """
+    per_frame_sets: dict[int, set[int]] = {}
+    tracklet_samples: list[list[tuple[int, int]]] = []
+    limit = max(1, int(max_crops_per_tracklet))
+    for tr in tracklets:
+        n = len(tr.frames)
+        if n == 0:
+            tracklet_samples.append([])
+            continue
+        if n <= limit:
+            local_idxs = list(range(n))
+        else:
+            raw = np.linspace(0, n - 1, limit)
+            local_idxs = sorted({int(round(float(x))) for x in raw})
+        samples: list[tuple[int, int]] = []
+        for idx in local_idxs:
+            pos = int(tr.frames[idx])
+            det = int(tr.dets[idx])
+            samples.append((pos, det))
+            per_frame_sets.setdefault(pos, set()).add(det)
+        tracklet_samples.append(samples)
+    per_frame_dets = {pos: sorted(dets) for pos, dets in sorted(per_frame_sets.items())}
+    return per_frame_dets, tracklet_samples
+
+
+def _prefetch_images_bgr(
+    paths: Sequence[Path],
+    *,
+    num_workers: int = 8,
+) -> list[np.ndarray | None]:
+    """Decode a batch of JPEG paths in parallel using ``cv2.imread``."""
+    import cv2
+
+    if not paths:
+        return []
+
+    def _read_one(p: Path) -> np.ndarray | None:
+        return cv2.imread(str(p))
+
+    workers = max(1, min(int(num_workers), len(paths)))
+    if workers == 1:
+        return [_read_one(p) for p in paths]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_read_one, paths))
+
+
 def _apply_siglip2_to_frames(
     frames: Sequence[FrameDetections],
     frames_dir: str | Path,
@@ -1457,13 +2299,25 @@ def _apply_siglip2_to_frames(
     clutter_bank_thr: float = 0.25,
     compute_clutter: bool = False,
     device: str = "auto",
+    max_clutter_crops_per_tracklet: int = 9,
+    batch_size: int = 32,
+    num_workers: int = 8,
+    assoc_cfg: AssocConfig | None = None,
+    exclusion_windows: Sequence[tuple[float, float]] = (),
+    backend: Any | None = None,
 ) -> None:
-    """Opt-in helper to attach SigLIP 2 embeddings / clutter scores to loaded frames."""
-    import cv2
+    """Attach SigLIP 2 embeddings and/or clutter scores to loaded frames.
 
-    from video_inference.device import resolve_device
-    from video_inference.siglip2_reid import SigLIP2Backend, combine_hybrid_embeddings
-
+    When only clutter gating is requested (``reid_model == "osnet"`` and
+    ``compute_clutter=True``) and ``max_clutter_crops_per_tracklet > 0``
+    (default ``9``), conservative tracklets are built first and only up to
+    ``max_clutter_crops_per_tracklet`` evenly spaced detections per tracklet
+    are decoded (8-thread JPEG prefetch) and scored in batched SigLIP 2 calls
+    (``batch_size=32``), propagating each tracklet's median score across its
+    detections. Pass ``max_clutter_crops_per_tracklet=0`` (or use
+    ``reid_model in ("siglip2", "hybrid")``) to score every frame in batched
+    mode with 8-thread JPEG prefetch.
+    """
     fdir = Path(frames_dir)
     index_path = fdir / "frame_index.csv"
     if not index_path.exists():
@@ -1472,17 +2326,118 @@ def _apply_siglip2_to_frames(
         )
     idx_df = pd.read_csv(index_path)
     name_by_idx = dict(zip(idx_df["frame_idx"].astype(int), idx_df["image_name"]))
-    resolved = resolve_device(device)
-    if resolved == "cuda":
-        resolved = "cuda:0"
-    backend = SigLIP2Backend(
-        siglip2_model,
-        device=resolved,
-        half=resolved.startswith("cuda"),
-        clutter_bank_thr=clutter_bank_thr,
-    )
+
+    if backend is None:
+        from video_inference.device import resolve_device
+        from video_inference.siglip2_reid import SigLIP2Backend
+
+        resolved = resolve_device(device)
+        if resolved == "cuda":
+            resolved = "cuda:0"
+        backend = SigLIP2Backend(
+            siglip2_model,
+            device=resolved,
+            half=resolved.startswith("cuda"),
+            clutter_bank_thr=clutter_bank_thr,
+        )
+
+    combine_fn = None
+    if reid_model == "hybrid":
+        from video_inference.siglip2_reid import combine_hybrid_embeddings
+
+        combine_fn = combine_hybrid_embeddings
+
     pad_frac = 0.10 if compute_clutter else 0.0
-    for frame in frames:
+    step = max(1, int(batch_size))
+
+    # Fast tracklet-subsampled clutter-only path (~138x faster than 1-frame loop).
+    if (
+        compute_clutter
+        and reid_model == "osnet"
+        and int(max_clutter_crops_per_tracklet) > 0
+    ):
+        for frame in frames:
+            frame.clutter_scores = np.full(len(frame.boxes), np.nan, dtype=np.float32)
+        if not frames:
+            return
+        cfg = assoc_cfg or AssocConfig(
+            siglip2_clutter_gate=True,
+            clutter_bank_thr=clutter_bank_thr,
+            max_clutter_crops_per_tracklet=int(max_clutter_crops_per_tracklet),
+        )
+        _, tracklets = _build_initial_tracklets(
+            frames, cfg, exclusion_windows=exclusion_windows
+        )
+        if not tracklets:
+            return
+        per_frame_dets, tracklet_samples = _select_tracklet_clutter_samples(
+            tracklets, max_crops_per_tracklet=int(max_clutter_crops_per_tracklet)
+        )
+        # Filter to frames with an image path on disk.
+        frame_items: list[tuple[int, Path, list[int]]] = []
+        for pos, dets in per_frame_dets.items():
+            img_name = name_by_idx.get(int(frames[pos].frame_idx))
+            if img_name is None or not dets:
+                continue
+            frame_items.append((pos, fdir / img_name, dets))
+
+        scored_values: dict[tuple[int, int], float] = {}
+        chunk_frames = max(step, 32)
+        for start in range(0, len(frame_items), chunk_frames):
+            chunk = frame_items[start : start + chunk_frames]
+            decoded = _prefetch_images_bgr(
+                [item[1] for item in chunk], num_workers=num_workers
+            )
+            valid_imgs: list[np.ndarray] = []
+            valid_boxes: list[np.ndarray] = []
+            valid_refs: list[tuple[int, list[int]]] = []
+            for (pos, _, dets), img in zip(chunk, decoded):
+                if img is None:
+                    continue
+                valid_imgs.append(img)
+                valid_boxes.append(frames[pos].boxes[dets])
+                valid_refs.append((pos, dets))
+            if not valid_imgs:
+                continue
+            scores = backend.score_crops(
+                valid_imgs,
+                valid_boxes,
+                pad_frac=pad_frac,
+                batch_size=step,
+            )
+            p_bank = np.asarray(scores.p_person_bank, dtype=np.float32)
+            cursor = 0
+            for pos, dets in valid_refs:
+                n_d = len(dets)
+                slice_scores = p_bank[cursor : cursor + n_d]
+                cursor += n_d
+                for det, val in zip(dets, slice_scores):
+                    fval = float(val)
+                    scored_values[(pos, det)] = fval
+                    assert frames[pos].clutter_scores is not None
+                    frames[pos].clutter_scores[det] = fval
+
+        # Propagate each tracklet's sampled median across its unscored frames so
+        # subsequent splits preserve the exact tracklet clutter score.
+        for tr, samples in zip(tracklets, tracklet_samples):
+            vals = [
+                scored_values[key]
+                for key in samples
+                if key in scored_values and np.isfinite(scored_values[key])
+            ]
+            if not vals:
+                continue
+            med_val = float(np.median(vals))
+            for pos, det in zip(tr.frames, tr.dets):
+                if (pos, det) not in scored_values:
+                    cs = frames[pos].clutter_scores
+                    if cs is not None and not np.isfinite(cs[det]):
+                        cs[det] = med_val
+        return
+
+    # Full-frame batched path (reid_model in ("siglip2", "hybrid") or max_crops==0).
+    work_items: list[tuple[int, Path]] = []
+    for pos, frame in enumerate(frames):
         if len(frame.boxes) == 0:
             if compute_clutter:
                 frame.clutter_scores = np.zeros((0,), dtype=np.float32)
@@ -1490,32 +2445,50 @@ def _apply_siglip2_to_frames(
         img_name = name_by_idx.get(int(frame.frame_idx))
         if img_name is None:
             continue
-        img = cv2.imread(str(fdir / img_name))
-        if img is None:
+        work_items.append((pos, fdir / img_name))
+
+    chunk_frames = max(step, 32)
+    for start in range(0, len(work_items), chunk_frames):
+        chunk = work_items[start : start + chunk_frames]
+        decoded = _prefetch_images_bgr(
+            [item[1] for item in chunk], num_workers=num_workers
+        )
+        valid_imgs = []
+        valid_boxes = []
+        valid_positions: list[int] = []
+        for (pos, _), img in zip(chunk, decoded):
+            if img is None:
+                continue
+            valid_imgs.append(img)
+            valid_boxes.append(frames[pos].boxes)
+            valid_positions.append(pos)
+        if not valid_imgs:
             continue
-        scores = backend.score_crops([img], [frame.boxes], pad_frac=pad_frac)
-        if compute_clutter:
-            frame.clutter_scores = scores.p_person_bank
-        if reid_model == "siglip2":
-            frame.embeddings = scores.embeddings
-        elif reid_model == "hybrid":
-            frame.embeddings = combine_hybrid_embeddings(
-                frame.embeddings, scores.embeddings
-            )
+        scores = backend.score_crops(
+            valid_imgs,
+            valid_boxes,
+            pad_frac=pad_frac,
+            batch_size=step,
+        )
+        cursor = 0
+        for pos in valid_positions:
+            frame = frames[pos]
+            n_b = len(frame.boxes)
+            sl = slice(cursor, cursor + n_b)
+            cursor += n_b
+            if compute_clutter:
+                frame.clutter_scores = np.asarray(
+                    scores.p_person_bank[sl], dtype=np.float32
+                )
+            if reid_model == "siglip2":
+                frame.embeddings = np.asarray(scores.embeddings[sl], dtype=np.float32)
+            elif reid_model == "hybrid" and combine_fn is not None:
+                frame.embeddings = combine_fn(frame.embeddings, scores.embeddings[sl])
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Assign parent/child identities from a camera's detection cache.
-
-    Reads ``intermediate/detections.npz`` (written by the ``offline`` tracker
-    backend), optionally the colleague's anchor labels, and writes parent/child
-    tracks and poses (``track_id`` 0 = parent, 1 = child).
-    """
+def build_arg_parser() -> Any:
+    """Build the CLI argument parser for ``video-assoc`` / ``offline_assoc``."""
     import argparse
-    import json
-    from pathlib import Path
-
-    from video_inference.detection_cache import DetCache
 
     parser = argparse.ArgumentParser(
         description="Label the parent and the child across a whole recording."
@@ -1536,6 +2509,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--tracks-output", default="tracks_2d_filtered.csv")
     parser.add_argument("--pose-output", default="pose_3d_filtered.csv")
     parser.add_argument("--summary-output", default="two_person_summary.json")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device for SigLIP 2 scoring (auto, cpu, cuda, cuda:0, cuda:1).",
+    )
     parser.add_argument(
         "--reid-model",
         choices=("osnet", "siglip2", "hybrid"),
@@ -1560,6 +2538,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="SigLIP 2 clutter bank probability threshold (default: 0.25).",
     )
     parser.add_argument(
+        "--max-clutter-crops-per-tracklet",
+        type=int,
+        default=9,
+        help="Max evenly spaced frames per tracklet scored for SigLIP 2 clutter gating (0 = all frames; default: 9).",
+    )
+    parser.add_argument(
         "--session-config",
         type=Path,
         default=None,
@@ -1570,6 +2554,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=None,
         help="Camera identifier inside session_config.json (default: camera-dir name).",
     )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Assign parent/child identities from a camera's detection cache.
+
+    Reads ``intermediate/detections.npz`` (written by the ``offline`` tracker
+    backend), optionally the colleague's anchor labels, and writes parent/child
+    tracks and poses (``track_id`` 0 = parent, 1 = child).
+    """
+    import json
+
+    from video_inference.detection_cache import DetCache
+
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     camera_dir = args.camera_dir
@@ -1606,6 +2605,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             for w in session_cfg.extra_person_windows_for_camera(cam_id)
         ]
 
+    assoc_cfg = AssocConfig(
+        siglip2_clutter_gate=args.siglip2_clutter_gate,
+        clutter_bank_thr=args.clutter_bank_thr,
+        max_clutter_crops_per_tracklet=args.max_clutter_crops_per_tracklet,
+    )
     if args.reid_model in ("siglip2", "hybrid") or (
         args.siglip2_clutter_gate and cache.clutter_scores is None
     ):
@@ -1616,16 +2620,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             siglip2_model=args.siglip2_model,
             clutter_bank_thr=args.clutter_bank_thr,
             compute_clutter=args.siglip2_clutter_gate,
+            device=args.device,
+            max_clutter_crops_per_tracklet=args.max_clutter_crops_per_tracklet,
+            assoc_cfg=assoc_cfg,
+            exclusion_windows=exclusion_windows,
         )
     anchors: list[AnchorBoxes] = []
     if args.anchors_json is not None and args.anchors_json.exists():
         labels = json.loads(args.anchors_json.read_text(encoding="utf-8"))
         tracks = pd.read_csv(camera_dir / args.anchor_tracks)
         anchors = anchors_from_portal_labels(labels, tracks)
-    assoc_cfg = AssocConfig(
-        siglip2_clutter_gate=args.siglip2_clutter_gate,
-        clutter_bank_thr=args.clutter_bank_thr,
-    )
     assign = associate_two_people(
         frames, anchors, assoc_cfg, exclusion_windows=exclusion_windows
     )

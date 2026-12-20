@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -41,6 +41,7 @@ class InterpolationConfig:
     summary_output: str = "interpolation_summary.json"
     fill_confidence: Optional[float] = None
     min_endpoint_conf: float = 0.30
+    max_clone_iou: float = 0.70
 
 
 def _validate_required_columns(
@@ -320,24 +321,150 @@ def _interpolate_group(
     return expanded
 
 
+def _prepare_frame_idx_lookup(
+    frame_idx_by_time: Optional[Dict[float, int]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build sorted ``(timestamps, frame_indices)`` arrays for vectorized lookup."""
+    if not frame_idx_by_time:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    keys = np.fromiter(
+        frame_idx_by_time.keys(), dtype=np.float64, count=len(frame_idx_by_time)
+    )
+    vals = np.fromiter(
+        frame_idx_by_time.values(), dtype=np.int64, count=len(frame_idx_by_time)
+    )
+    order = np.argsort(keys)
+    return keys[order], vals[order]
+
+
 def _assign_frame_indices(
     timestamps: pd.Series,
     target_fps: float,
     frame_idx_by_time: Optional[Dict[float, int]] = None,
+    *,
+    _sorted_keys: Optional[np.ndarray] = None,
+    _sorted_vals: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Resolve frame_idx from frame_index.csv when available, else time grid."""
     ts_arr = timestamps.to_numpy(dtype=float)
     fallback = np.rint(ts_arr * target_fps).astype(int)
-    if not frame_idx_by_time:
+    if _sorted_keys is None or _sorted_vals is None:
+        if not frame_idx_by_time:
+            return fallback
+        _sorted_keys, _sorted_vals = _prepare_frame_idx_lookup(frame_idx_by_time)
+    if _sorted_keys.size == 0 or ts_arr.size == 0:
         return fallback
     rounded = np.round(ts_arr, 6)
-    return np.array(
-        [frame_idx_by_time.get(float(t), int(fb)) for t, fb in zip(rounded, fallback)],
-        dtype=int,
+    idx = np.searchsorted(_sorted_keys, rounded)
+    in_bounds = idx < _sorted_keys.size
+    safe_idx = np.where(in_bounds, idx, 0)
+    matched = in_bounds & (_sorted_keys[safe_idx] == rounded)
+    return np.where(matched, _sorted_vals[safe_idx], fallback).astype(int, copy=False)
+
+
+def _box_iou_scalar(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute IoU between two xyxy boxes."""
+    ix1 = float(a[0]) if float(a[0]) >= float(b[0]) else float(b[0])
+    iy1 = float(a[1]) if float(a[1]) >= float(b[1]) else float(b[1])
+    ix2 = float(a[2]) if float(a[2]) <= float(b[2]) else float(b[2])
+    iy2 = float(a[3]) if float(a[3]) <= float(b[3]) else float(b[3])
+    iw = ix2 - ix1
+    ih = iy2 - iy1
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0
+    inter = iw * ih
+    area_a = max(float(a[2] - a[0]), 0.0) * max(float(a[3] - a[1]), 0.0)
+    area_b = max(float(b[2] - b[0]), 0.0) * max(float(b[3] - b[1]), 0.0)
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _suppress_cross_track_clones(
+    tracks_df: pd.DataFrame,
+    max_clone_iou: float = 0.70,
+) -> Tuple[pd.DataFrame, Set[Tuple[int, int]]]:
+    """Suppress interpolated ghost-twin track boxes overlapping another track.
+
+    On any frame where an ``interpolated=True`` track box overlaps another
+    track's observed (``interpolated=False``) box — or another higher-confidence
+    interpolated box — at ``IoU >= max_clone_iou``, drop that interpolated row
+    and return the suppressed ``(frame_idx, track_id)`` pairs so pose rows can
+    be filtered in lockstep. Observed rows (``interpolated=False``) are never
+    suppressed, keeping close-contact observed frames intact.
+    """
+    if (
+        tracks_df.empty
+        or max_clone_iou <= 0.0
+        or "interpolated" not in tracks_df.columns
+    ):
+        return tracks_df, set()
+
+    interp_arr = tracks_df["interpolated"].fillna(False).astype(bool).to_numpy()
+    if not interp_arr.any():
+        return tracks_df, set()
+
+    f_arr = tracks_df["frame_idx"].to_numpy(dtype=np.int64)
+    tid_arr = tracks_df["track_id"].to_numpy(dtype=np.int64)
+    conf_arr = tracks_df["track_confidence"].to_numpy(dtype=np.float64)
+    boxes = tracks_df[["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]].to_numpy(
+        dtype=np.float64
     )
 
+    # Tracks are already sorted by frame_idx in callers; sort defensively if not.
+    if len(f_arr) > 1 and np.any(f_arr[1:] < f_arr[:-1]):
+        order = np.argsort(f_arr, kind="mergesort")
+        f_sorted = f_arr[order]
+    else:
+        order = np.arange(len(f_arr), dtype=np.int64)
+        f_sorted = f_arr
 
-def interpolate_tracks_2d(
+    # Locate contiguous runs per frame_idx in O(N).
+    change = np.flatnonzero(np.diff(f_sorted) != 0) + 1
+    starts = np.concatenate(([0], change))
+    ends = np.concatenate((change, [len(f_sorted)]))
+
+    keep_mask = np.ones(len(tracks_df), dtype=bool)
+    dropped: Set[Tuple[int, int]] = set()
+
+    for s, e in zip(starts, ends):
+        if e - s < 2:
+            continue
+        row_idxs = order[s:e]
+        if not interp_arr[row_idxs].any():
+            continue
+        # Priority: observed (False < True) first, then higher confidence, then lower track_id.
+        prioritized = sorted(
+            (int(r) for r in row_idxs),
+            key=lambda r: (
+                bool(interp_arr[r]),
+                -(float(conf_arr[r]) if np.isfinite(conf_arr[r]) else -np.inf),
+                int(tid_arr[r]),
+            ),
+        )
+        kept_boxes: List[Tuple[int, np.ndarray]] = []
+        for r in prioritized:
+            tid = int(tid_arr[r])
+            box = boxes[r]
+            if not interp_arr[r]:
+                kept_boxes.append((tid, box))
+                continue
+            is_clone = any(
+                ktid != tid and _box_iou_scalar(box, kbox) >= max_clone_iou
+                for ktid, kbox in kept_boxes
+            )
+            if is_clone:
+                keep_mask[r] = False
+                dropped.add((int(f_arr[r]), tid))
+            else:
+                kept_boxes.append((tid, box))
+
+    if not dropped:
+        return tracks_df, dropped
+    filtered = tracks_df.loc[keep_mask].reset_index(drop=True)
+    return filtered, dropped
+
+
+def _interpolate_tracks_2d_core(
     tracks_df: pd.DataFrame,
     target_timestamps: np.ndarray,
     target_fps: float,
@@ -345,7 +472,8 @@ def interpolate_tracks_2d(
     window_by_time: Optional[Dict[float, str]] = None,
     frame_idx_by_time: Optional[Dict[float, int]] = None,
     fill_confidence: Optional[float] = None,
-) -> pd.DataFrame:
+    max_clone_iou: float = 0.70,
+) -> Tuple[pd.DataFrame, Set[Tuple[int, int]]]:
     _validate_required_columns(
         tracks_df,
         [
@@ -372,8 +500,9 @@ def interpolate_tracks_2d(
         empty = tracks_df.copy()
         if "interpolated" not in empty.columns:
             empty["interpolated"] = pd.Series(dtype=bool)
-        return empty[out_cols]
+        return empty[out_cols], set()
 
+    sorted_keys, sorted_vals = _prepare_frame_idx_lookup(frame_idx_by_time)
     rows: List[pd.DataFrame] = []
     for track_id, group in tracks_df.groupby("track_id", dropna=False):
         group = group.copy()
@@ -389,16 +518,42 @@ def interpolate_tracks_2d(
         out["track_id"] = int(track_id)
         out["track_label"] = _mode_or_default(group["track_label"], "unknown")
         out["frame_idx"] = _assign_frame_indices(
-            out["timestamp_s"], target_fps, frame_idx_by_time
+            out["timestamp_s"],
+            target_fps,
+            _sorted_keys=sorted_keys,
+            _sorted_vals=sorted_vals,
         )
         out = out.dropna(subset=TRACK_NUMERIC_COLUMNS)
         rows.append(out)
 
     if not rows:
-        return pd.DataFrame(columns=out_cols)
+        return pd.DataFrame(columns=out_cols), set()
 
     merged = pd.concat(rows, ignore_index=True)
     merged = merged[out_cols].sort_values(["frame_idx", "track_id"], ignore_index=True)
+    return _suppress_cross_track_clones(merged, max_clone_iou=max_clone_iou)
+
+
+def interpolate_tracks_2d(
+    tracks_df: pd.DataFrame,
+    target_timestamps: np.ndarray,
+    target_fps: float,
+    max_gap_seconds: float = 1.0,
+    window_by_time: Optional[Dict[float, str]] = None,
+    frame_idx_by_time: Optional[Dict[float, int]] = None,
+    fill_confidence: Optional[float] = None,
+    max_clone_iou: float = 0.70,
+) -> pd.DataFrame:
+    merged, _ = _interpolate_tracks_2d_core(
+        tracks_df=tracks_df,
+        target_timestamps=target_timestamps,
+        target_fps=target_fps,
+        max_gap_seconds=max_gap_seconds,
+        window_by_time=window_by_time,
+        frame_idx_by_time=frame_idx_by_time,
+        fill_confidence=fill_confidence,
+        max_clone_iou=max_clone_iou,
+    )
     return merged
 
 
@@ -411,6 +566,7 @@ def interpolate_pose_3d(
     frame_idx_by_time: Optional[Dict[float, int]] = None,
     fill_confidence: Optional[float] = None,
     min_endpoint_conf: float = 0.30,
+    drop_frame_tracks: Optional[Iterable[Tuple[int, int]]] = None,
 ) -> pd.DataFrame:
     _validate_required_columns(
         pose_df,
@@ -442,6 +598,7 @@ def interpolate_pose_3d(
             empty["interpolated"] = pd.Series(dtype=bool)
         return empty[out_cols]
 
+    sorted_keys, sorted_vals = _prepare_frame_idx_lookup(frame_idx_by_time)
     rows: List[pd.DataFrame] = []
     grouped = pose_df.groupby(["track_id", "keypoint_name"], dropna=False)
     for (track_id, keypoint_name), group in grouped:
@@ -460,7 +617,10 @@ def interpolate_pose_3d(
         out["track_label"] = _mode_or_default(group["track_label"], "unknown")
         out["keypoint_name"] = str(keypoint_name)
         out["frame_idx"] = _assign_frame_indices(
-            out["timestamp_s"], target_fps, frame_idx_by_time
+            out["timestamp_s"],
+            target_fps,
+            _sorted_keys=sorted_keys,
+            _sorted_vals=sorted_vals,
         )
         out = out.dropna(subset=POSE_NUMERIC_COLUMNS)
         rows.append(out)
@@ -472,6 +632,27 @@ def interpolate_pose_3d(
     merged = merged[out_cols].sort_values(
         ["frame_idx", "track_id", "keypoint_name"], ignore_index=True
     )
+    drop_set: Set[Tuple[int, int]] = (
+        {(int(f), int(t)) for f, t in drop_frame_tracks}
+        if drop_frame_tracks is not None
+        else set()
+    )
+    if drop_set and not merged.empty:
+        drop_frames = np.fromiter(
+            {f for f, _ in drop_set},
+            dtype=np.int64,
+            count=len({f for f, _ in drop_set}),
+        )
+        f_arr = merged["frame_idx"].to_numpy(dtype=np.int64)
+        t_arr = merged["track_id"].to_numpy(dtype=np.int64)
+        cand = np.flatnonzero(np.isin(f_arr, drop_frames))
+        if cand.size > 0:
+            keep = np.ones(len(merged), dtype=bool)
+            for idx in cand:
+                if (int(f_arr[idx]), int(t_arr[idx])) in drop_set:
+                    keep[idx] = False
+            if not keep.all():
+                merged = merged.loc[keep].reset_index(drop=True)
     return merged
 
 
@@ -568,7 +749,7 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
     else:
         fill_confidence = 0.0 if has_frame_index else None
 
-    tracks_interp = interpolate_tracks_2d(
+    tracks_interp, dropped_clone_pairs = _interpolate_tracks_2d_core(
         tracks_df=tracks_df,
         target_timestamps=target_timestamps,
         target_fps=effective_fps,
@@ -576,6 +757,7 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
         window_by_time=window_by_time,
         frame_idx_by_time=frame_idx_by_time,
         fill_confidence=fill_confidence,
+        max_clone_iou=config.max_clone_iou,
     )
     pose_interp = interpolate_pose_3d(
         pose_df=pose_df,
@@ -586,6 +768,7 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
         frame_idx_by_time=frame_idx_by_time,
         fill_confidence=fill_confidence,
         min_endpoint_conf=config.min_endpoint_conf,
+        drop_frame_tracks=dropped_clone_pairs,
     )
 
     tracks_out = camera_dir / config.tracks_output
@@ -603,6 +786,7 @@ def interpolate_camera_outputs(config: InterpolationConfig) -> Dict[str, object]
         "pose_rows_input": int(len(pose_df)),
         "pose_rows_output": int(len(pose_interp)),
         "timestamps_output_count": int(target_timestamps.size),
+        "clones_suppressed": int(len(dropped_clone_pairs)),
     }
     summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
@@ -651,6 +835,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum endpoint visibility/confidence required to linearly "
         "bridge missing pose frames (default: 0.30).",
     )
+    parser.add_argument(
+        "--max-clone-iou",
+        default=0.70,
+        type=float,
+        help="Suppress interpolated track boxes overlapping another track at "
+        "IoU >= this threshold (<= 0 disables; default: 0.70).",
+    )
     return parser
 
 
@@ -668,6 +859,7 @@ def main() -> None:
         summary_output=args.summary_output,
         fill_confidence=args.fill_confidence,
         min_endpoint_conf=args.min_endpoint_conf,
+        max_clone_iou=args.max_clone_iou,
     )
     interpolate_camera_outputs(cfg)
 
