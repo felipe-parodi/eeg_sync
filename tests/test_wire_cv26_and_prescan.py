@@ -221,21 +221,24 @@ def test_phase2_success_cleans_uploads_and_intermediates_and_respects_prune_env(
         portal_jobs.resume_portal_job_phase2(cfg, sub)
         return cfg, upload_dir
 
-    # Default env: upload_dir and inference_raw.json removed, frame JPEGs kept
-    cfg_keep, up_keep = _run_phase2(None)
-    assert not up_keep.exists()
+    # Default env: upload_dir, inference_raw.json, and frame JPEGs are pruned
+    cfg_default, up_default = _run_phase2(None)
+    assert not up_default.exists()
     assert not (
-        cfg_keep.session_output_dir / "camera_a" / "intermediate" / "inference_raw.json"
+        cfg_default.session_output_dir
+        / "camera_a"
+        / "intermediate"
+        / "inference_raw.json"
     ).exists()
-    assert (
-        cfg_keep.session_output_dir / "camera_a" / "frames" / "frame_000001.jpg"
+    assert not (
+        cfg_default.session_output_dir / "camera_a" / "frames" / "frame_000001.jpg"
     ).exists()
 
-    # PORTAL_PRUNE_FRAMES_AFTER_DONE=1: frame JPEGs also pruned
-    cfg_prune, up_prune = _run_phase2("1")
-    assert not up_prune.exists()
-    assert not (
-        cfg_prune.session_output_dir / "camera_a" / "frames" / "frame_000001.jpg"
+    # PORTAL_PRUNE_FRAMES_AFTER_DONE=0: opt-out keeps frame JPEGs
+    cfg_keep, up_keep = _run_phase2("0")
+    assert not up_keep.exists()
+    assert (
+        cfg_keep.session_output_dir / "camera_a" / "frames" / "frame_000001.jpg"
     ).exists()
 
 

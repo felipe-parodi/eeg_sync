@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
 import math
 import mimetypes
@@ -11,11 +12,13 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -103,10 +106,415 @@ LOGIN_FAILURES: dict[str, list[float]] = {}
 # This is intentionally process-local. Run the portal as a single uvicorn
 # worker; multiple workers would each have their own GPU job lock.
 JOB_RUN_LOCK = threading.Lock()
+# Dedicated lock for CPU-only startup metrics recalculation so refresh.py never
+# blocks incoming GPU jobs.
+METRICS_REFRESH_LOCK = threading.Lock()
 _JOB_QUEUE_COND = threading.Condition()
 _JOB_QUEUE: deque[tuple[int, Path]] = deque()
 _JOB_QUEUE_NEXT_TICKET = 0
 _JOB_QUEUE_ACTIVE_TICKET: int | None = None
+
+
+@dataclass(frozen=True)
+class GpuSlot:
+    """One compute device slot managed by :class:`GpuLeasePool`."""
+
+    device: str
+    name: str = ""
+    vram_mb: int = 0
+    compute_major: int = 0
+    compute_minor: int = 0
+    multiprocessors: int = 0
+
+
+_GPU_SPEED_TIERS: tuple[tuple[str, int], ...] = (
+    ("5090", 100),
+    ("b200", 100),
+    ("b100", 100),
+    ("4090", 90),
+    ("h200", 90),
+    ("h100", 90),
+    ("l40s", 90),
+    ("6000 ada", 90),
+    ("5080", 82),
+    ("4080", 80),
+    ("5000 ada", 80),
+    ("l40", 80),
+    ("a100", 78),
+    ("4070", 72),
+    ("3090", 70),
+    ("a6000", 70),
+    ("3080", 62),
+    ("a5000", 60),
+    ("l4", 58),
+    ("a4000", 52),
+    ("3070", 50),
+    ("4060", 48),
+    ("3060", 42),
+    ("t4", 40),
+    ("2080", 40),
+)
+
+
+def _gpu_name_speed_tier(name: str) -> int:
+    lowered = name.strip().lower()
+    if not lowered or lowered == "cpu":
+        return 0
+    for token, tier in _GPU_SPEED_TIERS:
+        if token in lowered:
+            return tier
+    return 0
+
+
+def _device_index_tiebreaker(device: str) -> int:
+    if device.startswith("cuda:"):
+        tail = device.split(":", 1)[1]
+        if tail.isdigit():
+            return int(tail)
+    return 999
+
+
+def gpu_speed_score(slot: GpuSlot) -> tuple[int, int, int, int, int]:
+    """Return a descending-comparable speed rank tuple for ``slot``.
+
+    Ranks faster architectures/models ahead of slower ones even when the slower
+    card has more VRAM (e.g. RTX 4090 24 GB > RTX A6000 48 GB), breaking ties
+    by multiprocessor count, VRAM, and device index.
+    """
+    is_cuda = 0 if slot.device == "cpu" else 1
+    name_tier = _gpu_name_speed_tier(slot.name)
+    arch_tier = (
+        slot.compute_major * 10 + slot.compute_minor if slot.compute_major > 0 else 0
+    )
+    primary_tier = name_tier if name_tier > 0 else arch_tier
+    return (
+        is_cuda,
+        primary_tier,
+        int(slot.multiprocessors),
+        int(slot.vram_mb),
+        -_device_index_tiebreaker(slot.device),
+    )
+
+
+def rank_gpu_slots(slots: Sequence[GpuSlot]) -> list[GpuSlot]:
+    """Return ``slots`` ordered fastest-first."""
+    return sorted(slots, key=gpu_speed_score, reverse=True)
+
+
+def detect_gpu_slots() -> list[GpuSlot]:
+    """Probe available compute devices without importing ``torch``.
+
+    Prefers ``nvidia-smi`` so the web server process never initializes a CUDA
+    context; falls back to an already-loaded ``torch`` module if present, and
+    finally to a single CPU slot.
+    """
+    visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible_raw is not None:
+        cleaned = visible_raw.strip()
+        if not cleaned or cleaned == "-1":
+            return [GpuSlot(device="cpu", name="cpu", vram_mb=0)]
+
+    slots: list[GpuSlot] = []
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if out.returncode == 0:
+            raw_by_idx: dict[int, tuple[str, int]] = {}
+            for line in out.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    idx = int(parts[0])
+                    name = parts[1]
+                    vram_mb = int(float(parts[2]))
+                except ValueError:
+                    continue
+                raw_by_idx[idx] = (name, vram_mb)
+
+            if raw_by_idx:
+                if visible_raw is not None:
+                    selected_indices: list[int] = []
+                    for tok in visible_raw.split(","):
+                        tok = tok.strip()
+                        if tok.isdigit() and int(tok) in raw_by_idx:
+                            selected_indices.append(int(tok))
+                else:
+                    selected_indices = sorted(raw_by_idx)
+                for cuda_idx, phys_idx in enumerate(selected_indices):
+                    name, vram_mb = raw_by_idx[phys_idx]
+                    slots.append(
+                        GpuSlot(
+                            device=f"cuda:{cuda_idx}",
+                            name=name,
+                            vram_mb=vram_mb,
+                        )
+                    )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if not slots:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None:
+            try:
+                cuda = getattr(torch_mod, "cuda", None)
+                if cuda is not None and cuda.is_available():
+                    for idx in range(int(cuda.device_count())):
+                        props = cuda.get_device_properties(idx)
+                        slots.append(
+                            GpuSlot(
+                                device=f"cuda:{idx}",
+                                name=str(getattr(props, "name", "")),
+                                vram_mb=int(
+                                    getattr(props, "total_memory", 0) // (1024 * 1024)
+                                ),
+                                compute_major=int(getattr(props, "major", 0)),
+                                compute_minor=int(getattr(props, "minor", 0)),
+                                multiprocessors=int(
+                                    getattr(props, "multi_processor_count", 0)
+                                ),
+                            )
+                        )
+            except Exception:  # noqa: BLE001 - optional probe fallback
+                pass
+
+    if not slots:
+        return [GpuSlot(device="cpu", name="cpu", vram_mb=0)]
+    return rank_gpu_slots(slots)
+
+
+def assign_camera_devices(
+    leased_devices: Sequence[str],
+    durations_by_camera: dict[str, float],
+) -> dict[str, str]:
+    """Assign speed-ranked ``leased_devices`` so the longest video gets the fastest GPU.
+
+    Args:
+        leased_devices: Device identifiers ordered fastest-first.
+        durations_by_camera: Active camera IDs mapped to their duration (or
+            size/block-duration proxy) in seconds.
+
+    Returns:
+        Mapping ``{camera_id: device}``.
+    """
+    if not leased_devices or not durations_by_camera:
+        return {}
+    ordered_cams = sorted(
+        durations_by_camera.keys(),
+        key=lambda cam: (-float(durations_by_camera.get(cam) or 0.0), cam),
+    )
+    return {
+        cam: leased_devices[idx % len(leased_devices)]
+        for idx, cam in enumerate(ordered_cams)
+    }
+
+
+class GpuLease:
+    """Active lease of one or more speed-ranked GPU slots.
+
+    Supports both context-manager usage and early idempotent :meth:`release`
+    so a job can return its GPU(s) before running CPU-only tail stages.
+    """
+
+    def __init__(
+        self,
+        pool: GpuLeasePool,
+        slots: Sequence[GpuSlot],
+        job_dir: Path | None = None,
+    ) -> None:
+        self._pool = pool
+        self.slots: tuple[GpuSlot, ...] = tuple(slots)
+        self.job_dir = job_dir
+        self._lock = threading.Lock()
+        self._released = False
+
+    @property
+    def devices(self) -> tuple[str, ...]:
+        """Leased device strings, ordered fastest-first."""
+        return tuple(slot.device for slot in self.slots)
+
+    @property
+    def primary_device(self) -> str:
+        """Fastest leased device string."""
+        return self.slots[0].device if self.slots else "cpu"
+
+    @property
+    def released(self) -> bool:
+        """True once this lease has been returned to its pool."""
+        with self._lock:
+            return self._released
+
+    def release(self) -> None:
+        """Return leased slots to the pool (idempotent)."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._pool._release_lease(self)
+
+    def __enter__(self) -> GpuLease:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+class GpuLeasePool:
+    """FIFO speed-ranked GPU lease pool supporting 2 concurrent 1-cam jobs.
+
+    - Devices are ranked fastest-first (e.g. RTX 4090 ahead of RTX A6000), so
+      idle single-camera jobs and longer dual-camera videos always claim the
+      fastest GPU.
+    - Two 1-GPU jobs run concurrently on a 2-GPU host.
+    - Strict FIFO head-of-line ordering ensures a waiting 2-GPU job is never
+      starved by later 1-GPU arrivals.
+    - Jobs release leases early before CPU-only tails (anchor extraction,
+      session report, zip, cleanup).
+    """
+
+    def __init__(
+        self,
+        slots: Sequence[GpuSlot] | None = None,
+        *,
+        probe_fn: Callable[[], list[GpuSlot]] | None = None,
+    ) -> None:
+        self._probe_fn = probe_fn or detect_gpu_slots
+        self._cond = threading.Condition()
+        self._slots: list[GpuSlot] | None = (
+            rank_gpu_slots(slots) if slots is not None else None
+        )
+        self._available: list[GpuSlot] = (
+            list(self._slots) if self._slots is not None else []
+        )
+        self._waiters: deque[tuple[int, int, Path | None]] = deque()
+        self._next_ticket = 0
+
+    def _ensure_initialized_locked(self) -> None:
+        if self._slots is None:
+            probed = rank_gpu_slots(self._probe_fn())
+            self._slots = probed or [GpuSlot(device="cpu", name="cpu", vram_mb=0)]
+            self._available = list(self._slots)
+
+    def reset(self, slots: Sequence[GpuSlot] | None = None) -> None:
+        """Reset pool inventory and availability (primarily for tests)."""
+        with self._cond:
+            if slots is None:
+                self._slots = None
+                self._available = []
+            else:
+                self._slots = rank_gpu_slots(slots) or [
+                    GpuSlot(device="cpu", name="cpu", vram_mb=0)
+                ]
+                self._available = list(self._slots)
+            self._waiters.clear()
+            self._cond.notify_all()
+
+    @property
+    def slots(self) -> tuple[GpuSlot, ...]:
+        """All configured slots, ordered fastest-first."""
+        with self._cond:
+            self._ensure_initialized_locked()
+            return tuple(self._slots or ())
+
+    @property
+    def available_devices(self) -> tuple[str, ...]:
+        """Currently free device strings, ordered fastest-first."""
+        with self._cond:
+            self._ensure_initialized_locked()
+            return tuple(slot.device for slot in self._available)
+
+    @property
+    def waiting_count(self) -> int:
+        """Number of jobs currently waiting for GPU capacity."""
+        with self._cond:
+            return len(self._waiters)
+
+    def _waiter_position_locked(self, ticket: int) -> int:
+        for idx, (queued_ticket, _, _) in enumerate(self._waiters, start=1):
+            if queued_ticket == ticket:
+                return idx
+        return 0
+
+    def _remove_waiter_locked(self, ticket: int) -> None:
+        for idx, (queued_ticket, _, _) in enumerate(self._waiters):
+            if queued_ticket == ticket:
+                del self._waiters[idx]
+                return
+
+    def acquire(
+        self,
+        n_gpus: int = 1,
+        *,
+        job_dir: Path | None = None,
+        on_queue_position: Callable[[int], None] | None = None,
+    ) -> GpuLease:
+        """Acquire ``n_gpus`` fastest available slots in FIFO order."""
+        last_written_pos = 0
+        with self._cond:
+            self._ensure_initialized_locked()
+            total_slots = max(1, len(self._slots or ()))
+            needed = max(1, min(int(n_gpus), total_slots))
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._waiters.append((ticket, needed, job_dir))
+
+            if self._waiters[0][0] == ticket and len(self._available) >= needed:
+                self._waiters.popleft()
+                claimed = self._available[:needed]
+                del self._available[:needed]
+                self._cond.notify_all()
+                return GpuLease(self, claimed, job_dir=job_dir)
+            initial_pos = self._waiter_position_locked(ticket)
+
+        try:
+            if on_queue_position is not None and initial_pos > 0:
+                on_queue_position(initial_pos)
+                last_written_pos = initial_pos
+
+            while True:
+                update_pos = 0
+                with self._cond:
+                    if self._waiters[0][0] == ticket and len(self._available) >= needed:
+                        self._waiters.popleft()
+                        claimed = self._available[:needed]
+                        del self._available[:needed]
+                        self._cond.notify_all()
+                        return GpuLease(self, claimed, job_dir=job_dir)
+                    pos = self._waiter_position_locked(ticket)
+                    if (
+                        on_queue_position is not None
+                        and pos > 0
+                        and pos != last_written_pos
+                    ):
+                        update_pos = pos
+                    else:
+                        self._cond.wait()
+                        continue
+                if on_queue_position is not None and update_pos > 0:
+                    on_queue_position(update_pos)
+                    last_written_pos = update_pos
+        except BaseException:
+            with self._cond:
+                self._remove_waiter_locked(ticket)
+                self._cond.notify_all()
+            raise
+
+    def _release_lease(self, lease: GpuLease) -> None:
+        with self._cond:
+            self._available.extend(lease.slots)
+            self._available = rank_gpu_slots(self._available)
+            self._cond.notify_all()
+
+
+_GPU_LEASE_POOL = GpuLeasePool()
 # Guards on-demand results zip rebuilds so concurrent downloads do not race.
 _ZIP_BUILD_LOCK = threading.Lock()
 # Thread-safe mtime+size cache for portal_jobs/*/status.json reads.
@@ -453,8 +861,8 @@ def start_metrics_refresh() -> threading.Thread:
     """Recalculate outdated finished sessions in the background.
 
     Runs once per start: finished jobs made with older metric definitions get
-    their numbers (not their tracking) recalculated, one at a time under the
-    job lock, so a new upload simply waits its turn.
+    their numbers (not their tracking) recalculated on CPU using a dedicated
+    refresh lock so incoming GPU jobs are never blocked.
 
     Returns:
         The background thread.
@@ -463,7 +871,7 @@ def start_metrics_refresh() -> threading.Thread:
 
     def run() -> None:
         summary = refresh.refresh_outdated_jobs(
-            JOB_ROOT, OUTPUT_ROOT, REPO_ROOT, lock=JOB_RUN_LOCK
+            JOB_ROOT, OUTPUT_ROOT, REPO_ROOT, lock=METRICS_REFRESH_LOCK
         )
         if summary["refreshed"] or summary["failed"]:
             print(
@@ -1364,8 +1772,49 @@ def _write_queued_position(job_dir: Path, position: int) -> None:
     _invalidate_status_cache(job_dir)
 
 
-def _run_with_job_lock(job_dir: Path, action: Callable[[], None]) -> None:
-    """Run one processing action in strict FIFO order under ``JOB_RUN_LOCK``."""
+def _action_accepts_lease(action: Callable[..., None]) -> bool:
+    try:
+        sig = inspect.signature(action)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in sig.parameters.values()
+    )
+
+
+def _run_with_job_lock(
+    job_dir: Path,
+    action: Callable[..., None],
+    *,
+    n_gpus: int | None = None,
+) -> None:
+    """Run one processing action in strict FIFO order.
+
+    When ``n_gpus`` is ``None`` (legacy single-lock callers and tests), uses
+    ``JOB_RUN_LOCK`` and ``_JOB_QUEUE``. When ``n_gpus`` is specified (portal
+    Phase 1 & Phase 2 background workers), acquires ``n_gpus`` speed-ranked
+    slots from ``_GPU_LEASE_POOL`` so two 1-camera jobs can run concurrently
+    and leases release before CPU-only tails.
+    """
+    if n_gpus is not None:
+        lease = _GPU_LEASE_POOL.acquire(
+            n_gpus,
+            job_dir=job_dir,
+            on_queue_position=lambda pos: _write_queued_position(job_dir, pos),
+        )
+        with lease:
+            if _action_accepts_lease(action):
+                action(lease)
+            else:
+                action()
+        return
+
     global _JOB_QUEUE_NEXT_TICKET, _JOB_QUEUE_ACTIVE_TICKET
 
     acquired_fast = False
@@ -1425,6 +1874,76 @@ def _run_with_job_lock(job_dir: Path, action: Callable[[], None]) -> None:
             _JOB_QUEUE_COND.notify_all()
 
 
+def _job_gpu_demand(job_dir: Path) -> int:
+    """Return how many GPU slots a job wants (1 per active camera, clamped to 1..2)."""
+    for filename in ("upload_meta.json", "submission_metadata.json"):
+        path = job_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        videos = payload.get("videos") if isinstance(payload, dict) else None
+        if isinstance(videos, dict) and videos:
+            return max(1, min(2, len(videos)))
+    return 1
+
+
+def _durations_by_camera_from_meta(
+    meta: dict[str, Any],
+    config: PortalJobConfig,
+) -> dict[str, float]:
+    """Estimate relative camera video lengths for speed-ranked GPU placement."""
+    videos = meta.get("videos") if isinstance(meta, dict) else {}
+    if not isinstance(videos, dict):
+        videos = {}
+    durations: dict[str, float] = {}
+    for camera_id in ("camera_a", "camera_b"):
+        has_video = (
+            config.video_a is not None
+            if camera_id == "camera_a"
+            else config.video_b is not None
+        )
+        if not has_video:
+            continue
+        info = videos.get(camera_id) or {}
+        dur = info.get("duration_s")
+        if dur is not None:
+            try:
+                dur_val = float(dur)
+                if dur_val > 0:
+                    durations[camera_id] = dur_val
+                    continue
+            except (TypeError, ValueError):
+                pass
+        blocks = config.blocks_by_camera.get(camera_id) or config.blocks
+        block_span = sum(max(0.0, b.end_s - b.start_s) for b in blocks)
+        size_bytes = float(info.get("size_bytes") or 0.0)
+        durations[camera_id] = block_span if block_span > 0 else size_bytes
+    return durations
+
+
+def _apply_gpu_lease_to_config(
+    config: PortalJobConfig,
+    lease: GpuLease | None,
+    meta: dict[str, Any],
+) -> None:
+    """Map leased GPU slot(s) onto ``config.device`` and ``config.camera_devices``."""
+    if lease is None or not lease.devices:
+        return
+    durations = _durations_by_camera_from_meta(meta, config)
+    config.camera_devices = assign_camera_devices(lease.devices, durations)
+    if len(lease.devices) == 1:
+        config.device = lease.primary_device
+    elif all(dev.startswith("cuda") for dev in lease.devices):
+        # Keep "cuda" on config.device so Phase-1 pipeline.py --parallel-cameras
+        # fans out across both GPUs while prescan & Phase-2 use camera_devices.
+        config.device = "cuda"
+    else:
+        config.device = lease.primary_device
+
+
 def _record_background_failure(job_dir: Path, error: BaseException, phase: int) -> None:
     """Mark a job failed with a plain message, keeping a richer one.
 
@@ -1453,8 +1972,9 @@ def run_chunked_portal_job(safe_job_id: str, upload_dir: Path, job_dir: Path) ->
     the job's status.json, and log a single concise line for the operator.
     """
     try:
+        n_gpus = _job_gpu_demand(job_dir)
 
-        def action() -> None:
+        def action(lease: GpuLease | None = None) -> None:
             meta = _read_upload_meta(job_dir)
             write_status(
                 job_dir,
@@ -1470,9 +1990,11 @@ def run_chunked_portal_job(safe_job_id: str, upload_dir: Path, job_dir: Path) ->
                 job_dir=job_dir,
                 meta=meta,
             )
-            run_portal_job(config, REPO_ROOT)
+            _apply_gpu_lease_to_config(config, lease, meta)
+            on_gpu_done = lease.release if lease is not None else None
+            run_portal_job(config, REPO_ROOT, on_gpu_done=on_gpu_done)
 
-        _run_with_job_lock(job_dir, action)
+        _run_with_job_lock(job_dir, action, n_gpus=n_gpus)
     except Exception as error:
         _record_background_failure(job_dir, error, phase=1)
         log_path = job_dir / "job.log"
@@ -1485,13 +2007,15 @@ def run_chunked_portal_job(safe_job_id: str, upload_dir: Path, job_dir: Path) ->
 def resume_portal_job_phase2_background(safe_job_id: str, job_dir: Path) -> None:
     """Background task: continue a portal job after annotations arrive.
 
-    Mirrors ``run_chunked_portal_job``'s shape — runs under the GPU job
-    lock and converts any failure into a status entry plus a one-line log
-    so the operator can see what happened without an ASGI traceback.
+    Mirrors ``run_chunked_portal_job``'s shape — acquires GPU lease(s) from
+    ``_GPU_LEASE_POOL`` and converts any failure into a status entry plus a
+    one-line log so the operator can see what happened without an ASGI
+    traceback.
     """
     try:
+        n_gpus = _job_gpu_demand(job_dir)
 
-        def action() -> None:
+        def action(lease: GpuLease | None = None) -> None:
             meta = _read_upload_meta(job_dir)
             upload_dir = UPLOAD_ROOT / safe_job_id
             config = _config_from_chunked_upload(
@@ -1500,9 +2024,11 @@ def resume_portal_job_phase2_background(safe_job_id: str, job_dir: Path) -> None
                 job_dir=job_dir,
                 meta=meta,
             )
-            resume_portal_job_phase2(config, REPO_ROOT)
+            _apply_gpu_lease_to_config(config, lease, meta)
+            on_gpu_done = lease.release if lease is not None else None
+            resume_portal_job_phase2(config, REPO_ROOT, on_gpu_done=on_gpu_done)
 
-        _run_with_job_lock(job_dir, action)
+        _run_with_job_lock(job_dir, action, n_gpus=n_gpus)
     except Exception as error:
         _record_background_failure(job_dir, error, phase=2)
         log_path = job_dir / "job.log"

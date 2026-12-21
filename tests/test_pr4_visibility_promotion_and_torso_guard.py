@@ -837,14 +837,18 @@ def test_shared_depth_cache_cli_feeds_visibility_cli_and_gaze_metrics_once(
 def test_metrics_and_visibility_version_stamps_and_run_info(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """METRICS_VERSION is 2026-12-18 and visibility_version 1.0.0 is stamped in metrics & run_info."""
-    assert METRICS_VERSION == "2026-12-18"
+    """METRICS_VERSION is 2026-12-19 and visibility_version is stamped accurately."""
+    assert METRICS_VERSION == "2026-12-19"
     assert VISIBILITY_VERSION == "1.0.0"
 
     pose_df = pd.concat(
         [
-            _upright_torso_df(10, track_id=0, cx=200.0, sho_y=120.0, hip_y=200.0),
-            _upright_torso_df(10, track_id=1, cx=400.0, sho_y=160.0, hip_y=220.0),
+            _upright_torso_df(
+                10, track_id=0, cx=200.0, sho_y=120.0, hip_y=200.0, with_vis_cols=True
+            ),
+            _upright_torso_df(
+                10, track_id=1, cx=400.0, sho_y=160.0, hip_y=220.0, with_vis_cols=True
+            ),
         ],
         ignore_index=True,
     )
@@ -854,7 +858,7 @@ def test_metrics_and_visibility_version_stamps_and_run_info(
     ]
     res = compute_per_block_metrics(pose_df, blocks, frame_rate=5.0)
     for stats in res["block_stats"]:
-        assert stats["metrics_version"] == "2026-12-18"
+        assert stats["metrics_version"] == "2026-12-19"
         assert stats["visibility_version"] == "1.0.0"
 
     cfg = _make_job_config(tmp_path, include_gaze=False, with_cache=False)
@@ -863,7 +867,7 @@ def test_metrics_and_visibility_version_stamps_and_run_info(
     monkeypatch.setattr(run_log, "_git_commit", lambda: "deadbee")
     monkeypatch.setattr(run_log, "_gpu_names", lambda: [])
     rec = run_log.write_run_record(cfg, "complete")
-    assert rec["code"]["metrics_version"] == "2026-12-18"
+    assert rec["code"]["metrics_version"] == "2026-12-19"
     assert rec["code"]["visibility_version"] == "1.0.0"
     saved = json.loads((cfg.session_output_dir / "run_info.json").read_text("utf-8"))
     assert saved["code"]["visibility_version"] == "1.0.0"
@@ -976,15 +980,15 @@ def test_portal_refresh_succeeds_end_to_end_on_legacy_9col_pose_csv(
 
     assert refresh.needs_refresh(job_dir, output_root) is False
     assert (job_dir / refresh.MARKER_NAME).read_text(encoding="utf-8").strip() == (
-        "2026-12-18"
+        "2026-12-19"
     )
     summary = json.loads(
         (cam_dir / "pose_metrics_summary.json").read_text(encoding="utf-8")
     )
     assert len(summary) == 1
     row = summary[0]
-    assert row["metrics_version"] == "2026-12-18"
-    assert row["visibility_version"] == "1.0.0"
+    assert row["metrics_version"] == "2026-12-19"
+    assert row["visibility_version"] == "raw_confidence"
     assert row["proximity_median"] > 100.0
     assert "sync_mean" in row
     for col in VIS_DIAGNOSTIC_COLUMNS:
@@ -1015,7 +1019,7 @@ def test_pr4_modules_run_with_torch_transformers_safetensors_blocked(
         "from portal import jobs, refresh, run_log\n"
         "from video_analysis import pose_metrics\n"
         "from video_inference import visibility\n"
-        "assert pose_metrics.METRICS_VERSION == '2026-12-18'\n"
+        "assert pose_metrics.METRICS_VERSION == '2026-12-19'\n"
         "assert visibility.VISIBILITY_VERSION == '1.0.0'\n"
         "rows = []\n"
         "for f in range(8):\n"

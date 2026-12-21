@@ -14,7 +14,7 @@ import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from video_inference.paths import COMPRESSED_DIR, MODELS_DIR
 
@@ -190,7 +190,7 @@ class CompressionSettings:
     cpu_preset: str = "ultrafast"
     size_threshold_mb: float = 50.0
     ffmpeg_bin: str = "ffmpeg"
-    encoder_order: tuple[str, ...] = ("h264_nvenc",)
+    encoder_order: tuple[str, ...] = ("h264_nvenc", "libx264")
 
 
 @dataclass
@@ -245,6 +245,9 @@ class PortalJobConfig:
     parallel_cameras: bool = True
     # Optional explicit per-job upload directory to remove after Phase 2 succeeds.
     upload_dir: Path | None = None
+    # Optional per-camera compute device map assigned by the GPU lease pool
+    # (e.g. {"camera_a": "cuda:0", "camera_b": "cuda:1"}).
+    camera_devices: dict[str, str] = field(default_factory=dict)
 
     @property
     def session_output_dir(self) -> Path:
@@ -846,10 +849,12 @@ def write_session_config(config: PortalJobConfig) -> None:
             camera_id: [int(size[0]), int(size[1])]
             for camera_id, size in config.frame_sizes_by_camera.items()
         }
+    text = json.dumps(payload, indent=2)
     config.session_config_path.parent.mkdir(parents=True, exist_ok=True)
-    config.session_config_path.write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
-    )
+    config.session_config_path.write_text(text, encoding="utf-8")
+    session_copy = config.session_output_dir / "session_config.json"
+    if session_copy.resolve() != config.session_config_path.resolve():
+        atomic_write_text(session_copy, text)
 
 
 def build_ffmpeg_compression_command(
@@ -1063,7 +1068,10 @@ def build_intrusion_prescan_steps(
     """Build optional post-Phase-1 3-person intrusion pre-scan steps.
 
     Emitted only when ``PORTAL_CV26_ENABLED`` is not ``"0"`` and both local
-    ``awiros`` and ``siglip2`` weights exist under ``models/``.
+    ``awiros`` and ``siglip2`` weights exist under ``models/``. Each camera
+    writes its own ``suspected_intrusions_<camera_id>.json`` so both cameras
+    can run in parallel without a read-modify-write race; the parent process
+    merges them via :func:`merge_suspected_intrusion_files`.
     """
     cv26 = _active_cv26_models(repo_root=repo_root)
     awiros_path = cv26["awiros"]
@@ -1072,10 +1080,11 @@ def build_intrusion_prescan_steps(
         return []
     python = sys.executable
     session_dir = config.session_output_dir
-    output_json = config.job_dir / "suspected_intrusions.json"
     steps: list[CommandStep] = []
     for camera_id in active_camera_ids(config):
         camera_dir = session_dir / camera_id
+        cam_output_json = config.job_dir / f"suspected_intrusions_{camera_id}.json"
+        cam_device = config.camera_devices.get(camera_id, config.device)
         steps.append(
             CommandStep(
                 name=f"intrusion prescan {camera_id}",
@@ -1097,14 +1106,63 @@ def build_intrusion_prescan_steps(
                     "--session-config",
                     str(config.session_config_path),
                     "--device",
-                    config.device,
+                    cam_device,
                     "--output",
-                    str(output_json),
-                    "--merge-output",
+                    str(cam_output_json),
                 ],
             )
         )
     return steps
+
+
+def merge_suspected_intrusion_files(
+    job_dir: Path,
+    camera_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Merge per-camera ``suspected_intrusions_<cam>.json`` into ``suspected_intrusions.json``.
+
+    Avoids concurrent read-modify-write races when cameras run intrusion
+    pre-scan in parallel. Returns the merged list (or existing file contents
+    when no per-camera files were produced).
+    """
+    job_dir = Path(job_dir)
+    if camera_ids is not None:
+        per_cam_paths = [
+            job_dir / f"suspected_intrusions_{cam}.json" for cam in camera_ids
+        ]
+    else:
+        per_cam_paths = sorted(job_dir.glob("suspected_intrusions_*.json"))
+
+    found_any = False
+    merged: list[dict[str, Any]] = []
+    for path in per_cam_paths:
+        if not path.is_file():
+            continue
+        found_any = True
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict):
+                    merged.append(item)
+
+    if not found_any:
+        return read_suspected_intrusions(job_dir)
+
+    merged.sort(
+        key=lambda item: (
+            str(item.get("camera_id", "")),
+            float(item.get("start_s", 0.0)),
+            float(item.get("end_s", 0.0)),
+        )
+    )
+    atomic_write_text(
+        job_dir / "suspected_intrusions.json",
+        json.dumps(merged, indent=2),
+    )
+    return merged
 
 
 def read_suspected_intrusions(job_dir: Path) -> list[dict[str, Any]]:
@@ -1151,9 +1209,21 @@ def cleanup_job_uploads(config: PortalJobConfig) -> bool:
 
 
 def _prune_frames_after_done() -> bool:
-    """Return True when ``PORTAL_PRUNE_FRAMES_AFTER_DONE`` enables JPEG pruning."""
-    raw = os.environ.get("PORTAL_PRUNE_FRAMES_AFTER_DONE", "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    """Return True unless ``PORTAL_PRUNE_FRAMES_AFTER_DONE`` opts out of JPEG pruning."""
+    raw = os.environ.get("PORTAL_PRUNE_FRAMES_AFTER_DONE", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def phase2_worker_enabled() -> bool:
+    """Return True unless ``PORTAL_PHASE2_WORKER`` disables the persistent worker."""
+    raw = os.environ.get("PORTAL_PHASE2_WORKER", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def slim_results_zip_enabled() -> bool:
+    """Return True unless ``PORTAL_SLIM_RESULTS_ZIP`` disables slimming."""
+    raw = os.environ.get("PORTAL_SLIM_RESULTS_ZIP", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
 def cleanup_session_intermediates(
@@ -1217,6 +1287,7 @@ def build_phase2_steps(
     anchors_json_by_camera: dict[str, Path] | None = None,
     *,
     repo_root: Path | None = None,
+    batch_overlays: bool = False,
 ) -> list[CommandStep]:
     """Build post-annotation commands: filter -> smooth -> metrics -> overlay.
 
@@ -1227,6 +1298,8 @@ def build_phase2_steps(
             ``--anchors-json <path>`` so role assignment uses user labels
             instead of size heuristics.
         repo_root: Optional repository root override for CV26 weight lookup.
+        batch_overlays: When True, collapse per-block overlay commands into a
+            single ``--clips-json`` invocation per camera.
     """
     python = sys.executable
     session_dir = config.session_output_dir
@@ -1240,6 +1313,7 @@ def build_phase2_steps(
         camera_blocks = blocks_for_camera(config, camera_id)
         blocks_arg = build_blocks_arg(camera_blocks)
         camera_dir = session_dir / camera_id
+        cam_device = config.camera_devices.get(camera_id, config.device)
         camera_starts.append((camera_id, len(steps)))
 
         offline = (camera_dir / DETECTION_CACHE_RELPATH).exists()
@@ -1262,7 +1336,13 @@ def build_phase2_steps(
             ]
             if cv26["siglip2"] is not None:
                 filter_argv.extend(
-                    ["--siglip2-clutter-gate", "--siglip2-model", str(cv26["siglip2"])]
+                    [
+                        "--siglip2-clutter-gate",
+                        "--siglip2-model",
+                        str(cv26["siglip2"]),
+                        "--device",
+                        cam_device,
+                    ]
                 )
         else:
             # Jobs from before the offline tracker: block filter on raw tracks.
@@ -1309,7 +1389,7 @@ def build_phase2_steps(
                         "--camera-dir",
                         str(camera_dir),
                         "--device",
-                        config.device,
+                        cam_device,
                     ],
                 )
             )
@@ -1358,7 +1438,7 @@ def build_phase2_steps(
                         "--depth-model",
                         str(cv26["da3"]),
                         "--device",
-                        config.device,
+                        cam_device,
                     ],
                 )
             )
@@ -1530,7 +1610,7 @@ def build_phase2_steps(
                         "--depth-model",
                         str(cv26["da3"]),
                         "--device",
-                        config.device,
+                        cam_device,
                     ]
                 )
             steps.extend(
@@ -1549,7 +1629,7 @@ def build_phase2_steps(
                             "--camera-id",
                             camera_id,
                             "--device",
-                            config.device,
+                            cam_device,
                             "--pose-input",
                             "pose_3d_smooth.csv",
                             "--tracks-input",
@@ -1600,7 +1680,190 @@ def build_phase2_steps(
     for (step_camera_id, start), (_, end) in zip(bounds, bounds[1:]):
         for step in steps[start:end]:
             step.camera_id = step_camera_id
+    if batch_overlays:
+        return batch_overlay_steps(config, steps)
     return steps
+
+
+def _flag_value(argv: Sequence[str], flag: str) -> str | None:
+    for idx in range(len(argv) - 1):
+        if argv[idx] == flag:
+            return str(argv[idx + 1])
+    return None
+
+
+def _is_single_clip_overlay_step(step: CommandStep) -> bool:
+    return (
+        len(step.argv) >= 3
+        and step.argv[1] == "-m"
+        and step.argv[2] == "video_analysis.visualize_pose_tracks"
+        and "--output-video" in step.argv
+        and "--clips-json" not in step.argv
+    )
+
+
+def batch_overlay_steps(
+    config: PortalJobConfig,
+    steps: Sequence[CommandStep],
+) -> list[CommandStep]:
+    """Collapse per-block overlay commands into one ``--clips-json`` step per camera.
+
+    Writes ``<job_dir>/overlay_clips_<camera_id>.json`` for each camera that
+    has overlay steps. Non-overlay steps (and synthetic unit-test commands) are
+    preserved in order untouched.
+    """
+    overlay_indices_by_cam: dict[str, list[int]] = {}
+    for idx, step in enumerate(steps):
+        if step.camera_id and _is_single_clip_overlay_step(step):
+            overlay_indices_by_cam.setdefault(step.camera_id, []).append(idx)
+
+    if not overlay_indices_by_cam:
+        return list(steps)
+
+    batched_step_by_first_idx: dict[int, CommandStep] = {}
+    skip_indices: set[int] = set()
+    for camera_id, indices in overlay_indices_by_cam.items():
+        first_step = steps[indices[0]]
+        camera_dir = _flag_value(first_step.argv, "--camera-dir") or str(
+            config.session_output_dir / camera_id
+        )
+        pose_csv = _flag_value(first_step.argv, "--pose-csv") or "pose_3d_smooth.csv"
+        tracks_csv = (
+            _flag_value(first_step.argv, "--tracks-csv") or "tracks_2d_smooth.csv"
+        )
+        clips: list[dict[str, Any]] = []
+        for idx in indices:
+            s = steps[idx]
+            out_video = _flag_value(s.argv, "--output-video")
+            if not out_video:
+                continue
+            clip_entry: dict[str, Any] = {
+                "name": s.name,
+                "output_video": out_video,
+            }
+            start_t = _flag_value(s.argv, "--start-time")
+            end_t = _flag_value(s.argv, "--end-time")
+            block_name = _flag_value(s.argv, "--block-name")
+            if start_t is not None:
+                clip_entry["start_time"] = start_t
+            if end_t is not None:
+                clip_entry["end_time"] = end_t
+            if block_name is not None:
+                clip_entry["block_name"] = block_name
+            clips.append(clip_entry)
+
+        clips_json = config.job_dir / f"overlay_clips_{camera_id}.json"
+        summary_json = config.job_dir / f"overlay_summary_{camera_id}.json"
+        atomic_write_text(clips_json, json.dumps({"clips": clips}, indent=2))
+        batched_step_by_first_idx[indices[0]] = CommandStep(
+            name=f"overlay video {camera_id}",
+            camera_id=camera_id,
+            optional=True,
+            gpu_heavy=False,
+            argv=[
+                first_step.argv[0],
+                "-m",
+                "video_analysis.visualize_pose_tracks",
+                "--camera-dir",
+                camera_dir,
+                "--clips-json",
+                str(clips_json),
+                "--summary-json",
+                str(summary_json),
+                "--pose-csv",
+                pose_csv,
+                "--tracks-csv",
+                tracks_csv,
+            ],
+        )
+        skip_indices.update(indices[1:])
+
+    out: list[CommandStep] = []
+    for idx, step in enumerate(steps):
+        if idx in skip_indices:
+            continue
+        out.append(batched_step_by_first_idx.get(idx, step))
+    return out
+
+
+def build_phase2_worker_steps(
+    config: PortalJobConfig,
+    steps: Sequence[CommandStep],
+) -> list[CommandStep]:
+    """Wrap each camera's Phase-2 module chain into 1 persistent worker step.
+
+    Writes ``<job_dir>/phase2_worker_<camera_id>.json`` and returns one
+    ``CommandStep`` per camera invoking ``python -m portal.phase2_worker``.
+    Camera chains containing synthetic (non ``-m <module>``) steps or fewer
+    than 2 steps are left untouched.
+    """
+    from portal.phase2_worker import parse_python_module_argv
+
+    groups: dict[str | None, list[CommandStep]] = {}
+    order: list[str | None] = []
+    for step in steps:
+        if step.camera_id not in groups:
+            order.append(step.camera_id)
+            groups[step.camera_id] = []
+        groups[step.camera_id].append(step)
+
+    out: list[CommandStep] = []
+    for camera_id in order:
+        cam_steps = groups[camera_id]
+        if camera_id is None or len(cam_steps) < 2:
+            out.extend(cam_steps)
+            continue
+        parsed_entries: list[dict[str, Any]] = []
+        all_module = True
+        for s in cam_steps:
+            parsed = parse_python_module_argv(s.argv)
+            if parsed is None:
+                all_module = False
+                break
+            mod_name, mod_args = parsed
+            parsed_entries.append(
+                {
+                    "name": s.name,
+                    "camera_id": s.camera_id,
+                    "module": mod_name,
+                    "args": mod_args,
+                    "gpu_heavy": bool(s.gpu_heavy),
+                    "optional": bool(s.optional),
+                }
+            )
+        if not all_module:
+            out.extend(cam_steps)
+            continue
+
+        cam_device = config.camera_devices.get(camera_id, config.device)
+        manifest_path = config.job_dir / f"phase2_worker_{camera_id}.json"
+        result_path = config.job_dir / f"phase2_worker_{camera_id}_result.json"
+        manifest_payload = {
+            "camera_id": camera_id,
+            "job_dir": str(config.job_dir),
+            "device": cam_device,
+            "result_file": str(result_path),
+            "steps": parsed_entries,
+        }
+        atomic_write_text(manifest_path, json.dumps(manifest_payload, indent=2))
+        out.append(
+            CommandStep(
+                name=f"phase2 worker {camera_id}",
+                camera_id=camera_id,
+                gpu_heavy=any(s.gpu_heavy for s in cam_steps),
+                optional=False,
+                argv=[
+                    cam_steps[0].argv[0],
+                    "-m",
+                    "portal.phase2_worker",
+                    "--manifest",
+                    str(manifest_path),
+                    "--device",
+                    cam_device,
+                ],
+            )
+        )
+    return out
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -1724,6 +1987,12 @@ STEP_STAGE_TABLE: tuple[tuple[str, str, str, str], ...] = (
         "track_refine",
         "Labels received. Waiting to continue.",
         "starting after your labels",
+    ),
+    (
+        "phase2 worker",
+        "track_refine",
+        "Tracking, refining, and measuring.",
+        "processing the video",
     ),
     (
         "filter tracks",
@@ -2060,15 +2329,20 @@ def _cuda_device_count() -> int:
 def _pin_step_device(
     step: CommandStep, target_device: str
 ) -> tuple[CommandStep, str | None]:
-    """Return ``(step_with_device, pinned_device)`` when ``--device cuda|auto`` is present."""
+    """Return ``(step_with_device, pinned_device)`` when ``--device`` targets CUDA/auto."""
     if "--device" not in step.argv:
         return step, None
     idx = step.argv.index("--device")
-    if idx + 1 >= len(step.argv) or step.argv[idx + 1] not in {"cuda", "auto"}:
+    if idx + 1 >= len(step.argv):
         return step, None
-    argv = list(step.argv)
-    argv[idx + 1] = target_device
-    return replace(step, argv=argv), target_device
+    current = step.argv[idx + 1]
+    if current == target_device:
+        return step, target_device
+    if current in {"cuda", "auto"} or current.startswith("cuda:"):
+        argv = list(step.argv)
+        argv[idx + 1] = target_device
+        return replace(step, argv=argv), target_device
+    return step, None
 
 
 def run_steps(
@@ -2078,17 +2352,17 @@ def run_steps(
     on_start: Any = None,
     parallel_cameras: bool = False,
     on_optional_failure: Any = None,
+    camera_devices: dict[str, str] | None = None,
 ) -> None:
     """Run command steps, optionally one thread per camera.
 
     Steps of one camera always run in order. With ``parallel_cameras`` the
     cameras' chains run concurrently; each writes its own log section, which
     is appended to ``log_path`` (camera A first) when the chains finish, so the
-    job log stays readable. When two or more CUDA GPUs are available,
-    ``gpu_heavy`` steps targeting ``cuda``/``auto`` are pinned per camera
-    (``camera_a -> cuda:0``, ``camera_b -> cuda:1``) with per-GPU locks; on a
-    single GPU (or steps without ``--device``), a shared GPU lock prevents
-    contention.
+    job log stays readable. When two or more CUDA GPUs are available (or
+    explicitly assigned via ``camera_devices``), ``gpu_heavy`` steps targeting
+    ``cuda``/``auto`` are pinned per camera with per-GPU locks; on a single GPU
+    (or steps without ``--device``), a shared GPU lock prevents contention.
 
     Args:
         steps: Steps to run (``camera_id`` groups them).
@@ -2099,6 +2373,8 @@ def run_steps(
         parallel_cameras: Run different cameras' chains concurrently.
         on_optional_failure: Optional callback ``(step, error)`` called when
             an ``optional`` step fails; the chain then continues.
+        camera_devices: Optional explicit ``{camera_id: device}`` map assigned
+            by the portal GPU lease pool.
 
     Raises:
         subprocess.CalledProcessError: The first failing required step (after
@@ -2138,6 +2414,8 @@ def run_steps(
 
     if not parallel_cameras or len(groups) <= 1:
         for step in steps:
+            if camera_devices and step.camera_id in camera_devices:
+                step, _ = _pin_step_device(step, camera_devices[step.camera_id])
             notify(step)
             run_one(step, log_path)
         return
@@ -2147,24 +2425,40 @@ def run_steps(
         for key in groups
     }
 
-    gpu_count = _cuda_device_count()
     shared_gpu_lock = threading.Lock()
-    device_locks: dict[str, threading.Lock] = {
-        f"cuda:{i}": threading.Lock() for i in range(gpu_count)
-    }
-    camera_gpu: dict[str | None, str] = (
-        {key: f"cuda:{idx % gpu_count}" for idx, key in enumerate(groups)}
-        if gpu_count >= 2
-        else {}
-    )
+    if camera_devices:
+        camera_gpu: dict[str | None, str] = {
+            key: camera_devices[key]
+            for key in groups
+            if key is not None and key in camera_devices
+        }
+        device_locks: dict[str, threading.Lock] = {
+            dev: threading.Lock() for dev in set(camera_gpu.values())
+        }
+        use_per_device_locks = len(device_locks) >= 2
+    else:
+        gpu_count = _cuda_device_count()
+        device_locks = {f"cuda:{i}": threading.Lock() for i in range(gpu_count)}
+        camera_gpu = (
+            {key: f"cuda:{idx % gpu_count}" for idx, key in enumerate(groups)}
+            if gpu_count >= 2
+            else {}
+        )
+        use_per_device_locks = gpu_count >= 2
 
     def run_chain(key: str | None) -> None:
         for step in groups[key]:
             if step.gpu_heavy:
-                if gpu_count >= 2 and key in camera_gpu:
+                if key in camera_gpu:
                     step, pinned = _pin_step_device(step, camera_gpu[key])
                     step_lock = (
-                        device_locks[pinned] if pinned is not None else shared_gpu_lock
+                        device_locks[pinned]
+                        if (
+                            use_per_device_locks
+                            and pinned is not None
+                            and pinned in device_locks
+                        )
+                        else shared_gpu_lock
                     )
                 else:
                     step_lock = shared_gpu_lock
@@ -2172,6 +2466,8 @@ def run_steps(
                     notify(step)
                     run_one(step, part_logs[key])
             else:
+                if key in camera_gpu:
+                    step, _ = _pin_step_device(step, camera_gpu[key])
                 notify(step)
                 run_one(step, part_logs[key])
 
@@ -2193,6 +2489,19 @@ def run_steps(
 
 
 RESULT_ZIP_EXCLUDED_DIRS = frozenset({"frames", "intermediate"})
+# Redundant intermediate CSVs dropped from slim colleague zips by default
+# (the final analysis-ready pose_3d_smooth.csv and tracks_2d_smooth.csv remain).
+RESULT_ZIP_SLIM_EXCLUDED_FILES = frozenset(
+    {
+        "pose_3d_filtered.csv",
+        "pose_3d_refined.csv",
+        "pose_3d_rts.csv",
+        "pose_3d_vis.csv",
+        "pose_3d_interpolated.csv",
+        "tracks_2d_filtered.csv",
+        "tracks_2d_interpolated.csv",
+    }
+)
 # Already-compressed formats: storing instead of re-deflating is ~5-10x faster
 # with virtually identical archive size.
 RESULT_ZIP_STORED_SUFFIXES = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".npz"})
@@ -2202,20 +2511,26 @@ def make_result_zip(
     session_output_dir: Path,
     zip_path: Path,
     extra_files: Iterable[tuple[Path, Path]] | None = None,
+    *,
+    slim: bool | None = None,
 ) -> None:
     """Create a zip archive of the session outputs.
 
     Skips intermediate artifacts the colleague never opens: extracted
     JPEG frames under any ``frames/`` directory and the raw inference
-    JSON under any ``intermediate/`` directory. These can be hundreds
-    of MB at 5 fps over a 10-minute block; the per-frame information
-    is already encoded in the CSVs that *are* included.
+    JSON under any ``intermediate/`` directory. When ``slim`` is enabled
+    (the default via ``PORTAL_SLIM_RESULTS_ZIP=1``), also skips redundant
+    intermediate pose/track stage CSVs (``pose_3d_filtered/refined/rts/vis/
+    interpolated.csv``, ``tracks_2d_filtered/interpolated.csv``, and raw
+    ``pose_3d.csv`` whenever ``pose_3d_smooth.csv`` is present).
 
     Args:
         session_output_dir: Directory to package.
         zip_path: Destination archive path.
         extra_files: Optional ``(source_path, archive_path)`` metadata files to include.
+        slim: Override ``PORTAL_SLIM_RESULTS_ZIP`` (None uses env default).
     """
+    use_slim = slim_results_zip_enabled() if slim is None else bool(slim)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     if zip_path.exists():
         zip_path.unlink()
@@ -2226,6 +2541,14 @@ def make_result_zip(
             rel = path.relative_to(session_output_dir)
             if any(part in RESULT_ZIP_EXCLUDED_DIRS for part in rel.parts):
                 continue
+            if use_slim:
+                if path.name in RESULT_ZIP_SLIM_EXCLUDED_FILES:
+                    continue
+                if (
+                    path.name == "pose_3d.csv"
+                    and (path.parent / "pose_3d_smooth.csv").is_file()
+                ):
+                    continue
             compress_type = (
                 zipfile.ZIP_STORED
                 if path.suffix.lower() in RESULT_ZIP_STORED_SUFFIXES
@@ -2648,18 +2971,111 @@ def resolve_anchors_json_paths(
     return paths
 
 
-def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
+def _call_once(callback: Callable[[], None] | None) -> Callable[[], None]:
+    called = False
+
+    def _invoke() -> None:
+        nonlocal called
+        if callback is not None and not called:
+            called = True
+            callback()
+
+    return _invoke
+
+
+def _record_worker_and_overlay_notes(
+    config: PortalJobConfig,
+    *,
+    used_worker: bool,
+    notes_lock: threading.Lock,
+) -> None:
+    """Emit plain skip notes for any optional clip failures recorded by worker/batch."""
+    for camera_id in active_camera_ids(config):
+        if used_worker:
+            result_path = config.job_dir / f"phase2_worker_{camera_id}_result.json"
+            if not result_path.is_file():
+                continue
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            for item in payload.get("failed_optional_steps") or []:
+                if not isinstance(item, dict):
+                    continue
+                step_name = str(item.get("step") or f"overlay video {camera_id}")
+                cam = item.get("camera_id") or camera_id
+                with notes_lock:
+                    add_job_note(
+                        config.job_dir,
+                        overlay_skip_note(
+                            CommandStep(name=step_name, argv=[], camera_id=cam)
+                        ),
+                    )
+        else:
+            summary_path = config.job_dir / f"overlay_summary_{camera_id}.json"
+            if not summary_path.is_file():
+                continue
+            try:
+                payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            failed_clips = payload.get("failed_clips") or []
+            # If all clips failed, the step raised and on_optional_failure already ran.
+            if failed_clips and int(payload.get("rendered_clips", 0)) > 0:
+                for item in failed_clips:
+                    if not isinstance(item, dict):
+                        continue
+                    step_name = str(item.get("name") or f"overlay video {camera_id}")
+                    with notes_lock:
+                        add_job_note(
+                            config.job_dir,
+                            overlay_skip_note(
+                                CommandStep(
+                                    name=step_name, argv=[], camera_id=camera_id
+                                )
+                            ),
+                        )
+
+
+def _worker_failed_step_name(job_dir: Path, error: BaseException) -> str | None:
+    """Resolve the underlying sub-step name when a persistent worker failed."""
+    step_name = getattr(error, "portal_step_name", None)
+    if not step_name or not str(step_name).startswith("phase2 worker "):
+        return None
+    camera_id = str(step_name).split(" ", 2)[-1].strip()
+    result_path = job_dir / f"phase2_worker_{camera_id}_result.json"
+    if not result_path.is_file():
+        return None
+    try:
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    failed = payload.get("failed_step")
+    return str(failed) if failed else None
+
+
+def run_portal_job(
+    config: PortalJobConfig,
+    repo_root: Path,
+    *,
+    on_gpu_done: Callable[[], None] | None = None,
+) -> None:
     """Run a submitted portal job end to end.
 
     Args:
         config: Job configuration.
         repo_root: Repository root used as subprocess working directory.
+        on_gpu_done: Optional callback fired once GPU-heavy Phase-1 steps
+            (pose inference + optional intrusion prescan) finish, before the
+            CPU-only anchor extraction tail.
     """
     log_path = config.job_dir / "job.log"
     compression_settings = CompressionSettings(
         ffmpeg_bin=os.environ.get("PORTAL_FFMPEG_BIN", "ffmpeg")
     )
+    release_gpu = _call_once(on_gpu_done)
     current_step = "compression"
+    notes_lock = threading.Lock()
     try:
         write_status(config.job_dir, running_status(current_step))
 
@@ -2708,22 +3124,42 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
         _write_json(config.job_dir / "job_config.json", job_config_to_dict(config))
 
         # Optional post-Phase-1 3-person intrusion pre-scan when local CV26
-        # weights exist; non-blocking so any glitch never interrupts the job.
-        for prescan_step in build_intrusion_prescan_steps(config, repo_root=repo_root):
-            current_step = prescan_step.name
-            write_status(config.job_dir, running_status(prescan_step.name, phase=1))
-            try:
-                run_command_step(prescan_step, cwd=repo_root, log_path=log_path)
-            except Exception as prescan_error:  # noqa: BLE001 - optional prescan
+        # weights exist; parallelized per camera with isolated output files and
+        # merged cleanly in parent so there is zero RMW race.
+        prescan_steps = build_intrusion_prescan_steps(config, repo_root=repo_root)
+        if prescan_steps:
+
+            def on_prescan_start(index: int, total: int, step: CommandStep) -> None:
+                nonlocal current_step
+                current_step = step.name
+                write_status(config.job_dir, running_status(step.name, phase=1))
+
+            def on_prescan_failure(step: CommandStep, error: BaseException) -> None:
                 video_label = CAMERA_LABELS.get(
-                    prescan_step.camera_id or "", prescan_step.camera_id or "video"
+                    step.camera_id or "", step.camera_id or "video"
                 )
-                add_job_note(
-                    config.job_dir,
-                    f"Extra-person pre-scan skipped for {video_label} "
-                    f"({type(prescan_error).__name__}). "
-                    "Tracking and measurements are not affected.",
-                )
+                with notes_lock:
+                    add_job_note(
+                        config.job_dir,
+                        f"Extra-person pre-scan skipped for {video_label} "
+                        f"({type(error).__name__}). "
+                        "Tracking and measurements are not affected.",
+                    )
+
+            run_steps(
+                prescan_steps,
+                cwd=repo_root,
+                log_path=log_path,
+                on_start=on_prescan_start,
+                parallel_cameras=config.parallel_cameras,
+                on_optional_failure=on_prescan_failure,
+                camera_devices=config.camera_devices or None,
+            )
+            merge_suspected_intrusion_files(config.job_dir, active_camera_ids(config))
+
+        # All GPU work in Phase 1 is complete; release GPU lease before CPU-only
+        # anchor frame extraction so another job can start immediately.
+        release_gpu()
 
         # After pose+tracking, extract anchor frames per camera and pause
         # for the colleague to label which detection is the parent. Phase 2
@@ -2770,6 +3206,7 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
         run_log.write_run_record(config, "failed", error=error)
         raise
     finally:
+        release_gpu()
         # Phase 2 reads extracted frames and CSVs under session_output_dir;
         # the temporary rapid-compressed copy is no longer needed.
         compressed_dir = COMPRESSED_DIR / config.job_id
@@ -2777,18 +3214,23 @@ def run_portal_job(config: PortalJobConfig, repo_root: Path) -> None:
             shutil.rmtree(compressed_dir, ignore_errors=True)
 
 
-def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
+def resume_portal_job_phase2(
+    config: PortalJobConfig,
+    repo_root: Path,
+    *,
+    on_gpu_done: Callable[[], None] | None = None,
+) -> None:
     """Continue a portal job after the colleague has submitted annotations.
 
     Expects ``<job_dir>/anchors/<camera>/anchors.json`` to exist for every
     active camera that should use anchor-based role assignment. Runs the
-    filter -> smooth -> metrics -> overlay chain, then bundles the result
-    zip.
+    filter -> smooth -> metrics -> overlay chain (batched inside one
+    persistent worker per camera when ``PORTAL_PHASE2_WORKER=1``), then
+    releases the GPU lease and runs the CPU-only report + zip tail.
     """
-    import threading
-
     log_path = config.job_dir / "job.log"
     current_step = "phase 2 queued"
+    release_gpu = _call_once(on_gpu_done)
     # Latest plain message per video, so both cameras show while they run
     # side by side (on_start is called under run_steps' lock).
     cameras: dict[str, str] = {}
@@ -2797,8 +3239,23 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
         # The config is rebuilt from the upload, so re-read the frame rate
         # that frame extraction actually achieved in phase 1.
         config.frame_rate = achieved_session_frame_rate(config)
+        # Ensure CLI session_report always finds session_config.json inside
+        # session_output_dir (carrying extra-person exclusions).
+        if config.session_config_path.is_file():
+            session_copy = config.session_output_dir / "session_config.json"
+            if session_copy.resolve() != config.session_config_path.resolve():
+                atomic_write_text(
+                    session_copy,
+                    config.session_config_path.read_text(encoding="utf-8"),
+                )
+
         anchors_map = resolve_anchors_json_paths(config)
         steps = build_phase2_steps(config, anchors_json_by_camera=anchors_map)
+        steps = batch_overlay_steps(config, steps)
+        use_worker = phase2_worker_enabled()
+        if use_worker:
+            steps = build_phase2_worker_steps(config, steps)
+        actually_used_worker = any(s.name.startswith("phase2 worker ") for s in steps)
 
         def on_start(index: int, total: int, step: CommandStep) -> None:
             nonlocal current_step
@@ -2825,7 +3282,17 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
             on_start=on_start,
             parallel_cameras=config.parallel_cameras,
             on_optional_failure=on_optional_failure,
+            camera_devices=config.camera_devices or None,
         )
+        _record_worker_and_overlay_notes(
+            config,
+            used_worker=actually_used_worker,
+            notes_lock=notes_lock,
+        )
+        # Every GPU step is finished; release GPU lease before CPU-only
+        # session report, results zip, and cleanup.
+        release_gpu()
+
         report_step = build_session_report_step(config)
         on_start(len(steps) + 1, len(steps) + 1, report_step)
         run_command_step(report_step, cwd=repo_root, log_path=log_path)
@@ -2845,8 +3312,9 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
         from portal.refresh import write_marker
 
         write_marker(config.job_dir)
-        # Reclaim redundant raw JSON (and optional extracted JPEGs when opted in)
-        # and delete the per-job upload directory now that Phase 2 has completed.
+        # Reclaim redundant raw JSON and extracted JPEGs (enabled by default;
+        # opt out with PORTAL_PRUNE_FRAMES_AFTER_DONE=0) and delete the
+        # per-job upload directory now that Phase 2 has completed.
         cleanup_session_intermediates(
             config.session_output_dir,
             prune_frames=_prune_frames_after_done(),
@@ -2873,6 +3341,12 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
             },
         )
     except Exception as error:
+        sub_step = _worker_failed_step_name(config.job_dir, error)
+        if sub_step:
+            try:
+                error.portal_step_name = sub_step  # type: ignore[attr-defined]
+            except AttributeError:
+                pass
         write_status(
             config.job_dir,
             failed_status(
@@ -2886,3 +3360,5 @@ def resume_portal_job_phase2(config: PortalJobConfig, repo_root: Path) -> None:
 
         run_log.write_run_record(config, "failed", error=error)
         raise
+    finally:
+        release_gpu()

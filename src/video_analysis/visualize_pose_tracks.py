@@ -7,9 +7,11 @@ import json
 import math
 import shutil
 import subprocess
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -17,6 +19,10 @@ import pandas as pd
 
 TIMESTAMP_MATCH_TOLERANCE_S = 0.02
 DEFAULT_FALLBACK_FPS = 5.0
+DEFAULT_FFMPEG_PRESET = "veryfast"
+DEFAULT_FFMPEG_CRF = 26
+DEFAULT_PREFETCH_WORKERS = 8
+_PREFETCH_DEPTH = 16
 
 COCO17_EDGES: Tuple[Tuple[int, int], ...] = (
     (0, 1),
@@ -158,11 +164,21 @@ def _resolve_output_fps(frames_dir: Path, configured_fps: Optional[float]) -> fl
 class _VideoFrameWriter:
     """Write BGR frames to H.264 MP4 via ffmpeg, falling back to OpenCV mp4v."""
 
-    def __init__(self, output_path: Path, width: int, height: int, fps: float) -> None:
+    def __init__(
+        self,
+        output_path: Path,
+        width: int,
+        height: int,
+        fps: float,
+        *,
+        preset: str = DEFAULT_FFMPEG_PRESET,
+        crf: int = DEFAULT_FFMPEG_CRF,
+    ) -> None:
         self.output_path = output_path
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._cv_writer: Optional[Any] = None
         self.codec = "mp4v"
+        self.command: List[str] = []
 
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin is not None:
@@ -189,6 +205,10 @@ class _VideoFrameWriter:
                 "-an",
                 "-c:v",
                 "libx264",
+                "-preset",
+                str(preset),
+                "-crf",
+                str(int(crf)),
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",
@@ -203,6 +223,7 @@ class _VideoFrameWriter:
                     stderr=subprocess.PIPE,
                 )
                 self.codec = "libx264"
+                self.command = cmd
                 return
             except OSError:
                 self._proc = None
@@ -219,7 +240,8 @@ class _VideoFrameWriter:
 
     def write(self, image: np.ndarray) -> None:
         if self._proc is not None and self._proc.stdin is not None:
-            self._proc.stdin.write(np.ascontiguousarray(image).tobytes())
+            buf = memoryview(np.ascontiguousarray(image)).cast("B")
+            self._proc.stdin.write(buf)
         elif self._cv_writer is not None:
             self._cv_writer.write(image)
 
@@ -803,6 +825,280 @@ def _draw_person(
     )
 
 
+@dataclass
+class _IndexedCsvSource:
+    """Pre-indexed pose + tracks + frame index tables for fast clip slicing."""
+
+    tracks_by_ts: Dict[
+        float, List[Tuple[int, str, float, float, float, float, float, bool]]
+    ]
+    pose_by_ts_tid: Dict[
+        Tuple[float, int],
+        Tuple[
+            List[Optional[List[object]]],
+            Optional[List[Optional[float]]],
+            Optional[List[Optional[str]]],
+        ],
+    ]
+    csv_ts_array: np.ndarray
+    frame_timestamps: np.ndarray
+    frame_image_names: np.ndarray
+    frame_real_indices: np.ndarray
+    has_vis_score: bool
+    has_vis_state: bool
+
+
+def _filter_df_to_windows(
+    df: pd.DataFrame,
+    windows: Optional[Sequence[Tuple[Optional[float], Optional[float]]]],
+) -> pd.DataFrame:
+    """Filter ``df`` to rows within ``TIMESTAMP_MATCH_TOLERANCE_S`` of any window."""
+    if df.empty or not windows:
+        return df
+    ts = df["timestamp_s"].to_numpy(dtype=float)
+    mask = np.zeros(len(df), dtype=bool)
+    for start_s, end_s in windows:
+        lo = (
+            -np.inf if start_s is None else float(start_s) - TIMESTAMP_MATCH_TOLERANCE_S
+        )
+        hi = np.inf if end_s is None else float(end_s) + TIMESTAMP_MATCH_TOLERANCE_S
+        mask |= (ts >= lo) & (ts <= hi)
+    return df.loc[mask]
+
+
+def _index_csv_tables(
+    pose_path: Path,
+    tracks_path: Path,
+    frames_dir: Path,
+    *,
+    windows: Optional[Sequence[Tuple[Optional[float], Optional[float]]]] = None,
+) -> _IndexedCsvSource:
+    """Load pose + tracks CSVs once and index them without iterrows/itertuples."""
+    pose_df = _filter_df_to_windows(pd.read_csv(pose_path), windows)
+    tracks_df = _filter_df_to_windows(pd.read_csv(tracks_path), windows)
+
+    has_track_interp = "interpolated" in tracks_df.columns
+    tracks_by_ts: Dict[
+        float, List[Tuple[int, str, float, float, float, float, float, bool]]
+    ] = {}
+    if not tracks_df.empty:
+        t_ts = tracks_df["timestamp_s"].to_numpy(dtype=float).tolist()
+        t_tid = tracks_df["track_id"].to_numpy(dtype=int).tolist()
+        t_lbl = tracks_df["track_label"].astype(str).tolist()
+        t_x1 = tracks_df["bbox_x1"].to_numpy(dtype=float).tolist()
+        t_y1 = tracks_df["bbox_y1"].to_numpy(dtype=float).tolist()
+        t_x2 = tracks_df["bbox_x2"].to_numpy(dtype=float).tolist()
+        t_y2 = tracks_df["bbox_y2"].to_numpy(dtype=float).tolist()
+        t_conf = tracks_df["track_confidence"].to_numpy(dtype=float).tolist()
+        t_interp = (
+            tracks_df["interpolated"].fillna(False).astype(bool).tolist()
+            if has_track_interp
+            else [False] * len(t_ts)
+        )
+        for ts, tid, lbl, x1, y1, x2, y2, conf, interp in zip(
+            t_ts, t_tid, t_lbl, t_x1, t_y1, t_x2, t_y2, t_conf, t_interp
+        ):
+            tracks_by_ts.setdefault(ts, []).append(
+                (tid, lbl, x1, y1, x2, y2, conf, interp)
+            )
+
+    has_interp = "interpolated" in pose_df.columns
+    has_vis_score = "visibility_score" in pose_df.columns
+    has_vis_state = "vis_state" in pose_df.columns
+    pose_by_ts_tid: Dict[
+        Tuple[float, int],
+        Tuple[
+            List[Optional[List[object]]],
+            Optional[List[Optional[float]]],
+            Optional[List[Optional[str]]],
+        ],
+    ] = {}
+    if not pose_df.empty:
+        kp_index_cache: Dict[str, Optional[int]] = {}
+        p_ts = pose_df["timestamp_s"].to_numpy(dtype=float).tolist()
+        p_tid = pose_df["track_id"].to_numpy(dtype=int).tolist()
+        p_kp = pose_df["keypoint_name"].astype(str).tolist()
+        p_x = pose_df["x_m"].to_numpy(dtype=float).tolist()
+        p_y = pose_df["y_m"].to_numpy(dtype=float).tolist()
+        p_z = pose_df["z_m"].to_numpy(dtype=float).tolist()
+        p_c = pose_df["keypoint_confidence"].to_numpy(dtype=float).tolist()
+        p_interp = (
+            pose_df["interpolated"].fillna(False).astype(bool).tolist()
+            if has_interp
+            else [False] * len(p_ts)
+        )
+        p_vis = (
+            pd.to_numeric(pose_df["visibility_score"], errors="coerce")
+            .to_numpy(dtype=float)
+            .tolist()
+            if has_vis_score
+            else [None] * len(p_ts)
+        )
+        p_state = (
+            [None if pd.isna(v) else str(v) for v in pose_df["vis_state"].tolist()]
+            if has_vis_state
+            else [None] * len(p_ts)
+        )
+        for (
+            ts,
+            tid,
+            kp_name,
+            x_val,
+            y_val,
+            z_val,
+            conf_val,
+            interp,
+            v_raw,
+            s_raw,
+        ) in zip(p_ts, p_tid, p_kp, p_x, p_y, p_z, p_c, p_interp, p_vis, p_state):
+            kp_idx = kp_index_cache.get(kp_name)
+            if kp_idx is None and kp_name not in kp_index_cache:
+                kp_idx = _keypoint_name_to_index(kp_name)
+                kp_index_cache[kp_name] = kp_idx
+            if kp_idx is None:
+                continue
+            if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                continue
+            if not math.isfinite(z_val):
+                z_val = 0.0
+            if not math.isfinite(conf_val):
+                conf_val = 0.0
+            key = (ts, tid)
+            entry = pose_by_ts_tid.get(key)
+            if entry is None:
+                kps_list: List[Optional[List[object]]] = [None] * 17
+                vs_list: Optional[List[Optional[float]]] = (
+                    [None] * 17 if has_vis_score else None
+                )
+                st_list: Optional[List[Optional[str]]] = (
+                    [None] * 17 if has_vis_state else None
+                )
+                entry = (kps_list, vs_list, st_list)
+                pose_by_ts_tid[key] = entry
+            else:
+                kps_list, vs_list, st_list = entry
+            if kp_idx >= len(kps_list):
+                pad_n = kp_idx - len(kps_list) + 1
+                kps_list.extend([None] * pad_n)
+                if vs_list is not None:
+                    vs_list.extend([None] * pad_n)
+                if st_list is not None:
+                    st_list.extend([None] * pad_n)
+            kps_list[kp_idx] = [x_val, y_val, z_val, conf_val, interp]
+            if vs_list is not None:
+                vs_list[kp_idx] = (
+                    float(v_raw)
+                    if v_raw is not None and math.isfinite(float(v_raw))
+                    else 0.0
+                )
+            if st_list is not None:
+                st_list[kp_idx] = s_raw
+
+    csv_ts_array = np.array(sorted(tracks_by_ts.keys()), dtype=float)
+
+    frame_index_path = frames_dir / "frame_index.csv"
+    if frame_index_path.exists():
+        frame_index = pd.read_csv(frame_index_path)
+        frame_timestamps = frame_index["timestamp_s"].to_numpy(dtype=float)
+        frame_image_names = frame_index["image_name"].to_numpy()
+        frame_real_indices = frame_index["frame_idx"].to_numpy(dtype=int)
+    else:
+        available = sorted(frames_dir.glob("frame_*.jpg"))
+        frame_timestamps = np.arange(len(available), dtype=float)
+        frame_image_names = np.array([p.name for p in available])
+        frame_real_indices = np.arange(len(frame_timestamps), dtype=int)
+
+    return _IndexedCsvSource(
+        tracks_by_ts=tracks_by_ts,
+        pose_by_ts_tid=pose_by_ts_tid,
+        csv_ts_array=csv_ts_array,
+        frame_timestamps=frame_timestamps,
+        frame_image_names=frame_image_names,
+        frame_real_indices=frame_real_indices,
+        has_vis_score=has_vis_score,
+        has_vis_state=has_vis_state,
+    )
+
+
+def _slice_frames_from_source(
+    source: _IndexedCsvSource,
+    start_s: Optional[float] = None,
+    end_s: Optional[float] = None,
+) -> List[Dict[str, object]]:
+    """Build frame entries for one time window from a pre-indexed CSV source."""
+    frame_timestamps = source.frame_timestamps
+    in_window = np.ones(len(frame_timestamps), dtype=bool)
+    if start_s is not None:
+        in_window &= frame_timestamps >= start_s
+    if end_s is not None:
+        in_window &= frame_timestamps <= end_s
+
+    sel_ts = frame_timestamps[in_window].tolist()
+    sel_names = source.frame_image_names[in_window].tolist()
+    sel_fidx = source.frame_real_indices[in_window].tolist()
+    csv_ts_array = source.csv_ts_array
+    n_csv = len(csv_ts_array)
+    tracks_by_ts = source.tracks_by_ts
+    pose_by_ts_tid = source.pose_by_ts_tid
+
+    frames: List[Dict[str, object]] = []
+    for img_ts, img_name, real_fidx in zip(sel_ts, sel_names, sel_fidx):
+        persons: List[Dict[str, object]] = []
+        near = False
+        nearest_ts = 0.0
+        if n_csv:
+            pos = int(np.searchsorted(csv_ts_array, img_ts))
+            if pos <= 0:
+                nearest_ts = float(csv_ts_array[0])
+            elif pos >= n_csv:
+                nearest_ts = float(csv_ts_array[-1])
+            else:
+                left_ts = float(csv_ts_array[pos - 1])
+                right_ts = float(csv_ts_array[pos])
+                nearest_ts = (
+                    left_ts
+                    if abs(img_ts - left_ts) <= abs(right_ts - img_ts)
+                    else right_ts
+                )
+            near = abs(nearest_ts - img_ts) <= TIMESTAMP_MATCH_TOLERANCE_S
+        if near:
+            for tid, lbl, x1, y1, x2, y2, conf, track_interp in tracks_by_ts.get(
+                nearest_ts, ()
+            ):
+                pose_entry = pose_by_ts_tid.get((nearest_ts, tid))
+                if pose_entry is not None:
+                    keypoints_3d, visibility_scores, vis_states = pose_entry
+                else:
+                    keypoints_3d = [None] * 17
+                    visibility_scores = [None] * 17 if source.has_vis_score else None
+                    vis_states = [None] * 17 if source.has_vis_state else None
+                person_entry: Dict[str, object] = {
+                    "track_id": tid,
+                    "track_label": lbl,
+                    "bbox_xyxy": [x1, y1, x2, y2],
+                    "confidence": conf,
+                    "interpolated": track_interp,
+                    "keypoints_3d": keypoints_3d,
+                }
+                if visibility_scores is not None:
+                    person_entry["visibility_scores"] = visibility_scores
+                if vis_states is not None:
+                    person_entry["vis_states"] = vis_states
+                persons.append(person_entry)
+
+        frames.append(
+            {
+                "frame_idx": len(frames),
+                "real_frame_idx": int(real_fidx),
+                "timestamp_s": float(img_ts),
+                "image_name": str(img_name),
+                "persons": persons,
+            }
+        )
+
+    return frames
+
+
 def _load_frames_from_csv(
     pose_path: Path,
     tracks_path: Path,
@@ -819,148 +1115,290 @@ def _load_frames_from_csv(
     ``start_s``/``end_s`` limit the work to one clip: a portal overlay renders
     30 s, and building entries for a whole session made each clip take ~9 s.
     """
-    pose_df = pd.read_csv(pose_path)
-    tracks_df = pd.read_csv(tracks_path)
-    # Nearest-timestamp matching looks at most TIMESTAMP_MATCH_TOLERANCE_S away,
-    # so CSV rows further than that outside the window can never be used.
-    lo = -np.inf if start_s is None else start_s - TIMESTAMP_MATCH_TOLERANCE_S
-    hi = np.inf if end_s is None else end_s + TIMESTAMP_MATCH_TOLERANCE_S
-    pose_df = pose_df[(pose_df["timestamp_s"] >= lo) & (pose_df["timestamp_s"] <= hi)]
-    tracks_df = tracks_df[
-        (tracks_df["timestamp_s"] >= lo) & (tracks_df["timestamp_s"] <= hi)
-    ]
-    pose_by_ts = {ts: rows for ts, rows in pose_df.groupby("timestamp_s")}
-    tracks_by_ts = {ts: rows for ts, rows in tracks_df.groupby("timestamp_s")}
+    windows = [(start_s, end_s)] if (start_s is not None or end_s is not None) else None
+    source = _index_csv_tables(pose_path, tracks_path, frames_dir, windows=windows)
+    return _slice_frames_from_source(source, start_s=start_s, end_s=end_s)
 
-    # Build timestamp → image_name map from frame_index.csv.
-    frame_index_path = frames_dir / "frame_index.csv"
-    if frame_index_path.exists():
-        frame_index = pd.read_csv(frame_index_path)
-        frame_timestamps = frame_index["timestamp_s"].values.astype(float)
-        frame_image_names = frame_index["image_name"].values
-    else:
-        # Fallback: assume 1-indexed files match frame_idx directly.
-        available = sorted(frames_dir.glob("frame_*.jpg"))
-        frame_timestamps = np.arange(len(available), dtype=float)
-        frame_image_names = np.array([p.name for p in available])
 
-    # For each frame image timestamp, find the nearest CSV timestamp.
-    csv_timestamps = sorted(tracks_df["timestamp_s"].unique())
-    csv_ts_array = np.array(csv_timestamps, dtype=float)
+def _iter_prefetched_images(
+    frames_dir: Path,
+    frame_entries: Sequence[Dict[str, object]],
+    *,
+    max_workers: int = DEFAULT_PREFETCH_WORKERS,
+) -> Iterator[Tuple[Dict[str, object], Optional[np.ndarray]]]:
+    """Yield ``(frame_entry, image)`` in order while decoding JPEGs on worker threads."""
+    if not frame_entries:
+        return
+    if max_workers <= 1 or len(frame_entries) <= 2:
+        for entry in frame_entries:
+            yield entry, cv2.imread(str(frames_dir / str(entry.get("image_name"))))
+        return
+    depth = max(max_workers * 2, _PREFETCH_DEPTH)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pending: deque[Tuple[Dict[str, object], Any]] = deque()
+        it = iter(frame_entries)
+        for _ in range(depth):
+            entry = next(it, None)
+            if entry is None:
+                break
+            path_str = str(frames_dir / str(entry.get("image_name")))
+            pending.append((entry, pool.submit(cv2.imread, path_str)))
+        while pending:
+            entry, fut = pending.popleft()
+            next_entry = next(it, None)
+            if next_entry is not None:
+                path_str = str(frames_dir / str(next_entry.get("image_name")))
+                pending.append((next_entry, pool.submit(cv2.imread, path_str)))
+            yield entry, fut.result()
 
-    # Also track real frame_idx from frame_index.csv.
-    if frame_index_path.exists():
-        frame_real_indices = frame_index["frame_idx"].values.astype(int)
-    else:
-        frame_real_indices = np.arange(len(frame_timestamps), dtype=int)
-    in_window = np.ones(len(frame_timestamps), dtype=bool)
-    if start_s is not None:
-        in_window &= frame_timestamps >= start_s
-    if end_s is not None:
-        in_window &= frame_timestamps <= end_s
-    frame_timestamps = frame_timestamps[in_window]
-    frame_image_names = frame_image_names[in_window]
-    frame_real_indices = frame_real_indices[in_window]
 
-    frames: List[Dict[str, object]] = []
-    for img_ts, img_name, real_fidx in zip(
-        frame_timestamps, frame_image_names, frame_real_indices
-    ):
-        # A frame with nobody tracked within TIMESTAMP_MATCH_TOLERANCE_S is
-        # still rendered raw so the check clip shows the gap honestly instead
-        # of smearing a stale skeleton across dropouts.
-        persons: List[Dict[str, object]] = []
-        if len(csv_ts_array):
-            nearest_idx = int(np.argmin(np.abs(csv_ts_array - img_ts)))
-            nearest_ts = csv_ts_array[nearest_idx]
-            near = abs(nearest_ts - img_ts) <= TIMESTAMP_MATCH_TOLERANCE_S
-        else:
-            near = False
-        t_rows = tracks_by_ts[nearest_ts] if near else tracks_df.iloc[0:0]
-        p_rows = pose_by_ts.get(nearest_ts, pose_df.iloc[0:0]) if near else None
-        has_track_interp = "interpolated" in tracks_df.columns
-        for _, t_row in t_rows.iterrows():
-            tid = int(t_row["track_id"])
-            person_pose = p_rows[p_rows["track_id"] == tid]
-            has_interp = "interpolated" in person_pose.columns
-            has_vis_score = "visibility_score" in person_pose.columns
-            has_vis_state = "vis_state" in person_pose.columns
-            keypoints_3d: List[Optional[List[object]]] = [None] * 17
-            visibility_scores: Optional[List[Optional[float]]] = (
-                [None] * 17 if has_vis_score else None
-            )
-            vis_states: Optional[List[Optional[str]]] = (
-                [None] * 17 if has_vis_state else None
-            )
-            for r in person_pose.itertuples(index=False):
-                kp_idx = _keypoint_name_to_index(str(r.keypoint_name))
-                if kp_idx is None:
-                    continue
-                x_val = float(r.x_m)
-                y_val = float(r.y_m)
-                z_val = float(r.z_m)
-                conf_val = float(r.keypoint_confidence)
-                if not (math.isfinite(x_val) and math.isfinite(y_val)):
-                    continue
-                if not math.isfinite(z_val):
-                    z_val = 0.0
-                if not math.isfinite(conf_val):
-                    conf_val = 0.0
-                if kp_idx >= len(keypoints_3d):
-                    pad_n = kp_idx - len(keypoints_3d) + 1
-                    keypoints_3d.extend([None] * pad_n)
-                    if visibility_scores is not None:
-                        visibility_scores.extend([None] * pad_n)
-                    if vis_states is not None:
-                        vis_states.extend([None] * pad_n)
-                keypoints_3d[kp_idx] = [
-                    x_val,
-                    y_val,
-                    z_val,
-                    conf_val,
-                    bool(r.interpolated) if has_interp else False,
-                ]
-                if visibility_scores is not None:
-                    v_val = float(r.visibility_score)
-                    visibility_scores[kp_idx] = v_val if math.isfinite(v_val) else 0.0
-                if vis_states is not None:
-                    raw_vs = r.vis_state
-                    vis_states[kp_idx] = str(raw_vs) if pd.notna(raw_vs) else None
-            track_interp = (
-                bool(t_row["interpolated"])
-                if has_track_interp and pd.notna(t_row["interpolated"])
-                else False
-            )
-            person_entry: Dict[str, object] = {
-                "track_id": tid,
-                "track_label": str(t_row["track_label"]),
-                "bbox_xyxy": [
-                    float(t_row["bbox_x1"]),
-                    float(t_row["bbox_y1"]),
-                    float(t_row["bbox_x2"]),
-                    float(t_row["bbox_y2"]),
-                ],
-                "confidence": float(t_row["track_confidence"]),
-                "interpolated": track_interp,
-                "keypoints_3d": keypoints_3d,
-            }
-            if visibility_scores is not None:
-                person_entry["visibility_scores"] = visibility_scores
-            if vis_states is not None:
-                person_entry["vis_states"] = vis_states
-            persons.append(person_entry)
+def _render_frame_entries(
+    frames: Sequence[Dict[str, object]],
+    frames_dir: Path,
+    output_path: Path,
+    *,
+    camera_dir: Path,
+    source_label: str,
+    output_fps: float,
+    visibility_mode: str = "clean",
+    keypoint_conf_thresh: Optional[float] = None,
+    draw_bbox: bool = True,
+    block_name: Optional[str] = None,
+    max_workers: int = DEFAULT_PREFETCH_WORKERS,
+) -> Dict[str, object]:
+    """Render prepared frame entries to an H.264 MP4 using prefetched JPEG decoding."""
+    if not frames:
+        raise ValueError("No frames available for rendering.")
 
-        frames.append(
-            {
-                "frame_idx": len(frames),
-                "real_frame_idx": int(real_fidx),
-                "timestamp_s": float(img_ts),
-                "image_name": str(img_name),
-                "persons": persons,
-            }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    prefetched = _iter_prefetched_images(frames_dir, frames, max_workers=max_workers)
+    first_entry, first_image = next(prefetched)
+    if first_image is None:
+        first_image_name = first_entry.get("image_name")
+        raise FileNotFoundError(
+            f"Could not load first frame image: {frames_dir / str(first_image_name)}"
         )
+    height, width = first_image.shape[:2]
+    writer = _VideoFrameWriter(output_path, width, height, output_fps)
 
-    return frames
+    rendered = 0
+    skipped = 0
+    vis_state: Dict[Tuple[int, int], bool] = {}
+
+    def _draw_and_write(
+        frame_entry: Dict[str, object], image: Optional[np.ndarray]
+    ) -> None:
+        nonlocal rendered, skipped
+        if image is None:
+            skipped += 1
+            return
+
+        frame_persons = frame_entry.get("persons", [])
+        active_tids = {int(p.get("track_id", -1)) for p in frame_persons}
+        for stale_key in [k for k in vis_state if k[0] not in active_tids]:
+            del vis_state[stale_key]
+
+        for person in frame_persons:
+            draw_person_pose(
+                image=image,
+                person=person,
+                visibility_mode=visibility_mode,
+                keypoint_conf_thresh=keypoint_conf_thresh,
+                draw_bbox=draw_bbox,
+                visibility_state=vis_state,
+            )
+
+        ts = frame_entry.get("timestamp_s")
+        real_fidx = frame_entry.get("real_frame_idx")
+        image_name = frame_entry.get("image_name")
+        if ts is not None:
+            mins = int(float(ts) // 60)
+            secs = float(ts) % 60
+            ts_str = f"{mins}:{secs:04.1f}"
+        else:
+            ts_str = None
+
+        if ts_str and real_fidx is not None:
+            info = f"{ts_str} (frame {real_fidx}) {image_name}"
+        else:
+            info = f"frame={frame_entry.get('frame_idx', '?')} {image_name}"
+
+        if block_name:
+            info = f"[{block_name}] {info}"
+
+        cv2.putText(
+            image,
+            info,
+            (20, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        writer.write(image)
+        rendered += 1
+
+        if rendered % 200 == 0:
+            print(f"[video-visualize] rendered {rendered} frames")
+
+    try:
+        _draw_and_write(first_entry, first_image)
+        for frame_entry, image in prefetched:
+            _draw_and_write(frame_entry, image)
+    finally:
+        writer.close()
+
+    return {
+        "camera_dir": str(camera_dir),
+        "source": source_label,
+        "output_video": str(output_path),
+        "rendered_frames": rendered,
+        "skipped_frames": skipped,
+        "output_fps": output_fps,
+        "codec": writer.codec,
+    }
+
+
+def _parse_optional_time(value: Any) -> Optional[float]:
+    """Parse float seconds or ``MM:SS``/``HH:MM:SS`` string to seconds, or None."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if ":" in text:
+        return _parse_time(text)
+    return float(text)
+
+
+def render_clips_batch(
+    camera_dir: str | Path,
+    clips: Sequence[Dict[str, Any]],
+    *,
+    pose_csv: str = "pose_3d_smooth.csv",
+    tracks_csv: str = "tracks_2d_smooth.csv",
+    frames_dir: str = "frames",
+    output_fps: Optional[float] = None,
+    keypoint_conf_thresh: Optional[float] = None,
+    visibility_mode: str = "clean",
+    draw_bbox: bool = True,
+    max_workers: int = DEFAULT_PREFETCH_WORKERS,
+    continue_on_error: bool = True,
+) -> Dict[str, Any]:
+    """Render multiple overlay clips for one camera in a single process invocation.
+
+    Reads ``pose_csv`` and ``tracks_csv`` once (filtered to the union of all
+    clip windows), decodes JPEGs with an 8-thread prefetch pool, and encodes
+    each clip with ``libx264 -preset veryfast -crf 26``.
+
+    Args:
+        camera_dir: Camera output directory.
+        clips: Sequence of clip dicts with ``output_video`` and optional
+            ``start_time``/``start_s``, ``end_time``/``end_s``, ``block_name``,
+            ``name``, ``start_frame``, ``max_frames``.
+        pose_csv: Pose CSV filename relative to ``camera_dir``.
+        tracks_csv: Tracks CSV filename relative to ``camera_dir``.
+        frames_dir: Frames directory relative to ``camera_dir``.
+        output_fps: Output FPS override (default from ``extraction_info.json``).
+        keypoint_conf_thresh: Optional flat threshold override.
+        visibility_mode: ``"clean"`` or ``"debug"``.
+        draw_bbox: Whether to draw bounding boxes.
+        max_workers: Thread count for JPEG prefetching (default 8).
+        continue_on_error: When True, record per-clip errors in ``failed_clips``
+            and keep rendering remaining clips.
+
+    Returns:
+        Summary dict with ``clips``, ``rendered_clips``, and ``failed_clips``.
+    """
+    cam_dir = Path(camera_dir)
+    frames_path = cam_dir / frames_dir
+    if not frames_path.exists():
+        raise FileNotFoundError(f"frames dir not found: {frames_path}")
+    pose_path = cam_dir / pose_csv
+    tracks_path = cam_dir / tracks_csv
+    if not pose_path.exists():
+        raise FileNotFoundError(f"pose CSV not found: {pose_path}")
+    if not tracks_path.exists():
+        raise FileNotFoundError(f"tracks CSV not found: {tracks_path}")
+
+    parsed_clips: List[
+        Tuple[Dict[str, Any], Optional[float], Optional[float], Path]
+    ] = []
+    windows: List[Tuple[Optional[float], Optional[float]]] = []
+    for clip in clips:
+        start_s = _parse_optional_time(
+            clip.get("start_s") if "start_s" in clip else clip.get("start_time")
+        )
+        end_s = _parse_optional_time(
+            clip.get("end_s") if "end_s" in clip else clip.get("end_time")
+        )
+        raw_out = Path(str(clip["output_video"]))
+        out_path = raw_out if raw_out.is_absolute() else (cam_dir / raw_out)
+        parsed_clips.append((dict(clip), start_s, end_s, out_path))
+        windows.append((start_s, end_s))
+
+    resolved_fps = _resolve_output_fps(frames_path, output_fps)
+    source_label = f"{pose_csv} + {tracks_csv}"
+    indexed = _index_csv_tables(
+        pose_path, tracks_path, frames_path, windows=windows if windows else None
+    )
+
+    rendered_summaries: List[Dict[str, Any]] = []
+    failed_clips: List[Dict[str, Any]] = []
+    for clip_spec, start_s, end_s, out_path in parsed_clips:
+        clip_name = str(
+            clip_spec.get("name") or clip_spec.get("block_name") or out_path.name
+        )
+        try:
+            frames = _slice_frames_from_source(indexed, start_s=start_s, end_s=end_s)
+            start_frame = int(clip_spec.get("start_frame") or 0)
+            if start_frame > 0:
+                frames = frames[start_frame:]
+            max_frames = clip_spec.get("max_frames")
+            if max_frames is not None:
+                frames = frames[: int(max_frames)]
+            summary = _render_frame_entries(
+                frames,
+                frames_path,
+                out_path,
+                camera_dir=cam_dir,
+                source_label=source_label,
+                output_fps=resolved_fps,
+                visibility_mode=str(
+                    clip_spec.get("visibility_mode") or visibility_mode
+                ),
+                keypoint_conf_thresh=clip_spec.get(
+                    "keypoint_conf_thresh", keypoint_conf_thresh
+                ),
+                draw_bbox=bool(clip_spec.get("draw_bbox", draw_bbox)),
+                block_name=clip_spec.get("block_name"),
+                max_workers=max_workers,
+            )
+            summary["name"] = clip_name
+            rendered_summaries.append(summary)
+        except Exception as exc:  # noqa: BLE001 - optional per-clip failure
+            if not continue_on_error:
+                raise
+            failed_clips.append(
+                {
+                    "name": clip_name,
+                    "output_video": str(out_path),
+                    "block_name": clip_spec.get("block_name"),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    return {
+        "camera_dir": str(cam_dir),
+        "source": source_label,
+        "output_fps": resolved_fps,
+        "clips": rendered_summaries,
+        "rendered_clips": len(rendered_summaries),
+        "failed_clips": failed_clips,
+    }
 
 
 def render_pose_track_video(config: VisualizationConfig) -> Dict[str, object]:
@@ -1006,93 +1444,20 @@ def render_pose_track_video(config: VisualizationConfig) -> Dict[str, object]:
         frames = frames[config.start_frame :]
     if config.max_frames is not None:
         frames = frames[: config.max_frames]
-    if not frames:
-        raise ValueError("No frames available for rendering.")
 
-    first_image_name = frames[0].get("image_name")
-    first_image = cv2.imread(str(frames_dir / str(first_image_name)))
-    if first_image is None:
-        raise FileNotFoundError(
-            f"Could not load first frame image: {frames_dir / str(first_image_name)}"
-        )
-    height, width = first_image.shape[:2]
     output_fps = _resolve_output_fps(frames_dir, config.output_fps)
-
-    writer = _VideoFrameWriter(output_path, width, height, output_fps)
-
-    rendered = 0
-    skipped = 0
-    vis_state: Dict[Tuple[int, int], bool] = {}
-    try:
-        for frame_entry in frames:
-            image_name = frame_entry.get("image_name")
-            frame_path = frames_dir / str(image_name)
-            image = cv2.imread(str(frame_path))
-            if image is None:
-                skipped += 1
-                continue
-
-            frame_persons = frame_entry.get("persons", [])
-            active_tids = {int(p.get("track_id", -1)) for p in frame_persons}
-            for stale_key in [k for k in vis_state if k[0] not in active_tids]:
-                del vis_state[stale_key]
-
-            for person in frame_persons:
-                draw_person_pose(
-                    image=image,
-                    person=person,
-                    visibility_mode=config.visibility_mode,
-                    keypoint_conf_thresh=config.keypoint_conf_thresh,
-                    draw_bbox=config.draw_bbox,
-                    visibility_state=vis_state,
-                )
-
-            # Build overlay text with actual timestamp when available.
-            ts = frame_entry.get("timestamp_s")
-            real_fidx = frame_entry.get("real_frame_idx")
-            if ts is not None:
-                mins = int(float(ts) // 60)
-                secs = float(ts) % 60
-                ts_str = f"{mins}:{secs:04.1f}"
-            else:
-                ts_str = None
-
-            if ts_str and real_fidx is not None:
-                info = f"{ts_str} (frame {real_fidx}) {image_name}"
-            else:
-                info = f"frame={frame_entry.get('frame_idx', '?')} {image_name}"
-
-            if config.block_name:
-                info = f"[{config.block_name}] {info}"
-
-            cv2.putText(
-                image,
-                info,
-                (20, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (255, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
-            writer.write(image)
-            rendered += 1
-
-            if rendered % 200 == 0:
-                print(f"[video-visualize] rendered {rendered} frames")
-    finally:
-        writer.close()
-
-    summary = {
-        "camera_dir": str(camera_dir),
-        "source": source_label,
-        "output_video": str(output_path),
-        "rendered_frames": rendered,
-        "skipped_frames": skipped,
-        "output_fps": output_fps,
-        "codec": writer.codec,
-    }
-    return summary
+    return _render_frame_entries(
+        frames,
+        frames_dir,
+        output_path,
+        camera_dir=camera_dir,
+        source_label=source_label,
+        output_fps=output_fps,
+        visibility_mode=config.visibility_mode,
+        keypoint_conf_thresh=config.keypoint_conf_thresh,
+        draw_bbox=config.draw_bbox,
+        block_name=config.block_name,
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1101,7 +1466,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Render track IDs and 2D poses onto extracted frames.",
     )
     parser.add_argument("--camera-dir", required=True, type=str)
-    parser.add_argument("--output-video", required=True, type=str)
+    parser.add_argument("--output-video", default=None, type=str)
+    parser.add_argument(
+        "--clips-json",
+        default=None,
+        type=str,
+        help=(
+            "JSON file describing multiple clips to render in one invocation "
+            "(loads CSVs once and prefetches JPEGs across 8 threads)."
+        ),
+    )
+    parser.add_argument(
+        "--summary-json",
+        default=None,
+        type=str,
+        help="Optional path to write batch/single render summary JSON.",
+    )
     parser.add_argument(
         "--input-json", default="intermediate/inference_raw.json", type=str
     )
@@ -1171,10 +1551,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_arg_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     visibility_mode = "debug" if args.show_occluded else args.visibility_mode
+
+    if args.clips_json:
+        raw_payload = json.loads(Path(args.clips_json).read_text(encoding="utf-8"))
+        clips_list = (
+            raw_payload["clips"]
+            if isinstance(raw_payload, dict) and "clips" in raw_payload
+            else raw_payload
+        )
+        summary: Dict[str, Any] = render_clips_batch(
+            camera_dir=args.camera_dir,
+            clips=clips_list,
+            pose_csv=args.pose_csv or "pose_3d_smooth.csv",
+            tracks_csv=args.tracks_csv or "tracks_2d_smooth.csv",
+            frames_dir=args.frames_dir,
+            output_fps=args.output_fps,
+            keypoint_conf_thresh=args.keypoint_conf_thresh,
+            visibility_mode=visibility_mode,
+            draw_bbox=args.draw_bbox,
+        )
+        if args.summary_json:
+            Path(args.summary_json).write_text(
+                json.dumps(summary, indent=2), encoding="utf-8"
+            )
+        print(json.dumps(summary, indent=2))
+        if clips_list and summary["rendered_clips"] == 0 and summary["failed_clips"]:
+            raise RuntimeError(
+                f"All {len(clips_list)} overlay clips failed: "
+                f"{summary['failed_clips'][0]['error']}"
+            )
+        return
+
+    if not args.output_video:
+        parser.error("Either --output-video or --clips-json is required.")
+
     cfg = VisualizationConfig(
         camera_dir=args.camera_dir,
         output_video=args.output_video,
@@ -1193,6 +1607,10 @@ def main() -> None:
         end_time=args.end_time,
     )
     summary = render_pose_track_video(cfg)
+    if args.summary_json:
+        Path(args.summary_json).write_text(
+            json.dumps(summary, indent=2), encoding="utf-8"
+        )
     print(json.dumps(summary, indent=2))
 
 

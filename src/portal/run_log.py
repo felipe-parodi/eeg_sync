@@ -32,7 +32,12 @@ RUNS_JSONL = "portal_runs.jsonl"
 RECORD_VERSION = 1
 LOG_TAIL_LINES = 30
 # Step names (prefixes) that run before the parent labels; the rest run after.
-PHASE1_PREFIXES = ("compression", "pose inference", "extract anchors")
+PHASE1_PREFIXES = (
+    "compression",
+    "pose inference",
+    "intrusion prescan",
+    "extract anchors",
+)
 
 _LOCK = threading.Lock()
 
