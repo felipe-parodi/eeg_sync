@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from gaze_analysis.config import SessionBlock
+from gaze_analysis.gazelle_runner import _resolve_frame_paths
 
 GAZE_LABELS_FILENAME = "gaze_labels.json"
 GAZE_LABEL_FRAMES_PER_CAMERA = 30
@@ -57,17 +58,15 @@ def sample_gaze_label_frames(
         ``image_name`` and pixel ``boxes`` for ``parent`` and ``child``.
     """
     camera_dir = Path(camera_dir)
-    index = pd.read_csv(camera_dir / "frames" / "frame_index.csv")
-    images = dict(
-        zip(
-            np.rint(index["timestamp_s"].to_numpy(float) * frame_rate).astype(int),
-            index["image_name"],
-        )
-    )
+    index_path = camera_dir / "frames" / "frame_index.csv"
+    if not index_path.exists():
+        raise FileNotFoundError(f"Missing frame index: {index_path}")
     tracks = pd.read_csv(camera_dir / "tracks_2d_smooth.csv")
     if "interpolated" in tracks.columns:
         tracks = tracks[~tracks["interpolated"].astype(bool)]
     tracks = tracks[tracks["track_label"].isin(PERSONS)]
+    resolved_paths = _resolve_frame_paths(camera_dir, frame_rate, tracks)
+    images = {fidx: path.name for fidx, path in resolved_paths.items()}
 
     candidates: list[tuple[int, float, str]] = []
     for frame_idx, group in tracks.groupby("frame_idx", sort=True):

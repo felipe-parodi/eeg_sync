@@ -25,10 +25,12 @@ from gaze_analysis.gaze_categories import (
     chance_shares,
     chance_shift_rows,
     gaze_categories,
-    heatmap_overlap,
+    load_gaze_heatmaps,
+    prenormalize_heatmaps,
 )
+from gaze_analysis.gazelle_runner import _resolve_frame_paths
 from gaze_analysis.head_bbox import extract_head_bboxes
-from gaze_analysis.synchrony import compute_gaze_convergence
+from gaze_analysis.synchrony import _overlap_pairs_from_prenorm
 
 # ---------------------------------------------------------------------------
 # Nature journal style
@@ -153,10 +155,35 @@ def _attach_depth_columns(
     return out
 
 
+def _infer_camera_fps(camera_dir: Path, idx_df: pd.DataFrame) -> float:
+    """Infer extraction frame rate from extraction_info.json or frame_index.csv."""
+    info_path = Path(camera_dir) / "frames" / "extraction_info.json"
+    if info_path.is_file():
+        try:
+            payload = json.loads(info_path.read_text(encoding="utf-8"))
+            fps = float(payload.get("achieved_fps") or payload.get("fps") or 0.0)
+            if fps > 0.0:
+                return fps
+        except Exception:
+            pass
+    if "timestamp_s" in idx_df.columns and len(idx_df) >= 2:
+        ts = np.sort(idx_df["timestamp_s"].to_numpy(dtype=float))
+        diffs = np.diff(ts)
+        pos = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+        if pos.size > 0:
+            small = pos[pos <= 1.0]
+            dt = float(np.median(small)) if small.size > 0 else float(np.median(pos))
+            if dt > 0.0:
+                return 1.0 / dt
+    return 5.0
+
+
 def _predict_depth_maps_for_frames(
     camera_dir: Path,
     frame_indices: List[int],
     *,
+    frame_timestamps: Optional[Dict[int, float]] = None,
+    frame_rate: Optional[float] = None,
     depth_model: Optional[str | Path] = None,
     device: str = "auto",
     batch_size: int = 16,
@@ -181,14 +208,25 @@ def _predict_depth_maps_for_frames(
     from video_inference.device import resolve_device
 
     idx_df = pd.read_csv(index_csv)
-    name_by_idx = dict(zip(idx_df["frame_idx"].astype(int), idx_df["image_name"]))
+    eff_fps = (
+        float(frame_rate)
+        if frame_rate is not None and float(frame_rate) > 0.0
+        else _infer_camera_fps(camera_dir, idx_df)
+    )
+    unique_fidxs = sorted(set(int(f) for f in frame_indices))
+    query_map: Dict[int, Optional[float]] = {
+        f: (frame_timestamps.get(f) if frame_timestamps is not None else None)
+        for f in unique_fidxs
+    }
+    resolved_paths = _resolve_frame_paths(camera_dir, eff_fps, query_map)
+
     ordered_fidxs: List[int] = []
     images: List[np.ndarray] = []
-    for fidx in sorted(set(int(f) for f in frame_indices)):
-        img_name = name_by_idx.get(fidx)
-        if not img_name:
+    for fidx in unique_fidxs:
+        img_path = resolved_paths.get(fidx)
+        if img_path is None:
             continue
-        img = cv2.imread(str(frames_dir / str(img_name)))
+        img = cv2.imread(str(img_path))
         if img is None:
             continue
         ordered_fidxs.append(fidx)
@@ -280,16 +318,25 @@ def compute_per_block_gaze_metrics(
 
     if depth_gate and resolved_depth_maps is None and camera_dir is not None:
         needed_frames: set[int] = set()
+        needed_frame_ts: Dict[int, float] = {}
         for block in blocks:
             blk = gaze_df[
                 (gaze_df["timestamp_s"] >= block.start_s)
                 & (gaze_df["timestamp_s"] <= block.end_s)
             ]
             if not blk.empty:
-                needed_frames.update(int(f) for f in blk["frame_idx"].unique())
+                for fidx_v, ts_v in (
+                    blk[["frame_idx", "timestamp_s"]]
+                    .drop_duplicates("frame_idx")
+                    .itertuples(index=False)
+                ):
+                    fi = int(fidx_v)
+                    needed_frames.add(fi)
+                    needed_frame_ts[fi] = float(ts_v)
         resolved_depth_maps = _predict_depth_maps_for_frames(
             Path(camera_dir),
             sorted(needed_frames),
+            frame_timestamps=needed_frame_ts,
             depth_model=depth_model,
             device=device,
         )
@@ -307,6 +354,22 @@ def compute_per_block_gaze_metrics(
 
         save_depth_cache(Path(save_depth_cache_path), resolved_depth_maps)
 
+    # Pre-normalize heatmaps ONCE in float32 (reused across all blocks & chance).
+    hm_norm = np.zeros((0, 0), dtype=np.float32)
+    hm_valid = np.zeros((0,), dtype=bool)
+    parent_hm_by_frame: Dict[int, int] = {}
+    child_hm_by_frame: Dict[int, int] = {}
+    if heatmaps.size > 0 and hm_keys:
+        hm_norm, hm_valid = prenormalize_heatmaps(heatmaps)
+        p_suffix = f"_t{parent_id}"
+        c_suffix = f"_t{child_id}"
+        for i, key in enumerate(hm_keys):
+            k_str = str(key)
+            if k_str.endswith(p_suffix):
+                parent_hm_by_frame[int(k_str[1 : -len(p_suffix)])] = i
+            elif k_str.endswith(c_suffix):
+                child_hm_by_frame[int(k_str[1 : -len(c_suffix)])] = i
+
     for block in blocks:
         # Filter gaze data to block
         block_gaze = gaze_df[
@@ -318,7 +381,7 @@ def compute_per_block_gaze_metrics(
             continue
 
         # Filter head bboxes to block frames
-        block_frames = set(block_gaze["frame_idx"].unique())
+        block_frames = set(int(f) for f in block_gaze["frame_idx"].unique())
         block_heads = head_bboxes_df[
             head_bboxes_df["frame_idx"].isin(block_frames)
         ].copy()
@@ -339,7 +402,12 @@ def compute_per_block_gaze_metrics(
                 image_size=(image_width, image_height),
             )
         cat_df = (
-            gaze_categories(frames, depth_gate=depth_gate, delta_z_m=delta_z_m)
+            gaze_categories(
+                frames,
+                depth_gate=depth_gate,
+                delta_z_m=delta_z_m,
+                image_size=(image_width, image_height),
+            )
             if not frames.empty
             else pd.DataFrame()
         )
@@ -347,53 +415,76 @@ def compute_per_block_gaze_metrics(
             cat_df["block"] = block.name
             all_categories.append(cat_df)
 
-        # Gaze convergence (from heatmaps)
-        if heatmaps.size > 0:
-            # Filter heatmap keys to block frames
-            block_hm_indices = []
-            block_hm_keys = []
-            for i, key in enumerate(hm_keys):
-                frame_idx = int(key.split("_t")[0][1:])
-                if frame_idx in block_frames:
-                    block_hm_indices.append(i)
-                    block_hm_keys.append(key)
-
-            if block_hm_indices:
-                block_heatmaps = heatmaps[block_hm_indices]
-                conv_df = compute_gaze_convergence(
-                    block_heatmaps, block_hm_keys, parent_id, child_id
+        # Gaze convergence (from pre-normalized heatmaps — zero redundant medians)
+        if hm_norm.shape[0] > 0:
+            paired_frames = sorted(
+                f
+                for f in block_frames
+                if f in parent_hm_by_frame and f in child_hm_by_frame
+            )
+            if paired_frames:
+                p_idx = np.fromiter(
+                    (parent_hm_by_frame[f] for f in paired_frames),
+                    dtype=np.intp,
+                    count=len(paired_frames),
                 )
-                if not conv_df.empty:
-                    conv_df["block"] = block.name
-                    # Add timestamp_s from gaze_df
-                    ts_lookup = dict(
-                        zip(
-                            block_gaze["frame_idx"].values,
-                            block_gaze["timestamp_s"].values,
-                        )
+                c_idx = np.fromiter(
+                    (child_hm_by_frame[f] for f in paired_frames),
+                    dtype=np.intp,
+                    count=len(paired_frames),
+                )
+                scores = _overlap_pairs_from_prenorm(hm_norm, hm_valid, p_idx, c_idx)
+                ts_lookup = dict(
+                    zip(
+                        block_gaze["frame_idx"].astype(int).to_numpy(),
+                        block_gaze["timestamp_s"].to_numpy(dtype=float),
                     )
-                    conv_df["timestamp_s"] = conv_df["frame_idx"].map(ts_lookup)
-                    all_convergence.append(conv_df)
+                )
+                conv_df = pd.DataFrame(
+                    {
+                        "frame_idx": np.asarray(paired_frames, dtype=np.int64),
+                        "gaze_convergence_score": scores.astype(np.float64),
+                        "block": block.name,
+                        "timestamp_s": [
+                            ts_lookup.get(f, np.nan) for f in paired_frames
+                        ],
+                    }
+                )
+                all_convergence.append(conv_df)
 
         # Per-block summary
         stats: Dict[str, Any] = {"block": block.name}
+        shift = chance_shift_rows(frames) if not frames.empty else 0
         if not cat_df.empty:
             stats["n_frames"] = len(cat_df)
             stats.update(category_shares(cat_df["gaze_category"]))
             # Chance level: the same block with the child's gaze shifted in
             # time, so only seating positions and box sizes remain.
-            shift = chance_shift_rows(frames)
-            if shift > 0:  # blocks under 40 s get no chance level
-                for key, value in chance_shares(frames, shift).items():
+            if shift > 0:  # blocks under 40 s of tracked data get no chance level
+                for key, value in chance_shares(
+                    frames,
+                    shift,
+                    smooth=True,
+                    depth_gate=depth_gate,
+                    delta_z_m=delta_z_m,
+                    image_size=(image_width, image_height),
+                ).items():
                     stats[key.replace("_pct", "_chance_pct")] = value
         if all_convergence and all_convergence[-1]["block"].iloc[0] == block.name:
             conv_vals = all_convergence[-1]["gaze_convergence_score"]
             stats["convergence_mean"] = float(conv_vals.mean())
             stats["convergence_std"] = float(conv_vals.std())
             stats["convergence_n_frames"] = len(conv_vals)
-            if chance_shift_rows(frames) > 0:
+            if shift > 0:
                 stats["convergence_chance"] = _chance_convergence(
-                    heatmaps, hm_keys, block_frames, parent_id, child_id
+                    heatmaps,
+                    hm_keys,
+                    block_frames,
+                    parent_id,
+                    child_id,
+                    _prenormalized=(hm_norm, hm_valid),
+                    _parent_by_frame=parent_hm_by_frame,
+                    _child_by_frame=child_hm_by_frame,
                 )
         block_stats.append(stats)
 
@@ -425,6 +516,10 @@ def _chance_convergence(
     parent_id: int,
     child_id: int,
     shift_frac: float = 0.5,
+    *,
+    _prenormalized: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    _parent_by_frame: Optional[Dict[int, int]] = None,
+    _child_by_frame: Optional[Dict[int, int]] = None,
 ) -> Optional[float]:
     """Mean heatmap overlap when the child's maps are shifted in time.
 
@@ -439,23 +534,38 @@ def _chance_convergence(
     Returns:
         Mean overlap at chance, or None without paired frames.
     """
-    index = {k: i for i, k in enumerate(hm_keys)}
-    frames = sorted(
-        f
-        for f in block_frames
-        if f"f{f:06d}_t{parent_id}" in index and f"f{f:06d}_t{child_id}" in index
-    )
+    if _parent_by_frame is not None and _child_by_frame is not None:
+        p_map = _parent_by_frame
+        c_map = _child_by_frame
+    else:
+        p_suffix = f"_t{parent_id}"
+        c_suffix = f"_t{child_id}"
+        p_map = {}
+        c_map = {}
+        for i, k in enumerate(hm_keys):
+            ks = str(k)
+            if ks.endswith(p_suffix):
+                p_map[int(ks[1 : -len(p_suffix)])] = i
+            elif ks.endswith(c_suffix):
+                c_map[int(ks[1 : -len(c_suffix)])] = i
+
+    frames = sorted(int(f) for f in block_frames if int(f) in p_map and int(f) in c_map)
     if len(frames) < 2:
         return None
     shift = max(1, int(len(frames) * shift_frac))
-    vals = [
-        heatmap_overlap(
-            heatmaps[index[f"f{f:06d}_t{parent_id}"]],
-            heatmaps[index[f"f{frames[(i + shift) % len(frames)]:06d}_t{child_id}"]],
-        )
-        for i, f in enumerate(frames)
-    ]
-    return float(np.mean(vals))
+    n = len(frames)
+    p_idx = np.fromiter((p_map[f] for f in frames), dtype=np.intp, count=n)
+    c_idx = np.fromiter(
+        (c_map[frames[(i + shift) % n]] for i in range(n)), dtype=np.intp, count=n
+    )
+    if _prenormalized is not None:
+        norm_flat, valid_mask = _prenormalized
+        scores = _overlap_pairs_from_prenorm(norm_flat, valid_mask, p_idx, c_idx)
+    else:
+        used, inv = np.unique(np.concatenate([p_idx, c_idx]), return_inverse=True)
+        norm_flat, valid_mask = prenormalize_heatmaps(heatmaps[used])
+        scores = _overlap_pairs_from_prenorm(norm_flat, valid_mask, inv[:n], inv[n:])
+    return float(np.mean(scores))
 
 
 # ---------------------------------------------------------------------------
@@ -695,12 +805,10 @@ def main() -> None:
     tracks_df = pd.read_csv(camera_dir / args.tracks_input)
     print(f"[gaze-metrics] loaded {len(gaze_df)} gaze rows")
 
-    # Load heatmaps
+    # Load heatmaps (supports uint8+f16 scale and legacy f16/f32 NPZ)
     npz_path = camera_dir / args.gaze_npz
     if npz_path.exists():
-        npz_data = np.load(npz_path)
-        heatmaps = npz_data["heatmaps"].astype(np.float32, copy=False)
-        hm_keys = list(npz_data["keys"])
+        heatmaps, hm_keys = load_gaze_heatmaps(npz_path)
         print(f"[gaze-metrics] loaded {len(heatmaps)} heatmaps")
     else:
         heatmaps = np.array([])

@@ -34,12 +34,129 @@ _BODY_BBOX_HEAD_FRAC = 0.30
 # Minimum head keypoint confidence for inclusion
 _DEFAULT_KP_CONF = 0.3
 
+# Post-clamp minimum head box side length in pixels (prevents tiny edge slivers)
+_MIN_HEAD_SIZE_PX = 16.0
+
+# Minimum height-to-width ratio for keypoint head boxes (fixes flat 5-kp strips)
+_MIN_HEAD_ASPECT_H_OVER_W = 0.75
+
+# Expand body bbox by this fraction on each side when clipping stray head keypoints
+_BODY_CLIP_PAD_FRAC = 0.15
+
+# Cap keypoint head box width/height to this fraction of body height when available
+_MAX_HEAD_TO_BODY_H_FRAC = 0.45
+
+
+def _expand_1d_in_bounds(
+    lo: np.ndarray,
+    hi: np.ndarray,
+    target_len: np.ndarray,
+    bound: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand ``[lo, hi]`` symmetrically to ``target_len``, shifting inward from ``[0, bound]``."""
+    center = 0.5 * (lo + hi)
+    n_lo = center - 0.5 * target_len
+    n_hi = center + 0.5 * target_len
+    shift_lo = np.maximum(0.0, -n_lo)
+    n_lo = n_lo + shift_lo
+    n_hi = n_hi + shift_lo
+    shift_hi = np.maximum(0.0, n_hi - bound)
+    n_lo = np.maximum(0.0, n_lo - shift_hi)
+    n_hi = np.minimum(bound, n_hi - shift_hi)
+    return n_lo, n_hi
+
+
+def _finalize_pixel_head_boxes(
+    px1: np.ndarray,
+    py1: np.ndarray,
+    px2: np.ndarray,
+    py2: np.ndarray,
+    image_width: int,
+    image_height: int,
+    *,
+    max_dim_px: np.ndarray | None = None,
+    enforce_aspect: bool = True,
+    min_size_px: float = _MIN_HEAD_SIZE_PX,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Normalize pixel head boxes with aspect, body-height cap, clamp, and min-size floor.
+
+    Completely out-of-frame boxes (zero intersection with ``[0, W] x [0, H]``)
+    are rejected rather than resurrected at the border.
+    """
+    w_img = float(image_width)
+    h_img = float(image_height)
+    px1 = np.asarray(px1, dtype=float)
+    py1 = np.asarray(py1, dtype=float)
+    px2 = np.asarray(px2, dtype=float)
+    py2 = np.asarray(py2, dtype=float)
+
+    valid = (
+        np.isfinite(px1)
+        & np.isfinite(py1)
+        & np.isfinite(px2)
+        & np.isfinite(py2)
+        & (px2 > px1)
+        & (py2 > py1)
+        & (px2 > 0.0)
+        & (px1 < w_img)
+        & (py2 > 0.0)
+        & (py1 < h_img)
+    )
+
+    bw = np.maximum(px2 - px1, 0.0)
+    bh = np.maximum(py2 - py1, 0.0)
+    cx = 0.5 * (px1 + px2)
+    cy = 0.5 * (py1 + py2)
+
+    if enforce_aspect:
+        bh = np.maximum(bh, _MIN_HEAD_ASPECT_H_OVER_W * bw)
+
+    if max_dim_px is not None:
+        cap = np.asarray(max_dim_px, dtype=float)
+        has_cap = np.isfinite(cap) & (cap > 0.0)
+        bw = np.where(has_cap, np.minimum(bw, cap), bw)
+        bh = np.where(has_cap, np.minimum(bh, cap), bh)
+
+    cx1 = np.clip(cx - 0.5 * bw, 0.0, w_img)
+    cx2 = np.clip(cx + 0.5 * bw, 0.0, w_img)
+    cy1 = np.clip(cy - 0.5 * bh, 0.0, h_img)
+    cy2 = np.clip(cy + 0.5 * bh, 0.0, h_img)
+    valid = valid & (cx2 > cx1) & (cy2 > cy1)
+
+    min_w = min(float(min_size_px), w_img)
+    min_h = min(float(min_size_px), h_img)
+    cw = cx2 - cx1
+    ch = cy2 - cy1
+    tw = np.maximum(cw, min_w)
+    th = np.maximum(ch, min_h)
+    if enforce_aspect:
+        th = np.minimum(np.maximum(th, _MIN_HEAD_ASPECT_H_OVER_W * tw), h_img)
+
+    nx1, nx2 = _expand_1d_in_bounds(cx1, cx2, tw, w_img)
+    ny1, ny2 = _expand_1d_in_bounds(cy1, cy2, th, h_img)
+
+    hx1 = np.clip(nx1 / w_img, 0.0, 1.0)
+    hy1 = np.clip(ny1 / h_img, 0.0, 1.0)
+    hx2 = np.clip(nx2 / w_img, 0.0, 1.0)
+    hy2 = np.clip(ny2 / h_img, 0.0, 1.0)
+    valid = (
+        valid
+        & np.isfinite(hx1)
+        & np.isfinite(hy1)
+        & np.isfinite(hx2)
+        & np.isfinite(hy2)
+        & (hx2 > hx1)
+        & (hy2 > hy1)
+    )
+    return hx1, hy1, hx2, hy2, valid
+
 
 def _head_bbox_from_keypoints(
     head_kps: pd.DataFrame,
     conf_threshold: float,
     image_width: int,
     image_height: int,
+    body_bbox: Sequence[float] | None = None,
 ) -> tuple[float, float, float, float] | None:
     """Compute a normalized head bbox from high-confidence head keypoints.
 
@@ -49,6 +166,9 @@ def _head_bbox_from_keypoints(
         conf_threshold: Minimum keypoint confidence for inclusion.
         image_width: Frame width in pixels.
         image_height: Frame height in pixels.
+        body_bbox: Optional pixel ``(bx1, by1, bx2, by2)`` body box used to
+            clip stray head keypoints (``±15%``) and cap head size
+            (``<= 0.45 * body_h``).
 
     Returns:
         (x1, y1, x2, y2) normalized to [0, 1], or None if too few valid
@@ -65,6 +185,25 @@ def _head_bbox_from_keypoints(
 
     xs = xs[valid]
     ys = ys[valid]
+    max_dim = np.inf
+    if body_bbox is not None and len(body_bbox) == 4:
+        bx1, by1, bx2, by2 = (float(v) for v in body_bbox)
+        if np.isfinite([bx1, by1, bx2, by2]).all():
+            body_w = bx2 - bx1
+            body_h = by2 - by1
+            if body_w > 0.0 and body_h > 0.0:
+                xs = np.clip(
+                    xs,
+                    bx1 - _BODY_CLIP_PAD_FRAC * body_w,
+                    bx2 + _BODY_CLIP_PAD_FRAC * body_w,
+                )
+                ys = np.clip(
+                    ys,
+                    by1 - _BODY_CLIP_PAD_FRAC * body_h,
+                    by2 + _BODY_CLIP_PAD_FRAC * body_h,
+                )
+                max_dim = _MAX_HEAD_TO_BODY_H_FRAC * body_h
+
     x_min, x_max = float(xs.min()), float(xs.max())
     y_min, y_max = float(ys.min()), float(ys.max())
 
@@ -72,22 +211,20 @@ def _head_bbox_from_keypoints(
     height = y_max - y_min
     pad = _PADDING_FRAC * max(width, height, 1.0)
 
-    x1 = float(np.clip((x_min - pad) / image_width, 0.0, 1.0))
-    y1 = float(np.clip((y_min - pad) / image_height, 0.0, 1.0))
-    x2 = float(np.clip((x_max + pad) / image_width, 0.0, 1.0))
-    y2 = float(np.clip((y_max + pad) / image_height, 0.0, 1.0))
-
-    if not (
-        np.isfinite(x1)
-        and np.isfinite(y1)
-        and np.isfinite(x2)
-        and np.isfinite(y2)
-        and x2 > x1
-        and y2 > y1
-    ):
+    hx1, hy1, hx2, hy2, ok = _finalize_pixel_head_boxes(
+        np.array([x_min - pad]),
+        np.array([y_min - pad]),
+        np.array([x_max + pad]),
+        np.array([y_max + pad]),
+        image_width,
+        image_height,
+        max_dim_px=np.array([max_dim]),
+        enforce_aspect=True,
+    )
+    if not bool(ok[0]):
         return None
 
-    return (x1, y1, x2, y2)
+    return (float(hx1[0]), float(hy1[0]), float(hx2[0]), float(hy2[0]))
 
 
 def _head_bbox_from_body_bbox(
@@ -130,14 +267,18 @@ def _head_bbox_from_body_bbox(
     head_width = min(body_width, head_height)
     cx = 0.5 * (bx1 + bx2)
 
-    x1 = float(np.clip((cx - 0.5 * head_width) / image_width, 0.0, 1.0))
-    y1 = float(np.clip(by1 / image_height, 0.0, 1.0))
-    x2 = float(np.clip((cx + 0.5 * head_width) / image_width, 0.0, 1.0))
-    y2 = float(np.clip((by1 + head_height) / image_height, 0.0, 1.0))
-
-    if x2 <= x1 or y2 <= y1:
+    hx1, hy1, hx2, hy2, ok = _finalize_pixel_head_boxes(
+        np.array([cx - 0.5 * head_width]),
+        np.array([by1]),
+        np.array([cx + 0.5 * head_width]),
+        np.array([by1 + head_height]),
+        image_width,
+        image_height,
+        enforce_aspect=False,
+    )
+    if not bool(ok[0]):
         return None
-    return (x1, y1, x2, y2)
+    return (float(hx1[0]), float(hy1[0]), float(hx2[0]), float(hy2[0]))
 
 
 def match_detected_heads_to_tracks(
@@ -361,6 +502,20 @@ def extract_head_bboxes(
         ov_orders = set(ov_rows["_order"].tolist())
         base_unmatched = base[~base["_order"].isin(ov_orders)]
 
+    track_cols = [
+        "frame_idx",
+        "track_id",
+        "bbox_x1",
+        "bbox_y1",
+        "bbox_x2",
+        "bbox_y2",
+    ]
+    dedup_tracks: pd.DataFrame | None = None
+    if not tracks_df.empty and set(track_cols) <= set(tracks_df.columns):
+        dedup_tracks = tracks_df.drop_duplicates(
+            subset=["frame_idx", "track_id"], keep="first"
+        )[track_cols]
+
     # Vectorized keypoint head boxes for non-overridden pairs.
     xs_all = pose_df["x_m"].to_numpy(dtype=float)
     ys_all = pose_df["y_m"].to_numpy(dtype=float)
@@ -376,6 +531,47 @@ def extract_head_bboxes(
         good_kps = pose_df.loc[kp_mask, ["frame_idx", "track_id", "x_m", "y_m"]].copy()
         good_kps["x_m"] = good_kps["x_m"].astype(float)
         good_kps["y_m"] = good_kps["y_m"].astype(float)
+        if dedup_tracks is not None:
+            good_kps = good_kps.merge(
+                dedup_tracks, on=["frame_idx", "track_id"], how="left"
+            )
+            bx1_k = good_kps["bbox_x1"].to_numpy(dtype=float)
+            by1_k = good_kps["bbox_y1"].to_numpy(dtype=float)
+            bx2_k = good_kps["bbox_x2"].to_numpy(dtype=float)
+            by2_k = good_kps["bbox_y2"].to_numpy(dtype=float)
+            bw_k = bx2_k - bx1_k
+            bh_k = by2_k - by1_k
+            has_b = (
+                np.isfinite(bx1_k)
+                & np.isfinite(by1_k)
+                & np.isfinite(bx2_k)
+                & np.isfinite(by2_k)
+                & (bw_k > 0.0)
+                & (bh_k > 0.0)
+            )
+            if has_b.any():
+                x_vals = good_kps["x_m"].to_numpy(dtype=float)
+                y_vals = good_kps["y_m"].to_numpy(dtype=float)
+                x_vals = np.where(
+                    has_b,
+                    np.clip(
+                        x_vals,
+                        bx1_k - _BODY_CLIP_PAD_FRAC * bw_k,
+                        bx2_k + _BODY_CLIP_PAD_FRAC * bw_k,
+                    ),
+                    x_vals,
+                )
+                y_vals = np.where(
+                    has_b,
+                    np.clip(
+                        y_vals,
+                        by1_k - _BODY_CLIP_PAD_FRAC * bh_k,
+                        by2_k + _BODY_CLIP_PAD_FRAC * bh_k,
+                    ),
+                    y_vals,
+                )
+                good_kps["x_m"] = x_vals
+                good_kps["y_m"] = y_vals
         kp_agg = (
             good_kps.groupby(["frame_idx", "track_id"], sort=False)
             .agg(
@@ -389,32 +585,36 @@ def extract_head_bboxes(
         )
         kp_agg = kp_agg[kp_agg["kp_count"] >= _MIN_HEAD_KP]
         if not kp_agg.empty:
-            w = kp_agg["x_max"].to_numpy(dtype=float) - kp_agg["x_min"].to_numpy(
-                dtype=float
-            )
-            h = kp_agg["y_max"].to_numpy(dtype=float) - kp_agg["y_min"].to_numpy(
-                dtype=float
-            )
+            max_dim_px = np.full(len(kp_agg), np.inf, dtype=float)
+            if dedup_tracks is not None:
+                kp_with_b = kp_agg[["frame_idx", "track_id"]].merge(
+                    dedup_tracks, on=["frame_idx", "track_id"], how="left"
+                )
+                b_w = kp_with_b["bbox_x2"].to_numpy(dtype=float) - kp_with_b[
+                    "bbox_x1"
+                ].to_numpy(dtype=float)
+                b_h = kp_with_b["bbox_y2"].to_numpy(dtype=float) - kp_with_b[
+                    "bbox_y1"
+                ].to_numpy(dtype=float)
+                b_ok = np.isfinite(b_w) & np.isfinite(b_h) & (b_w > 0.0) & (b_h > 0.0)
+                max_dim_px = np.where(b_ok, _MAX_HEAD_TO_BODY_H_FRAC * b_h, np.inf)
+
+            x_min = kp_agg["x_min"].to_numpy(dtype=float)
+            x_max = kp_agg["x_max"].to_numpy(dtype=float)
+            y_min = kp_agg["y_min"].to_numpy(dtype=float)
+            y_max = kp_agg["y_max"].to_numpy(dtype=float)
+            w = x_max - x_min
+            h = y_max - y_min
             pad = _PADDING_FRAC * np.maximum(np.maximum(w, h), 1.0)
-            hx1 = np.clip(
-                (kp_agg["x_min"].to_numpy(dtype=float) - pad) / image_width, 0.0, 1.0
-            )
-            hy1 = np.clip(
-                (kp_agg["y_min"].to_numpy(dtype=float) - pad) / image_height, 0.0, 1.0
-            )
-            hx2 = np.clip(
-                (kp_agg["x_max"].to_numpy(dtype=float) + pad) / image_width, 0.0, 1.0
-            )
-            hy2 = np.clip(
-                (kp_agg["y_max"].to_numpy(dtype=float) + pad) / image_height, 0.0, 1.0
-            )
-            valid_kp = (
-                np.isfinite(hx1)
-                & np.isfinite(hy1)
-                & np.isfinite(hx2)
-                & np.isfinite(hy2)
-                & (hx2 > hx1)
-                & (hy2 > hy1)
+            hx1, hy1, hx2, hy2, valid_kp = _finalize_pixel_head_boxes(
+                x_min - pad,
+                y_min - pad,
+                x_max + pad,
+                y_max + pad,
+                image_width,
+                image_height,
+                max_dim_px=max_dim_px,
+                enforce_aspect=True,
             )
             if valid_kp.any():
                 kp_valid = kp_agg.loc[valid_kp, ["frame_idx", "track_id"]].copy()
@@ -435,54 +635,45 @@ def extract_head_bboxes(
         remaining = base_unmatched[~base_unmatched["_order"].isin(matched_orders)]
 
     fb_rows = pd.DataFrame(columns=[*HEAD_BBOX_COLUMNS, "_order"])
-    if not remaining.empty and not tracks_df.empty:
-        track_cols = [
-            "frame_idx",
-            "track_id",
-            "bbox_x1",
-            "bbox_y1",
-            "bbox_x2",
-            "bbox_y2",
-        ]
-        if set(track_cols) <= set(tracks_df.columns):
-            dedup_tracks = tracks_df.drop_duplicates(
-                subset=["frame_idx", "track_id"], keep="first"
-            )[track_cols]
-            fb = remaining.merge(
-                dedup_tracks, on=["frame_idx", "track_id"], how="inner"
+    if not remaining.empty and dedup_tracks is not None:
+        fb = remaining.merge(dedup_tracks, on=["frame_idx", "track_id"], how="inner")
+        if not fb.empty:
+            bx1 = fb["bbox_x1"].to_numpy(dtype=float)
+            by1 = fb["bbox_y1"].to_numpy(dtype=float)
+            bx2 = fb["bbox_x2"].to_numpy(dtype=float)
+            by2 = fb["bbox_y2"].to_numpy(dtype=float)
+            finite = (
+                np.isfinite(bx1)
+                & np.isfinite(by1)
+                & np.isfinite(bx2)
+                & np.isfinite(by2)
             )
-            if not fb.empty:
-                bx1 = fb["bbox_x1"].to_numpy(dtype=float)
-                by1 = fb["bbox_y1"].to_numpy(dtype=float)
-                bx2 = fb["bbox_x2"].to_numpy(dtype=float)
-                by2 = fb["bbox_y2"].to_numpy(dtype=float)
-                finite = (
-                    np.isfinite(bx1)
-                    & np.isfinite(by1)
-                    & np.isfinite(bx2)
-                    & np.isfinite(by2)
-                )
-                body_w = bx2 - bx1
-                body_h = by2 - by1
-                valid_body = finite & (body_w > 0.0) & (body_h > 0.0)
-                head_h = _BODY_BBOX_HEAD_FRAC * body_h
-                head_w = np.minimum(body_w, head_h)
-                cx = 0.5 * (bx1 + bx2)
-                hx1 = np.clip((cx - 0.5 * head_w) / image_width, 0.0, 1.0)
-                hy1 = np.clip(by1 / image_height, 0.0, 1.0)
-                hx2 = np.clip((cx + 0.5 * head_w) / image_width, 0.0, 1.0)
-                hy2 = np.clip((by1 + head_h) / image_height, 0.0, 1.0)
-                valid_fb = valid_body & (hx2 > hx1) & (hy2 > hy1)
-                if valid_fb.any():
-                    fb_valid = fb.loc[
-                        valid_fb, ["frame_idx", "timestamp_s", "track_id", "_order"]
-                    ].copy()
-                    fb_valid["head_x1"] = hx1[valid_fb]
-                    fb_valid["head_y1"] = hy1[valid_fb]
-                    fb_valid["head_x2"] = hx2[valid_fb]
-                    fb_valid["head_y2"] = hy2[valid_fb]
-                    fb_valid["head_source"] = "body_bbox_fallback"
-                    fb_rows = fb_valid[[*HEAD_BBOX_COLUMNS, "_order"]]
+            body_w = bx2 - bx1
+            body_h = by2 - by1
+            valid_body = finite & (body_w > 0.0) & (body_h > 0.0)
+            head_h = _BODY_BBOX_HEAD_FRAC * body_h
+            head_w = np.minimum(body_w, head_h)
+            cx = 0.5 * (bx1 + bx2)
+            hx1, hy1, hx2, hy2, ok_fb = _finalize_pixel_head_boxes(
+                cx - 0.5 * head_w,
+                by1,
+                cx + 0.5 * head_w,
+                by1 + head_h,
+                image_width,
+                image_height,
+                enforce_aspect=False,
+            )
+            valid_fb = valid_body & ok_fb
+            if valid_fb.any():
+                fb_valid = fb.loc[
+                    valid_fb, ["frame_idx", "timestamp_s", "track_id", "_order"]
+                ].copy()
+                fb_valid["head_x1"] = hx1[valid_fb]
+                fb_valid["head_y1"] = hy1[valid_fb]
+                fb_valid["head_x2"] = hx2[valid_fb]
+                fb_valid["head_y2"] = hy2[valid_fb]
+                fb_valid["head_source"] = "body_bbox_fallback"
+                fb_rows = fb_valid[[*HEAD_BBOX_COLUMNS, "_order"]]
 
     parts = [df for df in (ov_rows, kp_rows, fb_rows) if not df.empty]
     if not parts:

@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -18,6 +20,12 @@ from gaze_analysis.config import (
     frame_image_size,
     load_session_config,
     resolve_time_range,
+)
+from gaze_analysis.gaze_categories import (
+    load_gaze_heatmaps as load_gaze_heatmaps,
+)
+from gaze_analysis.gaze_categories import (
+    save_gaze_heatmaps,
 )
 from gaze_analysis.gaze_schema import GAZE_HEATMAP_COLUMNS
 from gaze_analysis.head_bbox import extract_head_bboxes
@@ -134,6 +142,169 @@ def _find_frame_paths_by_timestamp(camera_dir: Path) -> Dict[float, Path]:
     }
 
 
+def _resolve_frame_paths(
+    camera_dir: Path,
+    frame_rate: float,
+    frame_timestamps: Mapping[int, float | None] | pd.DataFrame | None = None,
+    *,
+    ts_tol_s: float = 0.02,
+) -> Dict[int, Path]:
+    """Resolve ``frame_idx -> image Path`` avoiding 0-based vs time-grid collisions.
+
+    Matches ``timestamp_s`` against ``frame_index.csv`` (exact or within
+    tolerance) FIRST, then checks direct ``frame_index.csv`` ``frame_idx``
+    entries, and ONLY falls back to ``round(timestamp_s * frame_rate)`` grid
+    keys when no timestamp/direct match exists (verifying timestamp consistency
+    whenever ``timestamp_s`` is known).
+
+    Args:
+        camera_dir: Camera directory containing ``frames/frame_index.csv``.
+        frame_rate: Extraction rate used for legacy time-grid fallback.
+        frame_timestamps: DataFrame with ``frame_idx`` (and optional
+            ``timestamp_s``), mapping ``{frame_idx: timestamp_s}``, or ``None``.
+        ts_tol_s: Maximum timestamp difference in seconds for fuzzy timestamp
+            matching (automatically tightened below half the frame interval).
+
+    Returns:
+        Dict mapping requested ``frame_idx`` (int) to frame image ``Path``.
+    """
+    frames_dir = Path(camera_dir) / "frames"
+    index_path = frames_dir / "frame_index.csv"
+    if not index_path.exists():
+        return {}
+    index = pd.read_csv(index_path)
+    if index.empty or "image_name" not in index.columns:
+        return {}
+
+    has_ts = "timestamp_s" in index.columns
+    has_fidx = "frame_idx" in index.columns
+    names = index["image_name"].astype(str).tolist()
+    paths = [frames_dir / n for n in names]
+
+    ts_exact: Dict[float, Path] = {}
+    idx_ts = np.zeros(0, dtype=float)
+    idx_paths: List[Path] = []
+    eff_tol = float(ts_tol_s)
+    fallback_ts_tol = max(eff_tol, 0.5 / max(float(frame_rate), 1.0))
+
+    if has_ts:
+        ts_raw = index["timestamp_s"].to_numpy(dtype=float)
+        valid_ts_mask = np.isfinite(ts_raw)
+        if valid_ts_mask.any():
+            valid_ts = ts_raw[valid_ts_mask]
+            valid_paths = [p for p, ok in zip(paths, valid_ts_mask) if ok]
+            for ts_v, p in zip(valid_ts, valid_paths):
+                ts_exact[round(float(ts_v), 6)] = p
+            order = np.argsort(valid_ts, kind="mergesort")
+            idx_ts = valid_ts[order]
+            idx_paths = [valid_paths[int(i)] for i in order]
+            if idx_ts.size >= 2:
+                diffs = np.diff(idx_ts)
+                pos = diffs[diffs > 0.0]
+                if pos.size > 0:
+                    small = pos[pos <= 1.0]
+                    med_dt = (
+                        float(np.median(small))
+                        if small.size > 0
+                        else float(np.median(pos))
+                    )
+                    eff_tol = min(eff_tol, 0.45 * med_dt)
+                    fallback_ts_tol = max(eff_tol, 0.5 * med_dt)
+
+    direct_by_idx: Dict[int, Tuple[Path, Optional[float]]] = {}
+    if has_fidx:
+        fidx_raw = index["frame_idx"].to_numpy()
+        ts_iter = (
+            index["timestamp_s"].to_numpy(dtype=float)
+            if has_ts
+            else [None] * len(index)
+        )
+        for f_v, p, t_v in zip(fidx_raw, paths, ts_iter):
+            if pd.isna(f_v):
+                continue
+            t_opt = (
+                float(t_v) if t_v is not None and math.isfinite(float(t_v)) else None
+            )
+            direct_by_idx[int(f_v)] = (p, t_opt)
+
+    grid_by_idx: Dict[int, Tuple[Path, float]] = {}
+    if has_ts and frame_rate > 0:
+        ts_raw = index["timestamp_s"].to_numpy(dtype=float)
+        for t_v, p in zip(ts_raw, paths):
+            if math.isfinite(float(t_v)):
+                g_idx = int(round(float(t_v) * float(frame_rate)))
+                grid_by_idx[g_idx] = (p, float(t_v))
+
+    if frame_timestamps is None:
+        if direct_by_idx:
+            return {k: v[0] for k, v in direct_by_idx.items()}
+        return {k: v[0] for k, v in grid_by_idx.items()}
+
+    pairs: List[Tuple[int, Optional[float]]] = []
+    if isinstance(frame_timestamps, pd.DataFrame):
+        if frame_timestamps.empty or "frame_idx" not in frame_timestamps.columns:
+            return {}
+        if "timestamp_s" in frame_timestamps.columns:
+            dedup = frame_timestamps[["frame_idx", "timestamp_s"]].drop_duplicates(
+                "frame_idx"
+            )
+            for f_v, t_v in dedup.itertuples(index=False):
+                t_opt = (
+                    float(t_v) if pd.notna(t_v) and math.isfinite(float(t_v)) else None
+                )
+                pairs.append((int(f_v), t_opt))
+        else:
+            for f_v in frame_timestamps["frame_idx"].drop_duplicates():
+                pairs.append((int(f_v), None))
+    else:
+        for f_v, t_v in frame_timestamps.items():
+            t_opt = (
+                float(t_v) if t_v is not None and math.isfinite(float(t_v)) else None
+            )
+            pairs.append((int(f_v), t_opt))
+
+    resolved: Dict[int, Path] = {}
+    for fidx_int, ts_val in pairs:
+        # 1. Timestamp match against frame_index.csv FIRST (immune to grid collision).
+        if has_ts and ts_val is not None:
+            matched = ts_exact.get(round(ts_val, 6))
+            if matched is not None:
+                resolved[fidx_int] = matched
+                continue
+            if idx_ts.size > 0:
+                pos = int(np.searchsorted(idx_ts, ts_val))
+                best_i = -1
+                best_d = eff_tol + 1.0
+                for cand in (pos - 1, pos):
+                    if 0 <= cand < idx_ts.size:
+                        d = abs(float(idx_ts[cand]) - ts_val)
+                        if d <= eff_tol and d < best_d:
+                            best_d = d
+                            best_i = cand
+                if best_i >= 0:
+                    resolved[fidx_int] = idx_paths[best_i]
+                    continue
+
+        # 2. Direct frame_index.csv frame_idx match (when ts absent or consistent).
+        if fidx_int in direct_by_idx:
+            cand_path, cand_ts = direct_by_idx[fidx_int]
+            if (
+                ts_val is None
+                or cand_ts is None
+                or abs(cand_ts - ts_val) <= fallback_ts_tol
+            ):
+                resolved[fidx_int] = cand_path
+                continue
+
+        # 3. Legacy round(ts * fps) time-grid fallback ONLY if no match above.
+        if fidx_int in grid_by_idx:
+            cand_path, cand_ts = grid_by_idx[fidx_int]
+            if ts_val is None or abs(cand_ts - ts_val) <= fallback_ts_tol:
+                resolved[fidx_int] = cand_path
+
+    return resolved
+
+
 def subsample_frame_indices(
     frame_indices: List[int], frame_rate: float, target_fps: float
 ) -> List[int]:
@@ -194,21 +365,10 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
         head_bboxes_df["track_id"].isin(target_track_ids)
     ].copy()
 
-    # Find available frames on disk
-    frame_paths = _find_frame_paths(camera_dir, session_config.frame_rate)
-    ts_frame_paths = _find_frame_paths_by_timestamp(camera_dir)
-    resolved_paths: Dict[int, Path] = dict(frame_paths)
-    if ts_frame_paths and not head_bboxes_df.empty:
-        for fidx, ts in (
-            head_bboxes_df[["frame_idx", "timestamp_s"]]
-            .drop_duplicates("frame_idx")
-            .itertuples(index=False)
-        ):
-            fidx_int = int(fidx)
-            if fidx_int not in resolved_paths:
-                matched = ts_frame_paths.get(round(float(ts), 6))
-                if matched is not None:
-                    resolved_paths[fidx_int] = matched
+    # Find available frames on disk (timestamp match FIRST, grid fallback last)
+    resolved_paths = _resolve_frame_paths(
+        camera_dir, session_config.frame_rate, head_bboxes_df
+    )
     available_frames = set(resolved_paths.keys())
     head_bboxes_df = head_bboxes_df[
         head_bboxes_df["frame_idx"].isin(available_frames)
@@ -355,9 +515,9 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
                         }
                     )
 
-                    # Store raw heatmap for synchrony analysis (float16 saves 2x size)
+                    # Store raw heatmap for synchrony analysis (quantized uint8+f16 on save)
                     key = f"f{meta['frame_idx']:06d}_t{meta['track_id']}"
-                    all_heatmaps.append(heatmap_2d.astype(np.float16))
+                    all_heatmaps.append(heatmap_2d.astype(np.float32, copy=False))
                     heatmap_keys.append(key)
 
             if (
@@ -371,17 +531,10 @@ def run_gazelle_inference(config: GazelleConfig) -> Dict[str, Any]:
     gaze_csv_path = camera_dir / config.output_csv
     gaze_df.to_csv(gaze_csv_path, index=False)
 
-    # Save raw heatmaps as compressed numpy archive (float16, backward-compatible float32 read)
+    # Save raw heatmaps as uint8 + float16 per-map scales (uncompressed NPZ)
     if all_heatmaps:
-        heatmap_array = np.stack(all_heatmaps).astype(
-            np.float16, copy=False
-        )  # [N, 64, 64]
         npz_path = camera_dir / config.output_npz
-        np.savez_compressed(
-            npz_path,
-            heatmaps=heatmap_array,
-            keys=np.array(heatmap_keys),
-        )
+        save_gaze_heatmaps(npz_path, all_heatmaps, heatmap_keys)
         npz_size_mb = npz_path.stat().st_size / (1024 * 1024)
     else:
         npz_size_mb = 0.0

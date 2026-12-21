@@ -639,10 +639,13 @@ def test_shared_depth_cache_cli_feeds_visibility_cli_and_gaze_metrics_once(
         frames_dir, cache_path, batch_size=2, max_width=240, predictor=fake_predict
     )
     assert cache_path.is_file()
-    assert calls == 3  # 5 frames with batch_size=2
+    assert (
+        calls == 2
+    )  # 3 strided keyframes (0, 2, 4) with default stride=2, batch_size=2
 
     # Check real orig_size preserved while stored maps are compact float16 (144x240)
     compact = load_depth_cache(cache_path, resize_to_orig=False)
+    assert set(compact.keys()) == {0, 1, 2, 3, 4}
     assert compact[0].shape == (144, 240)
     full = load_depth_cache(cache_path, resize_to_orig=True)
     assert full[0].shape == (480, 800)
