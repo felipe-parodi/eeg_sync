@@ -416,7 +416,18 @@ def _proximity_from_centroids(
     child_id: int,
 ) -> pd.DataFrame:
     """Compute torso proximity from precomputed centroids + torso lengths."""
+    empty_cols = [
+        "frame_idx",
+        "timestamp_s",
+        "torso_distance_px",
+        "parent_torso_px",
+        "child_torso_px",
+    ]
+    if parent_c.empty or child_c.empty:
+        return pd.DataFrame(columns=empty_cols)
     merged = parent_c.merge(child_c, on="frame_idx", suffixes=("_p", "_c"))
+    if merged.empty:
+        return pd.DataFrame(columns=empty_cols)
     merged["torso_distance_px"] = np.sqrt(
         (merged["cx_p"] - merged["cx_c"]) ** 2 + (merged["cy_p"] - merged["cy_c"]) ** 2
     )
