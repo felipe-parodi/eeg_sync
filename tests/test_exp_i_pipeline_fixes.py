@@ -310,9 +310,9 @@ def test_fuse_person_keypoints_rejects_oob_crop_bleed_joints() -> None:
     # Joint 9 (wrist) snaps onto adjacent person 200 px outside box (x=400 > 230).
     refined[9, 0] = 400.0
     refined[9, 1] = 200.0
-    # Joint 10 stays just inside margin (x=229 <= 230).
+    # Joint 10 stays just inside margin (x=229 <= 230) and within upper jump guard (69 <= 70 px).
     refined[10, 0] = 229.0
-    refined[10, 1] = 200.0
+    refined[10, 1] = 220.0
 
     fused, used = fuse_person_keypoints(
         student,

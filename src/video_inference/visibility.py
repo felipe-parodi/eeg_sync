@@ -190,10 +190,12 @@ def compute_frame_edge_weight(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute frame-edge multiplier ``w_edge`` and boolean ``out_of_frame`` mask.
 
-    - Coordinates outside ``[0, W) x [0, H)`` (or non-finite) get ``w_edge = 0.0``
-      and ``out_of_frame = True``.
-    - Coordinates inside the frame within ``border_px`` (default ``12 px``) of
-      any edge get a soft linear ramp ``0.5 .. 1.0``.
+    - Coordinates strictly outside ``[0, W] x [0, H]`` (or non-finite) get
+      ``w_edge = 0.0`` and ``out_of_frame = True``.
+    - Coordinates inside or on the exact clamped boundary ``[0, W] x [0, H]``
+      within ``border_px`` (default ``12 px``) of any edge get a symmetric
+      soft linear ramp ``0.5 .. 1.0`` (exact ``0.50`` at ``x == 0``, ``x == W``,
+      ``y == 0``, and ``y == H``).
     """
     pts = np.asarray(xy, dtype=np.float64)
     x = pts[..., 0]
@@ -205,7 +207,7 @@ def compute_frame_edge_weight(
     if img_w <= 0.0 or img_h <= 0.0:
         return np.where(non_finite, 0.0, 1.0), non_finite
 
-    oob = non_finite | (x < 0.0) | (x >= img_w) | (y < 0.0) | (y >= img_h)
+    oob = non_finite | (x < 0.0) | (x > img_w) | (y < 0.0) | (y > img_h)
     safe_x = np.where(oob, 0.0, x)
     safe_y = np.where(oob, 0.0, y)
     min_edge = np.minimum(
@@ -224,12 +226,17 @@ def compute_bbox_containment_weight(
     xy: np.ndarray,
     boxes_xyxy: np.ndarray,
 ) -> np.ndarray:
-    """Compute lower-body (``kp_11..16``) bbox containment multiplier ``w_box``.
+    """Compute bbox containment multiplier ``w_box`` for lower and upper body.
 
-    Upper-body keypoints (``kp_0..10``) always receive ``1.0``. Lower-body
-    joints decay linearly over ``out_box_px / max(bw, bh)`` in ``[0.02, 0.10]``
-    (``1.0 -> 0.15``) and drop to ``0.0`` when ``below_box_frac > 0.08`` or
-    ``out_frac > 0.15``. Never uses ``bh / bw`` aspect ratio.
+    - Lower-body joints (``kp_11..16``) decay linearly over
+      ``out_box_px / max(bw, bh)`` in ``[0.02, 0.10]`` (``1.0 -> 0.15``) and
+      drop to ``0.0`` when ``below_box_frac > 0.08``, ``below_box_px > 20.0``
+      (absolute pixel cap for tall standing boxes), or ``out_frac > 0.15``.
+    - Upper-body joints (``kp_0..10``) stay ``1.0`` up to ``out_frac <= 0.15``
+      (preserving reaching arms/hands), decay gently over ``[0.15, 0.40]``
+      (``1.0 -> 0.15``) to suppress partner bleed outside own bbox, and drop to
+      ``0.0`` when ``out_frac > 0.45``.
+    - Never uses ``bh / bw`` aspect ratio.
     """
     pts = np.asarray(xy, dtype=np.float64)
     boxes = np.asarray(boxes_xyxy, dtype=np.float64)
@@ -263,13 +270,20 @@ def compute_bbox_containment_weight(
     dy = np.maximum(0.0, np.maximum(y1 - y, y - y2))
     out_px = np.hypot(dx, dy)
     out_frac = out_px / box_scale
-    below_frac = np.maximum(0.0, y - y2) / safe_bh
+    below_px = np.maximum(0.0, y - y2)
+    below_frac = below_px / safe_bh
 
-    decay = 1.0 - 0.85 * np.clip((out_frac - 0.02) / (0.10 - 0.02), 0.0, 1.0)
-    lower_w = np.where((below_frac > 0.08) | (out_frac > 0.15), 0.0, decay)
+    lower_decay = 1.0 - 0.85 * np.clip((out_frac - 0.02) / (0.10 - 0.02), 0.0, 1.0)
+    lower_w = np.where(
+        (below_frac > 0.08) | (below_px > 20.0) | (out_frac > 0.15), 0.0, lower_decay
+    )
 
-    apply_mask = valid_box & valid_pt & _LOWER_BODY_MASK
-    return np.where(apply_mask, lower_w, 1.0)
+    upper_decay = 1.0 - 0.85 * np.clip((out_frac - 0.15) / (0.40 - 0.15), 0.0, 1.0)
+    upper_w = np.where(out_frac > 0.45, 0.0, upper_decay)
+
+    raw_w = np.where(_LOWER_BODY_MASK, lower_w, upper_w)
+    apply_mask = valid_box & valid_pt
+    return np.where(apply_mask, raw_w, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +296,7 @@ def _rolling_median_time(
     values: np.ndarray,
     half_window_s: float = 0.6,
 ) -> np.ndarray:
-    """Temporal median filter over ``±half_window_s``, ignoring NaNs."""
+    """Temporal median filter over ``±half_window_s``, ignoring NaNs and <= 0."""
     n = len(values)
     out = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
@@ -291,9 +305,32 @@ def _rolling_median_time(
     v_arr = np.asarray(values, dtype=np.float64)
     left = np.searchsorted(t_arr, t_arr - half_window_s, side="left")
     right = np.searchsorted(t_arr, t_arr + half_window_s, side="right")
+    widths = right - left
+    max_w = int(widths.max())
+    if max_w <= 0:
+        return out
+
+    valid_mask = np.isfinite(v_arr) & (v_arr > 0.0)
+    if max_w <= 128:
+        clean_v = np.where(valid_mask, v_arr, np.inf)
+        offsets = np.arange(max_w, dtype=np.int64)[None, :]
+        in_win = offsets < widths[:, None]
+        idx = np.minimum(left[:, None] + offsets, n - 1)
+        win = np.where(in_win, clean_v[idx], np.inf)
+        win_sorted = np.sort(win, axis=1)
+        cnt = np.sum(np.isfinite(win_sorted), axis=1)
+        has_v = cnt > 0
+        if np.any(has_v):
+            r_idx = np.flatnonzero(has_v)
+            c_v = cnt[r_idx]
+            lo = (c_v - 1) // 2
+            hi = c_v // 2
+            out[r_idx] = 0.5 * (win_sorted[r_idx, lo] + win_sorted[r_idx, hi])
+        return out
+
     for i in range(n):
         seg = v_arr[left[i] : right[i]]
-        valid = seg[np.isfinite(seg) & (seg > 0.0)]
+        valid = seg[valid_mask[left[i] : right[i]]]
         if valid.size > 0:
             out[i] = float(np.median(valid))
     return out
@@ -343,10 +380,20 @@ def compute_depth_weight(
             hs_valid = np.isfinite(hs_z) & (hs_z > 0.0) & (hs_c >= ref_conf_thr)
         else:
             hs_valid = np.isfinite(hs_z) & (hs_z > 0.0)
-        for i in range(n_rows):
-            vals = hs_z[i, hs_valid[i]]
-            if vals.size > 0:
-                z_ref_raw[i] = float(np.percentile(vals, 75))
+        # Vectorized exact 75th percentile (linear interpolation matching np.percentile)
+        hs_sorted = np.sort(np.where(hs_valid, hs_z, np.inf), axis=1)
+        cnt = np.sum(hs_valid, axis=1)
+        has_v = cnt > 0
+        if np.any(has_v):
+            r_idx = np.flatnonzero(has_v)
+            c_v = cnt[r_idx]
+            pos = 0.75 * (c_v - 1)
+            lo = np.floor(pos).astype(np.int64)
+            hi = np.ceil(pos).astype(np.int64)
+            frac = pos - lo
+            z_ref_raw[r_idx] = (1.0 - frac) * hs_sorted[r_idx, lo] + frac * hs_sorted[
+                r_idx, hi
+            ]
         if timestamps is not None and len(timestamps) == n_rows and n_rows > 1:
             z_ref = _rolling_median_time(
                 timestamps, z_ref_raw, half_window_s=temporal_half_window_s
@@ -541,6 +588,27 @@ def compute_mask_weight(
 # ---------------------------------------------------------------------------
 
 
+def _row_nanmedian_fast(mat: np.ndarray, min_valid: int = 1) -> np.ndarray:
+    """Row-wise median ignoring non-finite values with zero RuntimeWarnings."""
+    n = mat.shape[0]
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0 or mat.shape[1] == 0:
+        return out
+    fin = np.isfinite(mat)
+    cnt = np.sum(fin, axis=1)
+    ok = cnt >= int(min_valid)
+    if not np.any(ok):
+        return out
+    rows = np.flatnonzero(ok)
+    sorted_vals = np.sort(np.where(fin[rows], mat[rows], np.inf), axis=1)
+    c_v = cnt[rows]
+    lo = (c_v - 1) // 2
+    hi = c_v // 2
+    r_local = np.arange(len(rows), dtype=np.int64)
+    out[rows] = 0.5 * (sorted_vals[r_local, lo] + sorted_vals[r_local, hi])
+    return out
+
+
 def _rolling_median_5(values: np.ndarray, timestamps: np.ndarray) -> np.ndarray:
     """5-tap rolling median across contiguous frames (<= 1.5 s span), ignoring NaNs."""
     n = len(values)
@@ -561,8 +629,7 @@ def _rolling_median_5(values: np.ndarray, timestamps: np.ndarray) -> np.ndarray:
             if n > k:
                 ok = (t[k:] - t[:-k]) <= 1.5
                 win[:-k, col] = np.where(ok, v[k:], np.nan)
-    with np.errstate(all="ignore"):
-        med = np.nanmedian(win, axis=1)
+    med = _row_nanmedian_fast(win, min_valid=1)
     return np.where(np.isfinite(med), med, v)
 
 
@@ -620,11 +687,17 @@ def compute_orthogonal_upper_scale(
     mid_sho = 0.5 * (xy[:, 5, :] + xy[:, 6, :])
     mid_hip = 0.5 * (xy[:, 11, :] + xy[:, 12, :])
 
-    l_torso = np.where(
+    l_torso_mid = np.where(
         sho_ok & hip_ok,
         np.hypot(mid_sho[:, 0] - mid_hip[:, 0], mid_sho[:, 1] - mid_hip[:, 1]),
         np.nan,
     )
+    l_torso_l = _pair_dist(xy, conf, 5, 11, conf_min=0.30)
+    l_torso_r = _pair_dist(xy, conf, 6, 12, conf_min=0.30)
+    # Using min(left, right) torso side when both are valid prevents a single
+    # stolen shoulder or hip from inflating s_ortho and masking torso stretch.
+    both_sides = np.isfinite(l_torso_l) & np.isfinite(l_torso_r)
+    l_torso = np.where(both_sides, np.minimum(l_torso_l, l_torso_r), l_torso_mid)
     l_sho = np.where(
         sho_ok,
         np.hypot(xy[:, 5, 0] - xy[:, 6, 0], xy[:, 5, 1] - xy[:, 6, 1]),
@@ -675,7 +748,16 @@ def compute_orthogonal_upper_scale(
         if np.isfinite(l_sho_p85) and l_sho_p85 > 1.0
         else np.full(n, np.nan)
     )
-    r_ortho = np.fmax(r_torso, r_sho)
+    # Guard against a multi-frame stolen shoulder/hip inflating r_ortho when
+    # the orthogonal axis is healthy (not foreshortened).
+    both_r = np.isfinite(r_torso) & np.isfinite(r_sho)
+    sho_outlier = both_r & (r_torso >= 0.65) & (r_sho > 1.5 * r_torso)
+    torso_outlier = both_r & (r_sho >= 0.65) & (r_torso > 1.5 * r_sho)
+    r_ortho = np.where(
+        sho_outlier,
+        r_torso,
+        np.where(torso_outlier, r_sho, np.fmax(r_torso, r_sho)),
+    )
 
     # Fallback where neither torso nor shoulder is valid: ear width or bbox width (never bh).
     r_ear = (
@@ -685,8 +767,7 @@ def compute_orthogonal_upper_scale(
     )
     r_bw = bw / bw_med if np.isfinite(bw_med) and bw_med > 1.0 else np.full(n, np.nan)
     fallback_stack = np.stack([r_ear, r_bw], axis=1)
-    with np.errstate(all="ignore"):
-        r_fallback = np.nanmedian(fallback_stack, axis=1)
+    r_fallback = _row_nanmedian_fast(fallback_stack, min_valid=1)
     r_raw = np.where(np.isfinite(r_ortho), r_ortho, r_fallback)
     r_raw = np.where(np.isfinite(r_raw), r_raw, 1.0)
 
@@ -704,25 +785,40 @@ def compute_bilateral_bone_priors(
     is_child: bool = False,
 ) -> dict[str, float]:
     """Pillar 1: Bilateral per-track ``p85`` scale-normalized bone-length priors."""
-    bone_groups: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
+    bone_groups: dict[str, tuple[tuple[int, int], ...]] = {
+        "torso": ((5, 11), (6, 12)),
+        "shoulder": ((5, 6),),
+        "hip": ((11, 12),),
         "thigh": ((11, 13), (12, 14)),
         "shin": ((13, 15), (14, 16)),
         "uarm": ((5, 7), (6, 8)),
         "farm": ((7, 9), (8, 10)),
     }
     fallback_ratios = {
+        "torso": 1.00,
+        "shoulder": 0.85,
+        "hip": 0.65,
         "thigh": 0.75 if is_child else 0.85,
         "shin": 0.85 if is_child else 0.93,
         "uarm": 0.70,
         "farm": 0.55,
     }
+    floor_ratios = {
+        "torso": 0.85,
+        "shoulder": 0.85,
+        "hip": 0.65,
+        "thigh": 0.35,
+        "shin": 0.35,
+        "uarm": 0.35,
+        "farm": 0.35,
+    }
     n = len(xy)
     min_samples = min(15, max(5, n // 2)) if n >= 5 else 15
     priors: dict[str, float] = {}
     safe_s = np.maximum(s_ortho, 0.30)
-    floor_len = 0.35 * l_torso_p85
 
     for name, pairs in bone_groups.items():
+        floor_len = floor_ratios[name] * l_torso_p85
         pooled_hi: list[np.ndarray] = []
         pooled_mid: list[np.ndarray] = []
         for u, v in pairs:
@@ -814,9 +910,97 @@ def compute_kinematic_gate(
         dist = np.hypot(pv[:, 0] - pu[:, 0], pv[:, 1] - pu[:, 1])
         ref = np.maximum(priors[bname] * s_ortho, 4.0)
         ratio = np.where(valid, dist / ref, 0.0)
-        stretch_ratios[:, v] = ratio
+        stretch_ratios[:, v] = np.maximum(stretch_ratios[:, v], ratio)
         g_v = np.clip(1.0 - 0.90 * (ratio - 1.40) / (1.65 - 1.40), 0.10, 1.0)
-        g_stretch[:, v] = np.where(valid, g_v, 1.0)
+        g_stretch[:, v] = np.where(
+            valid, np.minimum(g_stretch[:, v], g_v), g_stretch[:, v]
+        )
+
+    # Torso (5, 11)/(6, 12), shoulder (5, 6), and hip (11, 12) stretch checks.
+    # Attributes blame to the lower-confidence or spatially outlying endpoint
+    # (or both when ambiguous), killing 95% box-height torso/shoulder stretches.
+    box_center = np.stack(
+        [0.5 * (boxes[:, 0] + boxes[:, 2]), 0.5 * (boxes[:, 1] + boxes[:, 3])], axis=1
+    )
+    box_center_ok = np.isfinite(box_center).all(axis=1)
+    core_kps: tuple[int, ...] = (0, 5, 6, 11, 12)
+    core_bone_specs: tuple[tuple[int, int, str], ...] = (
+        (5, 11, "torso"),
+        (6, 12, "torso"),
+        (5, 6, "shoulder"),
+        (11, 12, "hip"),
+    )
+    for u, v, bname in core_bone_specs:
+        pu, pv = xy[:, u, :], xy[:, v, :]
+        valid = (
+            (conf[:, u] >= 0.30)
+            & (conf[:, v] >= 0.30)
+            & np.isfinite(pu[:, 0])
+            & np.isfinite(pu[:, 1])
+            & np.isfinite(pv[:, 0])
+            & np.isfinite(pv[:, 1])
+        )
+        dist = np.hypot(pv[:, 0] - pu[:, 0], pv[:, 1] - pu[:, 1])
+        ref = np.maximum(priors[bname] * s_ortho, 4.0)
+        ratio = np.where(valid, dist / ref, 0.0)
+        bad = valid & (ratio > 1.40)
+        if not np.any(bad):
+            continue
+        g_v = np.clip(1.0 - 0.90 * (ratio - 1.40) / (1.65 - 1.40), 0.10, 1.0)
+
+        # Reference center from other confident core joints (fallback: box center).
+        others = [j for j in core_kps if j != u and j != v]
+        oth_x = np.stack(
+            [
+                np.where(
+                    (conf[:, j] >= 0.30) & np.isfinite(xy[:, j, 0]),
+                    xy[:, j, 0],
+                    np.nan,
+                )
+                for j in others
+            ],
+            axis=1,
+        )
+        oth_y = np.stack(
+            [
+                np.where(
+                    (conf[:, j] >= 0.30) & np.isfinite(xy[:, j, 1]),
+                    xy[:, j, 1],
+                    np.nan,
+                )
+                for j in others
+            ],
+            axis=1,
+        )
+        ref_cx = _row_nanmedian_fast(oth_x, min_valid=1)
+        ref_cy = _row_nanmedian_fast(oth_y, min_valid=1)
+        ref_cx = np.where(np.isfinite(ref_cx), ref_cx, box_center[:, 0])
+        ref_cy = np.where(np.isfinite(ref_cy), ref_cy, box_center[:, 1])
+        ref_ok = np.isfinite(ref_cx) & np.isfinite(ref_cy)
+
+        du = np.hypot(pu[:, 0] - ref_cx, pu[:, 1] - ref_cy)
+        dv = np.hypot(pv[:, 0] - ref_cx, pv[:, 1] - ref_cy)
+        u_low_conf = conf[:, u] + 0.15 < conf[:, v]
+        v_low_conf = conf[:, v] + 0.15 < conf[:, u]
+        tie_conf = (~u_low_conf) & (~v_low_conf)
+        u_far = tie_conf & ref_ok & (du > 1.35 * np.maximum(dv, 1.0))
+        v_far = tie_conf & ref_ok & (dv > 1.35 * np.maximum(du, 1.0))
+        ambig = tie_conf & (~u_far) & (~v_far)
+
+        blame_u = bad & (u_low_conf | u_far | ambig)
+        blame_v = bad & (v_low_conf | v_far | ambig)
+        g_stretch[:, u] = np.where(
+            blame_u, np.minimum(g_stretch[:, u], g_v), g_stretch[:, u]
+        )
+        g_stretch[:, v] = np.where(
+            blame_v, np.minimum(g_stretch[:, v], g_v), g_stretch[:, v]
+        )
+        stretch_ratios[:, u] = np.where(
+            blame_u, np.maximum(stretch_ratios[:, u], ratio), stretch_ratios[:, u]
+        )
+        stretch_ratios[:, v] = np.where(
+            blame_v, np.maximum(stretch_ratios[:, v], ratio), stretch_ratios[:, v]
+        )
 
     g_reach = np.ones((n, 17), dtype=np.float64)
     reach_specs: tuple[tuple[int, int, float, float], ...] = (
@@ -841,26 +1025,7 @@ def compute_kinematic_gate(
         viol = valid & (dist > lim)
         g_reach[:, v] = np.where(viol, np.minimum(g_reach[:, v], 0.05), g_reach[:, v])
 
-    # Pillar 3: Directed kinematic hierarchy (root -> leaf, soft attenuation)
-    g_hier = np.ones((n, 17), dtype=np.float64)
-    c_eff = np.clip(conf * g_stretch * g_reach, 0.0, 1.0)
-    hier_edges: tuple[tuple[int, int, float], ...] = (
-        (5, 7, 0.50),
-        (6, 8, 0.50),
-        (7, 9, 0.40),
-        (8, 10, 0.40),
-        (11, 13, 0.45),
-        (12, 14, 0.45),
-        (13, 15, 0.35),
-        (14, 16, 0.35),
-    )
-    for par, child, alpha_v in hier_edges:
-        ramp = np.clip((c_eff[:, par] - 0.15) / 0.30, 0.0, 1.0)
-        g_edge = alpha_v + (1.0 - alpha_v) * ramp
-        g_hier[:, child] = g_edge
-        c_eff[:, child] = np.clip(c_eff[:, child] * g_edge, 0.0, 1.0)
-
-    # Torso anchor for Pillars 4 & 5
+    # Torso & upper-body anchors for Pillars 4 & 5
     hip_valid = (
         (conf[:, 11] >= 0.30)
         & (conf[:, 12] >= 0.30)
@@ -875,9 +1040,6 @@ def compute_kinematic_gate(
     )
     mid_hip = 0.5 * (xy[:, 11, :] + xy[:, 12, :])
     mid_sho = 0.5 * (xy[:, 5, :] + xy[:, 6, :])
-    box_center = np.stack(
-        [0.5 * (boxes[:, 0] + boxes[:, 2]), 0.5 * (boxes[:, 1] + boxes[:, 3])], axis=1
-    )
     anchor = np.where(
         hip_valid[:, None],
         mid_hip,
@@ -886,18 +1048,44 @@ def compute_kinematic_gate(
     anchor_ok = np.isfinite(anchor).all(axis=1)
     rel_xy = xy - anchor[:, None, :]
 
-    # Pillar 4: Torso-relative velocity gate + L-R swap / duplicate / partner steal
+    # Head/shoulder/hip-specific torso anchors (avoiding self-anchor contamination)
+    anchor_upper = np.where(
+        sho_valid[:, None],
+        mid_sho,
+        np.where(hip_valid[:, None], mid_hip, box_center),
+    )
+    anchor_upper_ok = np.isfinite(anchor_upper).all(axis=1)
+    rel_box_xy = xy - box_center[:, None, :]
+
+    # Head-to-mid-shoulder stretch indicator used by g_steal for head kp_0..4
+    head_stretch = np.zeros((n, 5), dtype=np.float64)
+    head_ref_len = np.maximum(0.85 * l_torso_p85 * s_ortho, 4.0)
+    for k in range(5):
+        ok_h = sho_valid & np.isfinite(xy[:, k, :]).all(axis=1)
+        dh = np.hypot(xy[:, k, 0] - mid_sho[:, 0], xy[:, k, 1] - mid_sho[:, 1])
+        head_stretch[:, k] = np.where(ok_h, dh / head_ref_len, 0.0)
+
+    # Pillar 4: Torso/box-relative velocity gate (all 17 joints) + L-R swap / dup + partner steal
     g_vel = np.ones((n, 17), dtype=np.float64)
     g_lr = np.ones((n, 17), dtype=np.float64)
     g_steal = np.ones((n, 17), dtype=np.float64)
 
     joint_bone_len: dict[int, float] = {
+        0: 0.75 * l_torso_p85,
+        1: 0.75 * l_torso_p85,
+        2: 0.75 * l_torso_p85,
+        3: 0.75 * l_torso_p85,
+        4: 0.75 * l_torso_p85,
+        5: 0.80 * l_torso_p85,
+        6: 0.80 * l_torso_p85,
         7: priors["uarm"],
         8: priors["uarm"],
         # Wrists swing over full arm reach (uarm + farm); using toddler forearm
         # alone (~15-20 px) clipped genuine page-turning/reaching wrist motion.
         9: priors["uarm"] + priors["farm"],
         10: priors["uarm"] + priors["farm"],
+        11: 0.80 * l_torso_p85,
+        12: 0.80 * l_torso_p85,
         13: priors["thigh"],
         14: priors["thigh"],
         15: priors["shin"],
@@ -908,6 +1096,55 @@ def compute_kinematic_gate(
     pos_dt = dt_all[dt_all > 1e-6]
     med_dt = float(np.median(pos_dt)) if pos_dt.size > 0 else 0.2
     dt_scale_med = float(np.sqrt(max(med_dt, 0.05) / 0.2))
+
+    def _vel_spike_mask(
+        rk: np.ndarray,
+        valid_k: np.ndarray,
+        denom: np.ndarray,
+        scale_prev: np.ndarray,
+        scale_next: np.ndarray,
+    ) -> np.ndarray:
+        nb_x = np.full((n, 4), np.nan, dtype=np.float64)
+        nb_y = np.full((n, 4), np.nan, dtype=np.float64)
+        for col, off in enumerate((-2, -1, 1, 2)):
+            if off < 0:
+                s = -off
+                if n > s:
+                    ok = valid_k[:-s] & ((timestamps[s:] - timestamps[:-s]) <= 1.0)
+                    nb_x[s:, col] = np.where(ok, rk[:-s, 0], np.nan)
+                    nb_y[s:, col] = np.where(ok, rk[:-s, 1], np.nan)
+            else:
+                s = off
+                if n > s:
+                    ok = valid_k[s:] & ((timestamps[s:] - timestamps[:-s]) <= 1.0)
+                    nb_x[:-s, col] = np.where(ok, rk[s:, 0], np.nan)
+                    nb_y[:-s, col] = np.where(ok, rk[s:, 1], np.nan)
+        nb_cnt = np.sum(np.isfinite(nb_x), axis=1)
+        med_x = _row_nanmedian_fast(nb_x, min_valid=2)
+        med_y = _row_nanmedian_fast(nb_y, min_valid=2)
+        ok_med = valid_k & (nb_cnt >= 2)
+        dev_med = np.where(
+            ok_med,
+            np.hypot(
+                np.where(ok_med, rk[:, 0] - med_x, 0.0),
+                np.where(ok_med, rk[:, 1] - med_y, 0.0),
+            )
+            / (denom * dt_scale_med),
+            0.0,
+        )
+
+        d_prev = np.full(n, np.nan, dtype=np.float64)
+        d_next = np.full(n, np.nan, dtype=np.float64)
+        ok_prev = valid_k[1:] & valid_k[:-1] & (dt_all > 0.0) & (dt_all <= 1.0)
+        step_d = np.hypot(
+            np.where(ok_prev, rk[1:, 0] - rk[:-1, 0], 0.0),
+            np.where(ok_prev, rk[1:, 1] - rk[:-1, 1], 0.0),
+        )
+        d_prev[1:] = np.where(ok_prev, step_d / (denom[1:] * scale_prev[1:]), np.nan)
+        d_next[:-1] = np.where(ok_prev, step_d / (denom[:-1] * scale_next[:-1]), np.nan)
+        both_steps = np.isfinite(d_prev) & np.isfinite(d_next)
+        step_min = np.where(both_steps, np.minimum(d_prev, d_next), 0.0)
+        return (dev_med > 0.75) | (step_min > 0.75)
 
     if n >= 3:
         dt_prev = np.empty(n, dtype=np.float64)
@@ -923,58 +1160,89 @@ def compute_kinematic_gate(
             np.maximum(np.where(np.isfinite(dt_next), dt_next, 0.2), 0.05) / 0.2
         )
 
+        # Determine frames where box_center itself is temporally smooth (zero
+        # box glitch or abrupt standing->seated box shrink), so rel_box_xy can
+        # catch simultaneous multi-joint torso/head spikes cleanly.
+        bc_nb_x = np.full((n, 4), np.nan, dtype=np.float64)
+        bc_nb_y = np.full((n, 4), np.nan, dtype=np.float64)
+        for col, off in enumerate((-2, -1, 1, 2)):
+            if off < 0:
+                s = -off
+                if n > s:
+                    ok = box_center_ok[:-s] & (
+                        (timestamps[s:] - timestamps[:-s]) <= 1.0
+                    )
+                    bc_nb_x[s:, col] = np.where(ok, box_center[:-s, 0], np.nan)
+                    bc_nb_y[s:, col] = np.where(ok, box_center[:-s, 1], np.nan)
+            else:
+                s = off
+                if n > s:
+                    ok = box_center_ok[s:] & ((timestamps[s:] - timestamps[:-s]) <= 1.0)
+                    bc_nb_x[:-s, col] = np.where(ok, box_center[s:, 0], np.nan)
+                    bc_nb_y[:-s, col] = np.where(ok, box_center[s:, 1], np.nan)
+        bc_med_x = _row_nanmedian_fast(bc_nb_x, min_valid=2)
+        bc_med_y = _row_nanmedian_fast(bc_nb_y, min_valid=2)
+        bc_ok_med = box_center_ok & np.isfinite(bc_med_x) & np.isfinite(bc_med_y)
+        bc_dev = np.where(
+            bc_ok_med,
+            np.hypot(
+                np.where(bc_ok_med, box_center[:, 0] - bc_med_x, 0.0),
+                np.where(bc_ok_med, box_center[:, 1] - bc_med_y, 0.0),
+            ),
+            0.0,
+        )
+        box_calm = box_center_ok & (
+            bc_dev <= 0.25 * np.maximum(l_torso_p85 * s_ortho, 4.0) * dt_scale_med
+        )
+
         for k, b_len in joint_bone_len.items():
-            rk = rel_xy[:, k, :]
-            valid_k = anchor_ok & np.isfinite(rk).all(axis=1)
             denom = np.maximum(b_len * s_ortho, 4.0)
+            if k in (0, 1, 2, 3, 4, 11, 12):
+                # Anchor head and hips on upper-body mid_sho (immune to hip spikes)
+                rk_primary = xy[:, k, :] - anchor_upper
+                valid_primary = anchor_upper_ok & np.isfinite(rk_primary).all(axis=1)
+                bad_vel = _vel_spike_mask(
+                    rk_primary, valid_primary, denom, scale_prev, scale_next
+                )
+                # Also check against calm box_center (catches simultaneous multi-joint spikes)
+                if np.any(box_calm):
+                    rk_box = rel_box_xy[:, k, :]
+                    valid_box_k = box_calm & np.isfinite(rk_box).all(axis=1)
+                    bad_vel = bad_vel | _vel_spike_mask(
+                        rk_box, valid_box_k, denom, scale_prev, scale_next
+                    )
+            elif k in (5, 6):
+                # Anchor shoulders on lower torso mid_hip (immune to shoulder spikes)
+                rk_primary = rel_xy[:, k, :]
+                valid_primary = anchor_ok & np.isfinite(rk_primary).all(axis=1)
+                bad_vel = _vel_spike_mask(
+                    rk_primary, valid_primary, denom, scale_prev, scale_next
+                )
+                if np.any(box_calm):
+                    rk_box = rel_box_xy[:, k, :]
+                    valid_box_k = box_calm & np.isfinite(rk_box).all(axis=1)
+                    bad_vel = bad_vel | _vel_spike_mask(
+                        rk_box, valid_box_k, denom, scale_prev, scale_next
+                    )
+            else:
+                rk = rel_xy[:, k, :]
+                valid_k = anchor_ok & np.isfinite(rk).all(axis=1)
+                bad_vel = _vel_spike_mask(rk, valid_k, denom, scale_prev, scale_next)
 
-            # 4-neighbor local median deviation: {t-2, t-1, t+1, t+2} within 1.0 s
-            nb_x = np.full((n, 4), np.nan, dtype=np.float64)
-            nb_y = np.full((n, 4), np.nan, dtype=np.float64)
-            for col, off in enumerate((-2, -1, 1, 2)):
-                if off < 0:
-                    s = -off
-                    if n > s:
-                        ok = valid_k[:-s] & ((timestamps[s:] - timestamps[:-s]) <= 1.0)
-                        nb_x[s:, col] = np.where(ok, rk[:-s, 0], np.nan)
-                        nb_y[s:, col] = np.where(ok, rk[:-s, 1], np.nan)
-                else:
-                    s = off
-                    if n > s:
-                        ok = valid_k[s:] & ((timestamps[s:] - timestamps[:-s]) <= 1.0)
-                        nb_x[:-s, col] = np.where(ok, rk[s:, 0], np.nan)
-                        nb_y[:-s, col] = np.where(ok, rk[s:, 1], np.nan)
-            nb_cnt = np.sum(np.isfinite(nb_x), axis=1)
-            with np.errstate(all="ignore"):
-                med_x = np.nanmedian(nb_x, axis=1)
-                med_y = np.nanmedian(nb_y, axis=1)
-            dev_med = np.where(
-                valid_k & (nb_cnt >= 2),
-                np.hypot(rk[:, 0] - med_x, rk[:, 1] - med_y) / (denom * dt_scale_med),
-                0.0,
-            )
-
-            # step_min using t-1 and t+1 when both are within 1.0 s
-            d_prev = np.full(n, np.nan, dtype=np.float64)
-            d_next = np.full(n, np.nan, dtype=np.float64)
-            ok_prev = valid_k[1:] & valid_k[:-1] & (dt_all > 0.0) & (dt_all <= 1.0)
-            step_d = np.hypot(rk[1:, 0] - rk[:-1, 0], rk[1:, 1] - rk[:-1, 1])
-            d_prev[1:] = np.where(
-                ok_prev, step_d / (denom[1:] * scale_prev[1:]), np.nan
-            )
-            d_next[:-1] = np.where(
-                ok_prev, step_d / (denom[:-1] * scale_next[:-1]), np.nan
-            )
-            both_steps = np.isfinite(d_prev) & np.isfinite(d_next)
-            step_min = np.where(both_steps, np.minimum(d_prev, d_next), 0.0)
-
-            bad_vel = (dev_med > 0.75) | (step_min > 0.75)
             g_vel[:, k] = np.where(bad_vel, 0.10, 1.0)
 
-    # L-R explicit swap & contralateral duplicate snap (knees 13/14, ankles 15/16)
+    # L-R explicit swap & contralateral duplicate snap (shoulders, elbows, wrists, hips, knees, ankles)
     if n >= 2:
         cont = (dt_all > 0.0) & (dt_all <= 0.6)
-        for l_idx, r_idx, bname in ((13, 14, "thigh"), (15, 16, "shin")):
+        lr_specs: tuple[tuple[int, int, str], ...] = (
+            (5, 6, "shoulder"),
+            (7, 8, "uarm"),
+            (9, 10, "farm"),
+            (11, 12, "hip"),
+            (13, 14, "thigh"),
+            (15, 16, "shin"),
+        )
+        for l_idx, r_idx, bname in lr_specs:
             lb = np.maximum(priors[bname] * s_ortho[1:], 4.0)
             p_l0, p_l1 = xy[:-1, l_idx, :], xy[1:, l_idx, :]
             p_r0, p_r1 = xy[:-1, r_idx, :], xy[1:, r_idx, :]
@@ -1036,7 +1304,7 @@ def compute_kinematic_gate(
                 dup_r, np.minimum(g_lr[1:, r_idx], 0.15), g_lr[1:, r_idx]
             )
 
-    # Mask-free partner-limb steal check (when partner track is aligned)
+    # Mask-free partner-limb & head steal check across all 17 joints
     if partner_xy is not None and partner_conf is not None:
         p_torso = (
             np.asarray(partner_torso_px, dtype=np.float64)
@@ -1046,34 +1314,68 @@ def compute_kinematic_gate(
         steal_rad = np.maximum(
             12.0, 0.25 * np.where(np.isfinite(p_torso), p_torso, l_torso_p85)
         )
+        partner_head_xy = partner_xy[:, 0:7, :]
+        partner_head_ok = (partner_conf[:, 0:7] >= 0.50) & np.isfinite(
+            partner_head_xy
+        ).all(axis=2)
+        partner_up_xy = partner_xy[:, 0:13, :]
+        partner_up_ok = (partner_conf[:, 0:13] >= 0.50) & np.isfinite(
+            partner_up_xy
+        ).all(axis=2)
         partner_lb_xy = partner_xy[:, 13:17, :]
         partner_lb_ok = (partner_conf[:, 13:17] >= 0.50) & np.isfinite(
             partner_lb_xy
         ).all(axis=2)
-        for k in (13, 14, 15, 16):
+
+        for k in range(17):
             pk = xy[:, k, :]
             b_len = joint_bone_len[k]
             step_norm = np.zeros(n, dtype=np.float64)
             if n >= 2:
-                dr = rel_xy[1:, k, :] - rel_xy[:-1, k, :]
+                if k in (0, 1, 2, 3, 4, 11, 12):
+                    rk_s = xy[:, k, :] - anchor_upper
+                    anc_ok_s = anchor_upper_ok
+                else:
+                    rk_s = rel_xy[:, k, :]
+                    anc_ok_s = anchor_ok
+                dr = rk_s[1:] - rk_s[:-1]
                 ok_s = (
-                    anchor_ok[1:]
-                    & anchor_ok[:-1]
+                    anc_ok_s[1:]
+                    & anc_ok_s[:-1]
                     & np.isfinite(dr).all(axis=1)
                     & (dt_all <= 1.0)
                 )
+                step_d = np.hypot(
+                    np.where(ok_s, dr[:, 0], 0.0),
+                    np.where(ok_s, dr[:, 1], 0.0),
+                )
                 step_norm[1:] = np.where(
                     ok_s,
-                    np.hypot(dr[:, 0], dr[:, 1]) / np.maximum(b_len * s_ortho[1:], 4.0),
+                    step_d / np.maximum(b_len * s_ortho[1:], 4.0),
                     0.0,
                 )
+                # Catch steals occurring on frame 0 via forward step to frame 1
+                if ok_s[0]:
+                    step_norm[0] = float(
+                        step_d[0] / max(b_len * float(s_ortho[0]), 4.0)
+                    )
+            if k < 5:
+                p_pool_xy, p_pool_ok = partner_head_xy, partner_head_ok
+                k_stretch = head_stretch[:, k]
+            elif k < 13:
+                p_pool_xy, p_pool_ok = partner_up_xy, partner_up_ok
+                k_stretch = stretch_ratios[:, k]
+            else:
+                p_pool_xy, p_pool_ok = partner_lb_xy, partner_lb_ok
+                k_stretch = stretch_ratios[:, k]
+
             d_to_partner = np.hypot(
-                partner_lb_xy[:, :, 0] - pk[:, None, 0],
-                partner_lb_xy[:, :, 1] - pk[:, None, 1],
+                p_pool_xy[:, :, 0] - pk[:, None, 0],
+                p_pool_xy[:, :, 1] - pk[:, None, 1],
             )
-            d_to_partner = np.where(partner_lb_ok, d_to_partner, np.inf)
+            d_to_partner = np.where(p_pool_ok, d_to_partner, np.inf)
             near_partner = np.min(d_to_partner, axis=1) < steal_rad
-            stolen = near_partner & ((step_norm > 0.45) | (stretch_ratios[:, k] > 1.35))
+            stolen = near_partner & ((step_norm > 0.45) | (k_stretch > 1.35))
             g_steal[:, k] = np.where(stolen, 0.10, 1.0)
 
     # Pillar 5: Spatial-prior hallucination ("jitter ball") detector on kp_13..16
@@ -1180,6 +1482,29 @@ def compute_kinematic_gate(
             jball = osc_hard | (compact & (osc_soft | near_bot))
             soft_att = np.where((conf[:, k] >= 0.75) & (a_rel <= 0.45), 0.45, 0.20)
             g_jball[:, k] = np.where(jball, soft_att, 1.0)
+
+    # Pillar 3: Directed kinematic hierarchy (root -> leaf, soft attenuation).
+    # Executed AFTER Pillars 4 & 5 so velocity/L-R/steal/jball kills on proximal
+    # joints (e.g. knees, elbows) properly attenuate orphan distal joints.
+    g_hier = np.ones((n, 17), dtype=np.float64)
+    c_eff = np.clip(
+        conf * g_stretch * g_reach * g_vel * g_lr * g_steal * g_jball, 0.0, 1.0
+    )
+    hier_edges: tuple[tuple[int, int, float], ...] = (
+        (5, 7, 0.50),
+        (6, 8, 0.50),
+        (7, 9, 0.40),
+        (8, 10, 0.40),
+        (11, 13, 0.45),
+        (12, 14, 0.45),
+        (13, 15, 0.35),
+        (14, 16, 0.35),
+    )
+    for par, child, alpha_v in hier_edges:
+        ramp = np.clip((c_eff[:, par] - 0.15) / 0.30, 0.0, 1.0)
+        g_edge = alpha_v + (1.0 - alpha_v) * ramp
+        g_hier[:, child] = g_edge
+        c_eff[:, child] = np.clip(c_eff[:, child] * g_edge, 0.0, 1.0)
 
     g_kin = g_stretch * g_reach * g_hier * g_vel * g_lr * g_steal * g_jball
     g_kin = np.clip(np.where(np.isfinite(g_kin), g_kin, 1.0), 0.0, 1.0)
@@ -1415,22 +1740,20 @@ def score_pose_visibility(
     depth_idx = _index_keyed_cues(depth_dict) if depth_dict is not None else {}
     mask_idx = _index_keyed_cues(mask_dict) if mask_dict is not None else {}
 
-    # Build bbox lookup from tracks_df
-    box_lookup: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    # Prepare vectorized tracks bbox arrays
+    tr_f_arr: np.ndarray | None = None
+    tr_t_arr: np.ndarray | None = None
+    tr_box_arr: np.ndarray | None = None
     if tracks_df is not None and not tracks_df.empty:
         req = {"frame_idx", "track_id", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}
         if req <= set(tracks_df.columns):
-            for r in tracks_df[
-                ["frame_idx", "track_id", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]
-            ].itertuples(index=False):
-                box_lookup[(int(r[0]), int(r[1]))] = (
-                    float(r[2]),
-                    float(r[3]),
-                    float(r[4]),
-                    float(r[5]),
-                )
+            tr_f_arr = tracks_df["frame_idx"].to_numpy(dtype=np.int64)
+            tr_t_arr = tracks_df["track_id"].to_numpy(dtype=np.int64)
+            tr_box_arr = tracks_df[
+                ["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]
+            ].to_numpy(dtype=np.float64)
 
-    # Pack pose rows into per-track time-ordered (T, 17, ...) arrays
+    # Pack pose rows into per-track time-ordered (T, 17, ...) arrays (vectorized)
     n_rows = len(out)
     vis_scores_out = clean_in_conf.copy()
     oob_out = np.zeros(n_rows, dtype=bool)
@@ -1442,62 +1765,80 @@ def score_pose_visibility(
         else frame_arr.astype(np.float64) * 0.2
     )
     track_arr = out["track_id"].to_numpy(dtype=np.int64)
-    label_arr = (
-        out["track_label"].astype(str).to_numpy()
+    is_child_label = (
+        (out["track_label"].astype(str).str.lower() == "child").to_numpy(dtype=bool)
         if "track_label" in out.columns
-        else np.full(n_rows, "", dtype=object)
+        else np.zeros(n_rows, dtype=bool)
     )
-    kp_arr = out["keypoint_name"].map(_KP_NAME_TO_IDX).to_numpy()
+    kp_mapped = out["keypoint_name"].map(_KP_NAME_TO_IDX).to_numpy()
+    kp_arr = np.where(pd.isna(kp_mapped), -1, kp_mapped).astype(np.int64)
     x_arr = out["x_m"].to_numpy(dtype=np.float64)
     y_arr = out["y_m"].to_numpy(dtype=np.float64)
+
+    def _map_frames_to_rows(
+        query_frames: np.ndarray,
+        uniq_f_sorted: np.ndarray,
+        rank_of_uniq: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(hit_mask, target_rows)`` for ``query_frames`` via searchsorted."""
+        n_q = len(query_frames)
+        if n_q == 0 or len(uniq_f_sorted) == 0:
+            return np.zeros(n_q, dtype=bool), np.zeros(n_q, dtype=np.int64)
+        pos = np.searchsorted(uniq_f_sorted, query_frames)
+        pos_safe = np.minimum(pos, len(uniq_f_sorted) - 1)
+        hit = (pos < len(uniq_f_sorted)) & (uniq_f_sorted[pos_safe] == query_frames)
+        rows = np.where(hit, rank_of_uniq[pos_safe], -1)
+        return hit, rows
 
     # First pass: collect per-track structured tensors
     track_data: dict[int, dict[str, Any]] = {}
     unique_tracks = np.unique(track_arr)
     for tid_val in unique_tracks:
         tid = int(tid_val)
-        t_mask = track_arr == tid
-        t_pos = np.flatnonzero(t_mask)
+        t_pos = np.flatnonzero(track_arr == tid)
         f_sub = frame_arr[t_pos]
         ts_sub = ts_arr[t_pos]
         k_sub = kp_arr[t_pos]
 
-        # Unique frames ordered by (timestamp_s, frame_idx)
-        frame_first_ts: dict[int, float] = {}
-        for f_v, ts_v in zip(f_sub, ts_sub):
-            fi = int(f_v)
-            if fi not in frame_first_ts:
-                frame_first_ts[fi] = float(ts_v)
-        ordered_frames = sorted(
-            frame_first_ts.keys(), key=lambda f: (frame_first_ts[f], f)
+        # Unique frames ordered by (first_timestamp_s, frame_idx)
+        uniq_f_sorted, first_pos, inv_f = np.unique(
+            f_sub, return_index=True, return_inverse=True
         )
-        f_to_row = {f: i for i, f in enumerate(ordered_frames)}
-        n_t = len(ordered_frames)
+        first_ts = ts_sub[first_pos]
+        frame_order = np.lexsort((uniq_f_sorted, first_ts))
+        ordered_frames_arr = uniq_f_sorted[frame_order]
+        timestamps = first_ts[frame_order].astype(np.float64, copy=False)
+        n_t = len(ordered_frames_arr)
 
-        timestamps = np.array(
-            [frame_first_ts[f] for f in ordered_frames], dtype=np.float64
-        )
+        rank_of_uniq = np.empty(n_t, dtype=np.int64)
+        rank_of_uniq[frame_order] = np.arange(n_t, dtype=np.int64)
+        row_for_sub = rank_of_uniq[inv_f]
+
         xy = np.full((n_t, 17, 2), np.nan, dtype=np.float64)
         c_yolo = np.zeros((n_t, 17), dtype=np.float64)
         row_map = np.full((n_t, 17), -1, dtype=np.int64)
         boxes = np.full((n_t, 4), np.nan, dtype=np.float64)
 
-        for pos_i, f_v, k_v in zip(t_pos, f_sub, k_sub):
-            if pd.isna(k_v):
-                continue
-            r_i = f_to_row[int(f_v)]
-            k_i = int(k_v)
-            xy[r_i, k_i, 0] = x_arr[pos_i]
-            xy[r_i, k_i, 1] = y_arr[pos_i]
-            c_yolo[r_i, k_i] = clean_in_conf[pos_i]
-            row_map[r_i, k_i] = int(pos_i)
+        valid_k = (k_sub >= 0) & (k_sub < 17)
+        if np.any(valid_k):
+            r_v = row_for_sub[valid_k]
+            k_v = k_sub[valid_k]
+            p_v = t_pos[valid_k]
+            xy[r_v, k_v, 0] = x_arr[p_v]
+            xy[r_v, k_v, 1] = y_arr[p_v]
+            c_yolo[r_v, k_v] = clean_in_conf[p_v]
+            row_map[r_v, k_v] = p_v
 
-        for r_i, f_v in enumerate(ordered_frames):
-            box = box_lookup.get((f_v, tid))
-            if box is not None:
-                boxes[r_i] = box
+        if tr_f_arr is not None and tr_t_arr is not None and tr_box_arr is not None:
+            tr_mask = tr_t_arr == tid
+            if np.any(tr_mask):
+                hit, dst_rows = _map_frames_to_rows(
+                    tr_f_arr[tr_mask], uniq_f_sorted, rank_of_uniq
+                )
+                if np.any(hit):
+                    boxes[dst_rows[hit]] = tr_box_arr[tr_mask][hit]
 
-        # Assemble per-track aligned cue arrays
+        # Assemble per-track aligned cue arrays (vectorized)
         vit_peak = np.full((n_t, 17), np.nan, dtype=np.float64)
         hess_curv = np.full((n_t, 17), np.nan, dtype=np.float64)
         mass_5x5 = np.full((n_t, 17), np.nan, dtype=np.float64)
@@ -1507,29 +1848,35 @@ def score_pose_visibility(
         d_yv = np.full((n_t, 17), np.nan, dtype=np.float64)
 
         if vit_dict is not None and vit_idx:
-            for r_i, f_v in enumerate(ordered_frames):
-                ci = vit_idx.get((f_v, tid))
-                if ci is None:
-                    continue
-                if "vit_peak" in vit_dict:
-                    vit_peak[r_i] = vit_dict["vit_peak"][ci]
-                if "hess_curv" in vit_dict:
-                    hess_curv[r_i] = vit_dict["hess_curv"][ci]
-                if "mass_5x5" in vit_dict:
-                    mass_5x5[r_i] = vit_dict["mass_5x5"][ci]
-                if "second_peak_ratio" in vit_dict:
-                    second_peak[r_i] = vit_dict["second_peak_ratio"][ci]
-                if "entropy_relu" in vit_dict:
-                    entropy_relu[r_i] = vit_dict["entropy_relu"][ci]
-                if "hm_border_dist" in vit_dict:
-                    hm_border[r_i] = vit_dict["hm_border_dist"][ci]
-                if "d_yv" in vit_dict:
-                    d_yv[r_i] = vit_dict["d_yv"][ci]
+            vf = np.asarray(vit_dict["frame_idx"], dtype=np.int64)
+            vt = np.asarray(vit_dict["track_id"], dtype=np.int64)
+            v_sel = np.flatnonzero(vt == tid)
+            if v_sel.size > 0:
+                hit, dst_rows = _map_frames_to_rows(
+                    vf[v_sel], uniq_f_sorted, rank_of_uniq
+                )
+                if np.any(hit):
+                    src_i = v_sel[hit]
+                    dst_i = dst_rows[hit]
+                    if "vit_peak" in vit_dict:
+                        vit_peak[dst_i] = vit_dict["vit_peak"][src_i]
+                    if "hess_curv" in vit_dict:
+                        hess_curv[dst_i] = vit_dict["hess_curv"][src_i]
+                    if "mass_5x5" in vit_dict:
+                        mass_5x5[dst_i] = vit_dict["mass_5x5"][src_i]
+                    if "second_peak_ratio" in vit_dict:
+                        second_peak[dst_i] = vit_dict["second_peak_ratio"][src_i]
+                    if "entropy_relu" in vit_dict:
+                        entropy_relu[dst_i] = vit_dict["entropy_relu"][src_i]
+                    if "hm_border_dist" in vit_dict:
+                        hm_border[dst_i] = vit_dict["hm_border_dist"][src_i]
+                    if "d_yv" in vit_dict:
+                        d_yv[dst_i] = vit_dict["d_yv"][src_i]
 
         rle_arr = np.full((n_t, 17, 2), np.nan, dtype=np.float64)
         has_rle = False
         if rle_lookup:
-            for r_i, f_v in enumerate(ordered_frames):
+            for r_i, f_v in enumerate(ordered_frames_arr.tolist()):
                 sig = rle_lookup.get((f_v, tid))
                 if sig is not None and sig.shape == (17, 2):
                     rle_arr[r_i] = sig
@@ -1540,17 +1887,25 @@ def score_pose_visibility(
         has_depth = False
         has_z_ref_pre = False
         if depth_dict is not None and depth_idx:
-            for r_i, f_v in enumerate(ordered_frames):
-                ci = depth_idx.get((f_v, tid))
-                if ci is None:
-                    continue
-                kp_depth[r_i] = depth_dict["kp_depth_m"][ci]
-                has_depth = True
-                if "z_ref_m" in depth_dict:
-                    z_ref_pre[r_i] = float(depth_dict["z_ref_m"][ci])
-                    has_z_ref_pre = True
+            df_f = np.asarray(depth_dict["frame_idx"], dtype=np.int64)
+            df_t = np.asarray(depth_dict["track_id"], dtype=np.int64)
+            d_sel = np.flatnonzero(df_t == tid)
+            if d_sel.size > 0:
+                hit, dst_rows = _map_frames_to_rows(
+                    df_f[d_sel], uniq_f_sorted, rank_of_uniq
+                )
+                if np.any(hit):
+                    src_i = d_sel[hit]
+                    dst_i = dst_rows[hit]
+                    kp_depth[dst_i] = depth_dict["kp_depth_m"][src_i]
+                    has_depth = True
+                    if "z_ref_m" in depth_dict:
+                        z_ref_pre[dst_i] = np.asarray(
+                            depth_dict["z_ref_m"][src_i], dtype=np.float64
+                        )
+                        has_z_ref_pre = True
         elif depth_pair_lookup:
-            for r_i, f_v in enumerate(ordered_frames):
+            for r_i, f_v in enumerate(ordered_frames_arr.tolist()):
                 z_vec = depth_pair_lookup.get((f_v, tid))
                 if z_vec is not None:
                     kp_depth[r_i] = z_vec
@@ -1560,15 +1915,21 @@ def score_pose_visibility(
         d_out_self = np.full((n_t, 17), np.nan, dtype=np.float64)
         has_mask = False
         if mask_dict is not None and mask_idx:
-            for r_i, f_v in enumerate(ordered_frames):
-                ci = mask_idx.get((f_v, tid))
-                if ci is None:
-                    continue
-                if "in_other_eroded" in mask_dict:
-                    in_other[r_i] = mask_dict["in_other_eroded"][ci]
-                if "d_out_self_dil3" in mask_dict:
-                    d_out_self[r_i] = mask_dict["d_out_self_dil3"][ci]
-                has_mask = True
+            mf = np.asarray(mask_dict["frame_idx"], dtype=np.int64)
+            mt = np.asarray(mask_dict["track_id"], dtype=np.int64)
+            m_sel = np.flatnonzero(mt == tid)
+            if m_sel.size > 0:
+                hit, dst_rows = _map_frames_to_rows(
+                    mf[m_sel], uniq_f_sorted, rank_of_uniq
+                )
+                if np.any(hit):
+                    src_i = m_sel[hit]
+                    dst_i = dst_rows[hit]
+                    if "in_other_eroded" in mask_dict:
+                        in_other[dst_i] = mask_dict["in_other_eroded"][src_i]
+                    if "d_out_self_dil3" in mask_dict:
+                        d_out_self[dst_i] = mask_dict["d_out_self_dil3"][src_i]
+                    has_mask = True
 
         # Tier-1 scale for disagreement / RLE normalization
         bw = boxes[:, 2] - boxes[:, 0]
@@ -1631,15 +1992,15 @@ def score_pose_visibility(
             1.0,
         )
 
-        labels_sub = label_arr[t_pos]
-        is_child = any(str(lbl).lower() == "child" for lbl in labels_sub) or (tid == 1)
+        is_child = bool(is_child_label[t_pos].any()) or (tid == 1)
 
         # Precompute torso length per frame for partner-steal check
         _, l_torso_p85 = compute_orthogonal_upper_scale(xy, c_pre, boxes, timestamps)
 
         track_data[tid] = {
-            "ordered_frames": ordered_frames,
-            "f_to_row": f_to_row,
+            "ordered_frames_arr": ordered_frames_arr,
+            "uniq_f_sorted": uniq_f_sorted,
+            "rank_of_uniq": rank_of_uniq,
             "timestamps": timestamps,
             "xy": xy,
             "boxes": boxes,
@@ -1654,7 +2015,7 @@ def score_pose_visibility(
     tids_all = list(track_data.keys())
     for tid in tids_all:
         td = track_data[tid]
-        n_t = len(td["ordered_frames"])
+        n_t = len(td["ordered_frames_arr"])
         partner_xy: np.ndarray | None = None
         partner_conf: np.ndarray | None = None
         partner_torso: np.ndarray | None = None
@@ -1662,17 +2023,16 @@ def score_pose_visibility(
         if other_tids:
             otid = other_tids[0]
             otd = track_data[otid]
-            p_xy = np.full((n_t, 17, 2), np.nan, dtype=np.float64)
-            p_cf = np.zeros((n_t, 17), dtype=np.float64)
-            o_map = otd["f_to_row"]
-            any_overlap = False
-            for r_i, f_v in enumerate(td["ordered_frames"]):
-                o_i = o_map.get(f_v)
-                if o_i is not None:
-                    p_xy[r_i] = otd["xy"][o_i]
-                    p_cf[r_i] = otd["c_pre"][o_i]
-                    any_overlap = True
-            if any_overlap:
+            hit, o_rows = _map_frames_to_rows(
+                td["ordered_frames_arr"],
+                otd["uniq_f_sorted"],
+                otd["rank_of_uniq"],
+            )
+            if np.any(hit):
+                p_xy = np.full((n_t, 17, 2), np.nan, dtype=np.float64)
+                p_cf = np.zeros((n_t, 17), dtype=np.float64)
+                p_xy[hit] = otd["xy"][o_rows[hit]]
+                p_cf[hit] = otd["c_pre"][o_rows[hit]]
                 partner_xy = p_xy
                 partner_conf = p_cf
                 partner_torso = np.full(n_t, otd["l_torso_p85"], dtype=np.float64)

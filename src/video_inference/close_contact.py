@@ -430,14 +430,16 @@ def run_bidirectional_sam2(
     device: str = "cuda:0",
     dtype: Any | None = None,
     mask_threshold: float = 0.0,
+    video_storage_device: str | None = None,
 ) -> Sam2WindowResult:
     """Run SAM 2.1 forward from ``seed_start_local`` and backward from ``seed_end_local``.
 
     Supports both dyadic ``obj_ids=(0, 1)`` and experimenter distractors
     ``obj_ids=(0, 1, 2, ...)`` inside ``extra_person_windows``, including
     asymmetric 3P->2P windows via ``obj_ids_end`` when a distractor exits
-    before ``seed_end_local``. Keeps frames in CPU RAM
-    (``video_storage_device="cpu"``) to stay VRAM-lean.
+    before ``seed_end_local``. Uses CUDA video storage/processing for compact
+    CUDA windows (<= 120 frames) and reuses a single SAM 2.1 inference session
+    via ``reset_tracking_data()`` when supported.
     """
     import torch
 
@@ -457,10 +459,35 @@ def run_bidirectional_sam2(
     use_dtype = (
         dtype if dtype is not None else (torch.float32 if on_cpu else torch.bfloat16)
     )
+    if video_storage_device is not None:
+        storage_dev = str(video_storage_device)
+    else:
+        storage_dev = device if (not on_cpu and n_frames <= 120) else "cpu"
+    proc_dev = storage_dev
+
     # Initialize absent-object channels (e.g. exited distractor on backward pass)
     # to a negative logit so they stay background in mask fusion.
     fwd_logits = np.full((n_frames, n_obj, img_h, img_w), -10.0, dtype=np.float32)
     bwd_logits = np.full((n_frames, n_obj, img_h, img_w), -10.0, dtype=np.float32)
+
+    video_list = list(imgs_rgb)
+    shared_sess: Any = None
+
+    def _acquire_session(reuse: bool) -> Any:
+        nonlocal shared_sess
+        if reuse and shared_sess is not None:
+            reset_fn = getattr(shared_sess, "reset_tracking_data", None)
+            if callable(reset_fn):
+                reset_fn()
+                return shared_sess
+        shared_sess = sam_proc.init_video_session(
+            video=video_list,
+            inference_device=device,
+            processing_device=proc_dev,
+            video_storage_device=storage_dev,
+            dtype=use_dtype,
+        )
+        return shared_sess
 
     def _run_one_pass(
         seed_idx: int,
@@ -468,15 +495,11 @@ def run_bidirectional_sam2(
         pass_obj_ids: Sequence[int],
         primary_reverse: bool,
         target: np.ndarray,
+        *,
+        reuse_session: bool,
     ) -> float:
         t0 = time.perf_counter()
-        sess = sam_proc.init_video_session(
-            video=list(imgs_rgb),
-            inference_device=device,
-            processing_device="cpu",
-            video_storage_device="cpu",
-            dtype=use_dtype,
-        )
+        sess = _acquire_session(reuse=reuse_session)
         boxes, pts, lbls = prompt
         # Pass a fresh list copy: transformers' Sam2VideoModel mutates/clears
         # the caller's obj_ids list in-place during propagation.
@@ -489,7 +512,7 @@ def run_bidirectional_sam2(
             input_labels=lbls,
         )
         slot_indices = [id_to_slot[int(oid)] for oid in pass_obj_ids]
-        with torch.no_grad():
+        with torch.inference_mode():
             _ = sam_model(inference_session=sess, frame_idx=seed_idx)
             for out in sam_model.propagate_in_video_iterator(
                 inference_session=sess,
@@ -520,13 +543,25 @@ def run_bidirectional_sam2(
                     arr_lg = lg[:, 0].float().cpu().numpy()
                     for src_i, dst_slot in enumerate(slot_indices):
                         target[out.frame_idx, dst_slot] = arr_lg[src_i]
-        del sess
-        if not on_cpu and torch.cuda.is_available():
-            torch.cuda.empty_cache()
         return time.perf_counter() - t0
 
-    t_fwd = _run_one_pass(seed_start_local, prompt_start, start_ids, False, fwd_logits)
-    t_bwd = _run_one_pass(seed_end_local, prompt_end, end_ids, True, bwd_logits)
+    t_fwd = _run_one_pass(
+        seed_start_local,
+        prompt_start,
+        start_ids,
+        False,
+        fwd_logits,
+        reuse_session=False,
+    )
+    t_bwd = _run_one_pass(
+        seed_end_local,
+        prompt_end,
+        end_ids,
+        True,
+        bwd_logits,
+        reuse_session=True,
+    )
+    del shared_sess
 
     masks_excl, fused = fuse_bidirectional_masks(
         fwd_logits, bwd_logits, threshold=mask_threshold
@@ -719,9 +754,18 @@ def run_mask_gated_vitpose(
                 m_other = np.any(masks_excl[t, other_indices], axis=0)
             else:
                 m_other = np.zeros(masks_excl.shape[2:], dtype=bool)
-            img_dim = apply_crop_partner_dimming(img, m_other, alpha=crop_dim_alpha)
+            # Crop-only partner dimming: warp to 192x256 first so float32
+            # erosion/blending runs on ~49k crop pixels instead of the full frame.
+            crop_rgb = crop_people(img, box[None, :])[0]
+            if m_other.any() and crop_dim_alpha > 0.0:
+                crop_mask = (
+                    warp_mask_to_heatmap(m_other, box, hm_w=192, hm_h=256) >= 0.5
+                )
+                crop_rgb = apply_crop_partner_dimming(
+                    crop_rgb, crop_mask, alpha=crop_dim_alpha
+                )
             items.append((t, out_slot, box))
-            gated_crops.append(crop_people(img_dim, box[None, :])[0])
+            gated_crops.append(crop_rgb)
             other_hm_masks.append(warp_mask_to_heatmap(m_other, box))
 
     if not items:
@@ -740,8 +784,11 @@ def run_mask_gated_vitpose(
             kwargs["dataset_index"] = torch.zeros(
                 end - start, dtype=torch.int64, device=device
             )
-        with torch.no_grad():
-            pix = normalize_crops(torch.from_numpy(gated_arr[start:end]), device, dtype)
+        with torch.inference_mode():
+            crops_t = torch.from_numpy(gated_arr[start:end])
+            if not on_cpu:
+                crops_t = crops_t.pin_memory()
+            pix = normalize_crops(crops_t, device, dtype)
             hm = vit_model(pixel_values=pix, **kwargs).heatmaps
             hm_sup = suppress_partner_heatmaps(
                 hm, hm_mask_arr[start:end], beta=hm_suppress_beta
@@ -777,74 +824,90 @@ def compute_reference_bone_lengths(
         )
     else:
         present_arr = np.asarray(present, dtype=bool)
+    boxes_arr = None if boxes is None else np.asarray(boxes, dtype=np.float64)
 
     ref: dict[tuple[int, int, int], float] = {}
     for p in range(n_people):
-        heights: list[float] = []
-        widths: list[float] = []
-        if boxes is not None:
-            for t in range(n_frames):
-                if present_arr[t, p] and np.isfinite(boxes[t, p]).all():
-                    bh = float(boxes[t, p, 3] - boxes[t, p, 1])
-                    bw = float(boxes[t, p, 2] - boxes[t, p, 0])
-                    if bh > 1.0:
-                        heights.append(bh)
-                    if bw > 1.0:
-                        widths.append(bw)
-        if not heights:
-            for t in range(n_frames):
-                if not present_arr[t, p]:
-                    continue
-                vis = np.isfinite(kps_arr[t, p, :, 1]) & (
-                    kps_arr[t, p, :, 2] >= conf_thr
-                )
-                if int(vis.sum()) >= 2:
-                    ys = kps_arr[t, p, vis, 1]
-                    span = float(ys.max() - ys.min())
-                    if span > 1.0:
-                        heights.append(span * 1.2)
-        med_h = float(np.median(heights)) if heights else 120.0
-        med_w = float(np.median(widths)) if widths else max(0.5 * med_h, 1.0)
-        frame_scale = np.ones(n_frames, dtype=np.float64)
-        if boxes is not None:
-            for t in range(n_frames):
-                if present_arr[t, p] and np.isfinite(boxes[t, p]).all():
-                    bh = float(boxes[t, p, 3] - boxes[t, p, 1])
-                    bw = float(boxes[t, p, 2] - boxes[t, p, 0])
-                    frame_scale[t] = max(
-                        1.0,
-                        bh / max(med_h, 1.0),
-                        bw / max(med_w, 1.0),
-                    )
+        pres_p = present_arr[:, p]
+        kp_p = kps_arr[:, p].astype(np.float64, copy=False)
+        box_valid = np.zeros(n_frames, dtype=bool)
+        bh_arr = np.zeros(n_frames, dtype=np.float64)
+        bw_arr = np.zeros(n_frames, dtype=np.float64)
+        if boxes_arr is not None:
+            bp = boxes_arr[:, p]
+            box_valid = pres_p & np.all(np.isfinite(bp), axis=1)
+            bh_arr = bp[:, 3] - bp[:, 1]
+            bw_arr = bp[:, 2] - bp[:, 0]
+            h_vals = bh_arr[box_valid & (bh_arr > 1.0)]
+            w_vals = bw_arr[box_valid & (bw_arr > 1.0)]
         else:
-            for t in range(n_frames):
-                if not present_arr[t, p]:
-                    continue
-                vis = np.isfinite(kps_arr[t, p, :, 1]) & (
-                    kps_arr[t, p, :, 2] >= conf_thr
-                )
-                if int(vis.sum()) >= 2:
-                    span = float(
-                        kps_arr[t, p, vis, 1].max() - kps_arr[t, p, vis, 1].min()
-                    )
-                    if span > 1.0:
-                        frame_scale[t] = max(1.0, (span * 1.2) / max(med_h, 1.0))
+            h_vals = np.zeros(0, dtype=np.float64)
+            w_vals = np.zeros(0, dtype=np.float64)
 
+        kp_spans: np.ndarray | None = None
+        if h_vals.size == 0:
+            vis = (
+                pres_p[:, None]
+                & np.isfinite(kp_p[:, :, 1])
+                & (kp_p[:, :, 2] >= conf_thr)
+            )
+            vis_cnt = np.sum(vis, axis=1)
+            has_span = vis_cnt >= 2
+            kp_spans = np.zeros(n_frames, dtype=np.float64)
+            if np.any(has_span):
+                ys_hi = np.where(vis, kp_p[:, :, 1], -np.inf).max(axis=1)
+                ys_lo = np.where(vis, kp_p[:, :, 1], np.inf).min(axis=1)
+                kp_spans = np.where(has_span, ys_hi - ys_lo, 0.0)
+                h_vals = kp_spans[kp_spans > 1.0] * 1.2
+
+        med_h = float(np.median(h_vals)) if h_vals.size > 0 else 120.0
+        med_w = float(np.median(w_vals)) if w_vals.size > 0 else max(0.5 * med_h, 1.0)
+
+        frame_scale = np.ones(n_frames, dtype=np.float64)
+        if boxes_arr is not None:
+            if np.any(box_valid):
+                sc = np.maximum(
+                    1.0,
+                    np.maximum(bh_arr / max(med_h, 1.0), bw_arr / max(med_w, 1.0)),
+                )
+                frame_scale = np.where(box_valid, sc, 1.0)
+        else:
+            if kp_spans is None:
+                vis = (
+                    pres_p[:, None]
+                    & np.isfinite(kp_p[:, :, 1])
+                    & (kp_p[:, :, 2] >= conf_thr)
+                )
+                has_span = np.sum(vis, axis=1) >= 2
+                kp_spans = np.zeros(n_frames, dtype=np.float64)
+                if np.any(has_span):
+                    ys_hi = np.where(vis, kp_p[:, :, 1], -np.inf).max(axis=1)
+                    ys_lo = np.where(vis, kp_p[:, :, 1], np.inf).min(axis=1)
+                    kp_spans = np.where(has_span, ys_hi - ys_lo, 0.0)
+            ok_sp = kp_spans > 1.0
+            if np.any(ok_sp):
+                frame_scale = np.where(
+                    ok_sp, np.maximum(1.0, (kp_spans * 1.2) / max(med_h, 1.0)), 1.0
+                )
+
+        kp_fin = np.isfinite(kp_p[:, :, 0]) & np.isfinite(kp_p[:, :, 1])
+        kp_conf_ok = kp_p[:, :, 2] >= conf_thr
         for u, v in ANAT_BONES:
-            lens: list[float] = []
-            for t in range(n_frames):
-                if not present_arr[t, p]:
-                    continue
-                ku, kv = kps_arr[t, p, u], kps_arr[t, p, v]
-                if (
-                    np.isfinite(ku[:2]).all()
-                    and np.isfinite(kv[:2]).all()
-                    and ku[2] >= conf_thr
-                    and kv[2] >= conf_thr
-                ):
-                    raw_len = float(np.hypot(ku[0] - kv[0], ku[1] - kv[1]))
-                    lens.append(raw_len / float(frame_scale[t]))
-            ref_len = float(np.percentile(lens, 85)) if len(lens) >= 5 else 0.22 * med_h
+            ok_uv = (
+                pres_p
+                & kp_fin[:, u]
+                & kp_fin[:, v]
+                & kp_conf_ok[:, u]
+                & kp_conf_ok[:, v]
+            )
+            if int(ok_uv.sum()) >= 5:
+                raw_len = np.hypot(
+                    kp_p[ok_uv, u, 0] - kp_p[ok_uv, v, 0],
+                    kp_p[ok_uv, u, 1] - kp_p[ok_uv, v, 1],
+                )
+                ref_len = float(np.percentile(raw_len / frame_scale[ok_uv], 85))
+            else:
+                ref_len = 0.22 * med_h
             floor_frac = 0.22 if (u, v) in _HORIZONTAL_TORSO_BONES else 0.08
             ref[(p, u, v)] = max(ref_len, floor_frac * med_h)
     return ref
@@ -948,70 +1011,178 @@ def _rts_smooth_continuous_segment(
     *,
     sigma: float,
     q_acc: float,
+    out_dtype: Any = np.float32,
 ) -> np.ndarray:
-    """Run forward Joseph-form Kalman filter + RTS smoother on one continuous segment."""
+    """Run exact decoupled 2x2 Joseph-form Kalman filter + RTS smoother on one segment.
+
+    Because the 2D constant-velocity model has identical independent X and Y
+    blocks ``[x, vx]`` and ``[y, vy]`` with diagonal measurement noise
+    ``R = r_var * I_2`` and shared initial covariance ``diag(400, 100)``, both
+    axes share a single symmetric 2x2 covariance ``(p00, p01, p11)``. Closed-form
+    scalar 2x2 equations are mathematically identical to the 4x4 matrix version
+    (to ``< 1e-13``) while eliminating per-frame 4x4 allocations and ``np.linalg.inv``.
+    """
     n_frames = len(obs)
-    if n_frames == 0 or int(valid.sum()) == 0:
-        return obs.astype(np.float32, copy=True)
+    if n_frames == 0:
+        return obs.astype(out_dtype, copy=True)
 
-    h_mat = np.array(
-        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
-        dtype=np.float64,
-    )
-    eye4 = np.eye(4, dtype=np.float64)
+    obs_fin = np.isfinite(obs[:, 0]) & np.isfinite(obs[:, 1])
+    valid_eff = valid & obs_fin
+    if not np.any(valid_eff):
+        return obs.astype(out_dtype, copy=True)
 
-    first_valid = int(np.argmax(valid))
-    x_filt = np.zeros((n_frames, 4), dtype=np.float64)
-    p_filt = np.zeros((n_frames, 4, 4), dtype=np.float64)
-    x_pred = np.zeros((n_frames, 4), dtype=np.float64)
-    p_pred = np.zeros((n_frames, 4, 4), dtype=np.float64)
-    f_mats = np.zeros((n_frames, 4, 4), dtype=np.float64)
+    first_valid = int(np.argmax(valid_eff))
+    sigma_sq = float(sigma) * float(sigma)
+    q_a = float(q_acc)
 
-    x_init = np.array(
-        [obs[first_valid, 0], obs[first_valid, 1], 0.0, 0.0], dtype=np.float64
-    )
-    p_init = np.diag([400.0, 400.0, 100.0, 100.0])
+    obs_x = obs[:, 0].tolist()
+    obs_y = obs[:, 1].tolist()
+    conf_l = conf.tolist()
+    val_l = valid_eff.tolist()
+    dt_l = dt_ratios.tolist()
+
+    xf = [0.0] * n_frames
+    vxf = [0.0] * n_frames
+    yf = [0.0] * n_frames
+    vyf = [0.0] * n_frames
+
+    xp = [0.0] * n_frames
+    vxp = [0.0] * n_frames
+    yp = [0.0] * n_frames
+    vyp = [0.0] * n_frames
+
+    pf00 = [0.0] * n_frames
+    pf01 = [0.0] * n_frames
+    pf11 = [0.0] * n_frames
+
+    pp00 = [0.0] * n_frames
+    pp01 = [0.0] * n_frames
+    pp11 = [0.0] * n_frames
+
+    h_steps = [0.0] * n_frames
+
+    x_cur = float(obs_x[first_valid])
+    y_cur = float(obs_y[first_valid])
+    vx_cur = 0.0
+    vy_cur = 0.0
+    p00_cur = 400.0
+    p01_cur = 0.0
+    p11_cur = 100.0
 
     for t in range(n_frames):
         if t == 0:
-            xp = x_init.copy()
-            pp = p_init.copy()
+            x_pr = x_cur
+            y_pr = y_cur
+            vx_pr = vx_cur
+            vy_pr = vy_cur
+            q00 = p00_cur
+            q01 = p01_cur
+            q11 = p11_cur
         else:
-            f_mat, q_mat = _cv_transition_matrices(float(dt_ratios[t]), q_acc)
-            f_mats[t] = f_mat
-            xp = f_mat @ x_filt[t - 1]
-            pp = f_mat @ p_filt[t - 1] @ f_mat.T + q_mat
-        x_pred[t] = xp
-        p_pred[t] = pp
+            h = float(dt_l[t])
+            if h < 1e-3:
+                h = 1e-3
+            h_steps[t] = h
+            h2 = h * h
+            h3 = h2 * h
+            h4 = h2 * h2
+            x_pr = x_cur + h * vx_cur
+            vx_pr = vx_cur
+            y_pr = y_cur + h * vy_cur
+            vy_pr = vy_cur
+            q00 = p00_cur + 2.0 * h * p01_cur + h2 * p11_cur + 0.25 * q_a * h4
+            q01 = p01_cur + h * p11_cur + 0.5 * q_a * h3
+            q11 = p11_cur + q_a * h2
 
-        if valid[t] and np.isfinite(obs[t]).all():
-            c_val = max(float(conf[t]) if np.isfinite(conf[t]) else 0.0, 0.05)
-            r_var = (float(sigma) ** 2) / (c_val**2)
-            r_mat = np.diag([r_var, r_var])
-            y_res = obs[t] - h_mat @ xp
-            s_mat = h_mat @ pp @ h_mat.T + r_mat
-            k_gain = pp @ h_mat.T @ np.linalg.inv(s_mat)
-            x_filt[t] = xp + k_gain @ y_res
-            i_kh = eye4 - k_gain @ h_mat
-            # Joseph form keeps covariance symmetric positive-definite.
-            p_filt[t] = i_kh @ pp @ i_kh.T + k_gain @ r_mat @ k_gain.T
+        xp[t] = x_pr
+        vxp[t] = vx_pr
+        yp[t] = y_pr
+        vyp[t] = vy_pr
+        pp00[t] = q00
+        pp01[t] = q01
+        pp11[t] = q11
+
+        if val_l[t]:
+            c_raw = conf_l[t]
+            c_val = c_raw if (c_raw == c_raw and c_raw > 0.05) else 0.05
+            r_var = sigma_sq / (c_val * c_val)
+            inv_s = 1.0 / (q00 + r_var)
+            k0 = q00 * inv_s
+            k1 = q01 * inv_s
+            rx = obs_x[t] - x_pr
+            ry = obs_y[t] - y_pr
+            x_cur = x_pr + k0 * rx
+            vx_cur = vx_pr + k1 * rx
+            y_cur = y_pr + k0 * ry
+            vy_cur = vy_pr + k1 * ry
+
+            # Exact Joseph-form 2x2 symmetric covariance update.
+            a = 1.0 - k0
+            m00 = a * q00
+            m01 = a * q01
+            m10 = -k1 * q00 + q01
+            m11 = -k1 * q01 + q11
+            p00_cur = m00 * a + k0 * k0 * r_var
+            p01_cur = -m00 * k1 + m01 + k0 * k1 * r_var
+            p11_cur = -m10 * k1 + m11 + k1 * k1 * r_var
         else:
-            x_filt[t] = xp
-            p_filt[t] = pp
+            x_cur = x_pr
+            vx_cur = vx_pr
+            y_cur = y_pr
+            vy_cur = vy_pr
+            p00_cur = q00
+            p01_cur = q01
+            p11_cur = q11
 
-    x_smooth = np.zeros((n_frames, 4), dtype=np.float64)
-    p_smooth = np.zeros((n_frames, 4, 4), dtype=np.float64)
-    x_smooth[-1] = x_filt[-1]
-    p_smooth[-1] = p_filt[-1]
+        xf[t] = x_cur
+        vxf[t] = vx_cur
+        yf[t] = y_cur
+        vyf[t] = vy_cur
+        pf00[t] = p00_cur
+        pf01[t] = p01_cur
+        pf11[t] = p11_cur
+
+    out = np.empty((n_frames, 2), dtype=out_dtype)
+    sx = xf[-1]
+    svx = vxf[-1]
+    sy = yf[-1]
+    svy = vyf[-1]
+    out[-1, 0] = sx
+    out[-1, 1] = sy
 
     for t in range(n_frames - 2, -1, -1):
-        c_gain = (
-            p_filt[t] @ f_mats[t + 1].T @ np.linalg.inv(p_pred[t + 1] + 1e-6 * eye4)
-        )
-        x_smooth[t] = x_filt[t] + c_gain @ (x_smooth[t + 1] - x_pred[t + 1])
-        p_smooth[t] = p_filt[t] + c_gain @ (p_smooth[t + 1] - p_pred[t + 1]) @ c_gain.T
+        t1 = t + 1
+        h = h_steps[t1]
+        a00 = pp00[t1] + 1e-6
+        a01 = pp01[t1]
+        a11 = pp11[t1] + 1e-6
+        inv_det = 1.0 / (a00 * a11 - a01 * a01)
 
-    return x_smooth[:, :2].astype(np.float32)
+        f00 = pf00[t]
+        f01 = pf01[t]
+        f11 = pf11[t]
+        b00 = f00 + h * f01
+        b10 = f01 + h * f11
+
+        c00 = (b00 * a11 - f01 * a01) * inv_det
+        c01 = (-b00 * a01 + f01 * a00) * inv_det
+        c10 = (b10 * a11 - f11 * a01) * inv_det
+        c11 = (-b10 * a01 + f11 * a00) * inv_det
+
+        dx = sx - xp[t1]
+        dvx = svx - vxp[t1]
+        dy = sy - yp[t1]
+        dvy = svy - vyp[t1]
+
+        sx = xf[t] + c00 * dx + c01 * dvx
+        svx = vxf[t] + c10 * dx + c11 * dvx
+        sy = yf[t] + c00 * dy + c01 * dvy
+        svy = vyf[t] + c10 * dy + c11 * dvy
+
+        out[t, 0] = sx
+        out[t, 1] = sy
+
+    return out
 
 
 def rts_kalman_smooth_joint(
@@ -1136,18 +1307,38 @@ def _split_person_jump_segments(
                         float(b1[1]) + float(b1[3])
                     )
                     dist = float(np.hypot(cx1 - cx0, cy1 - cy0))
-                    diag = max(
-                        float(np.hypot(bw0, bh0)), float(np.hypot(bw1, bh1)), 1.0
-                    )
+                    diag0 = max(float(np.hypot(bw0, bh0)), 1.0)
+                    diag1 = max(float(np.hypot(bw1, bh1)), 1.0)
+                    min_diag = min(diag0, diag1)
+                    area0 = max(bw0 * bh0, 1.0)
+                    area1 = max(bw1 * bh1, 1.0)
+                    area_ratio = max(area0 / area1, area1 / area0)
                     ix1 = max(float(b0[0]), float(b1[0]))
                     iy1 = max(float(b0[1]), float(b1[1]))
                     ix2 = min(float(b0[2]), float(b1[2]))
                     iy2 = min(float(b0[3]), float(b1[3]))
                     inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                    if dist > bbox_jump_diag_frac * diag or (
-                        inter <= 0.0 and dist > 0.50 * max(bw0, bh0, bw1, bh1, 1.0)
-                    ):
-                        jumped = True
+                    box_jumped = (
+                        dist > bbox_jump_diag_frac * min_diag
+                        or (
+                            inter <= 0.0
+                            and dist > 0.50 * min(max(bw0, bh0), max(bw1, bh1))
+                        )
+                        or (area_ratio > 2.5 and dist > 0.35 * min_diag)
+                    )
+                    if box_jumped:
+                        # Avoid splitting on a single-frame detector box shrink
+                        # around a completely stationary skeleton (e.g. partial crop).
+                        both_v = valid_p[prev_t] & valid_p[t]
+                        if int(both_v.sum()) >= 3:
+                            d_all = np.hypot(
+                                kps_p[t, both_v, 0] - kps_p[prev_t, both_v, 0],
+                                kps_p[t, both_v, 1] - kps_p[prev_t, both_v, 1],
+                            )
+                            if float(np.median(d_all)) >= 0.15 * min_diag:
+                                jumped = True
+                        else:
+                            jumped = True
                 else:
                     both_v = valid_p[prev_t] & valid_p[t]
                     if int(both_v.sum()) >= 3:
@@ -1264,6 +1455,7 @@ def rts_smooth_keypoints(
     gap_factor: float = DEFAULT_RTS_GAP_FACTOR,
     bbox_margin_frac: float = DEFAULT_RTS_BBOX_MARGIN_FRAC,
     score_override: np.ndarray | None = None,
+    image_size: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Bone-length & velocity outlier gate + confidence-weighted bidirectional RTS smoother.
 
@@ -1275,9 +1467,12 @@ def rts_smooth_keypoints(
     Splits independently across true time gaps (``dt > gap_factor * median_dt``
     or ``frame_idx`` gaps ``> 1``) and caps interior bridging to ``max_bridge_s``
     seconds flanked by ``>= 2`` valid frames on each side, clamped to the
-    person's bounding box plus margin. Bridged joints never have their confidence
-    promoted above ``min_conf``, and unbridged invalid frames keep their original
-    finite coordinates and low confidence untouched.
+    person's bounding box plus margin. When ``image_size`` (or ``masks_excl``)
+    is provided, all smoothed valid and bridged coordinates are additionally
+    clamped to ``[0, W - 1] x [0, H - 1]`` so constant-velocity smoothing can
+    never push edge joints out of bounds. Bridged joints never have their
+    confidence promoted above ``min_conf``, and unbridged invalid frames keep
+    their original finite coordinates and low confidence untouched.
 
     Args:
         kps_in: Input keypoints ``(T, P, 17, 3)`` or ``(T, 17, 3)`` as ``(x, y, conf)``.
@@ -1307,6 +1502,9 @@ def rts_smooth_keypoints(
         score_override: Optional ``(T, P, 17)`` or ``(T, 17)`` visibility scores
             used for gating and Kalman weighting instead of ``kps_in[..., 2]`` while
             preserving ``kps_in[..., 2]`` in the output.
+        image_size: Optional frame ``(width, height)`` in pixels. When supplied
+            (or inferred from ``masks_excl``), clamps all smoothed valid and
+            bridged coordinates to ``[0, W - 1] x [0, H - 1]``.
 
     Returns:
         ``(kps_out, stats)`` matching ``kps_in.shape`` and a dict counting
@@ -1387,6 +1585,15 @@ def rts_smooth_keypoints(
     img_h = int(masks_arr.shape[2]) if masks_arr is not None else 0
     img_w = int(masks_arr.shape[3]) if masks_arr is not None else 0
 
+    clamp_max_x: float | None = None
+    clamp_max_y: float | None = None
+    if image_size is not None and int(image_size[0]) > 0 and int(image_size[1]) > 0:
+        clamp_max_x = float(int(image_size[0]) - 1)
+        clamp_max_y = float(int(image_size[1]) - 1)
+    elif img_w > 0 and img_h > 0:
+        clamp_max_x = float(img_w - 1)
+        clamp_max_y = float(img_h - 1)
+
     kps_out = arr.copy()
     stats: dict[str, int] = {
         "bone_outliers": 0,
@@ -1395,97 +1602,134 @@ def rts_smooth_keypoints(
         "total_joint_frames": 0,
     }
     bridged_conf_cap = max(0.0, float(min_conf) - 1e-3)
+    vel_thr_f = float(vel_body_h_thresh)
+    bone_thr_f = float(bone_ratio_thresh)
 
     for p in range(n_people):
-        heights: list[float] = []
-        widths: list[float] = []
-        if boxes_arr is not None:
-            for t in range(n_frames):
-                if present_arr[t, p] and np.isfinite(boxes_arr[t, p]).all():
-                    heights.append(float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1]))
-                    bw = float(boxes_arr[t, p, 2] - boxes_arr[t, p, 0])
-                    if bw > 1.0:
-                        widths.append(bw)
-        if not heights:
-            for t in range(n_frames):
-                if not present_arr[t, p]:
-                    continue
-                vis = np.isfinite(arr[t, p, :, 1]) & (gate_conf_clean[t, p, :] >= 0.30)
-                if int(vis.sum()) >= 2:
-                    span = float(arr[t, p, vis, 1].max() - arr[t, p, vis, 1].min())
-                    if span > 1.0:
-                        heights.append(span * 1.2)
-        med_h = float(np.median(heights)) if heights else 120.0
-        med_w = float(np.median(widths)) if widths else max(0.5 * med_h, 1.0)
+        pres_p = present_arr[:, p]
+        kp_p = arr[:, p]
+        gc_p = gate_conf_clean[:, p]
+        bp = (
+            None
+            if boxes_arr is None
+            else boxes_arr[:, p].astype(np.float64, copy=False)
+        )
+
+        if bp is not None:
+            box_ok = pres_p & np.all(np.isfinite(bp), axis=1)
+            bh_all = bp[:, 3] - bp[:, 1]
+            bw_all = bp[:, 2] - bp[:, 0]
+            h_vals = bh_all[box_ok]
+            w_vals = bw_all[box_ok & (bw_all > 1.0)]
+        else:
+            box_ok = np.zeros(n_frames, dtype=bool)
+            bh_all = np.zeros(n_frames, dtype=np.float64)
+            bw_all = np.zeros(n_frames, dtype=np.float64)
+            h_vals = np.zeros(0, dtype=np.float64)
+            w_vals = np.zeros(0, dtype=np.float64)
+
+        kp_spans: np.ndarray | None = None
+        if h_vals.size == 0:
+            vis = pres_p[:, None] & np.isfinite(kp_p[:, :, 1]) & (gc_p >= 0.30)
+            has_sp = np.sum(vis, axis=1) >= 2
+            kp_spans = np.zeros(n_frames, dtype=np.float64)
+            if np.any(has_sp):
+                ys_hi = np.where(vis, kp_p[:, :, 1], -np.inf).max(axis=1)
+                ys_lo = np.where(vis, kp_p[:, :, 1], np.inf).min(axis=1)
+                kp_spans = np.where(has_sp, ys_hi - ys_lo, 0.0)
+                h_vals = kp_spans[kp_spans > 1.0] * 1.2
+
+        med_h = float(np.median(h_vals)) if h_vals.size > 0 else 120.0
+        med_w = float(np.median(w_vals)) if w_vals.size > 0 else max(0.5 * med_h, 1.0)
         frame_h = np.full(n_frames, med_h, dtype=np.float64)
         frame_w = np.full(n_frames, med_w, dtype=np.float64)
-        if boxes_arr is not None:
-            for t in range(n_frames):
-                if present_arr[t, p] and np.isfinite(boxes_arr[t, p]).all():
-                    bh = float(boxes_arr[t, p, 3] - boxes_arr[t, p, 1])
-                    if bh > 1.0:
-                        frame_h[t] = max(med_h, bh)
-                    bw = float(boxes_arr[t, p, 2] - boxes_arr[t, p, 0])
-                    if bw > 1.0:
-                        frame_w[t] = max(med_w, bw)
+        if bp is not None:
+            frame_h = np.where(
+                box_ok & (bh_all > 1.0), np.maximum(med_h, bh_all), med_h
+            )
+            frame_w = np.where(
+                box_ok & (bw_all > 1.0), np.maximum(med_w, bw_all), med_w
+            )
         else:
-            for t in range(n_frames):
-                if not present_arr[t, p]:
-                    continue
-                vis = np.isfinite(arr[t, p, :, 1]) & (gate_conf_clean[t, p, :] >= 0.30)
-                if int(vis.sum()) >= 2:
-                    span = float(arr[t, p, vis, 1].max() - arr[t, p, vis, 1].min())
-                    if span > 1.0:
-                        frame_h[t] = max(med_h, span * 1.2)
+            if kp_spans is None:
+                vis = pres_p[:, None] & np.isfinite(kp_p[:, :, 1]) & (gc_p >= 0.30)
+                has_sp = np.sum(vis, axis=1) >= 2
+                kp_spans = np.zeros(n_frames, dtype=np.float64)
+                if np.any(has_sp):
+                    ys_hi = np.where(vis, kp_p[:, :, 1], -np.inf).max(axis=1)
+                    ys_lo = np.where(vis, kp_p[:, :, 1], np.inf).min(axis=1)
+                    kp_spans = np.where(has_sp, ys_hi - ys_lo, 0.0)
+            frame_h = np.where(kp_spans > 1.0, np.maximum(med_h, kp_spans * 1.2), med_h)
 
-        valid = np.zeros((n_frames, n_joints), dtype=bool)
-        for t in range(n_frames):
-            if not present_arr[t, p]:
-                continue
-            for k in range(n_joints):
-                if (
-                    np.isfinite(arr[t, p, k, :2]).all()
-                    and gate_conf_clean[t, p, k] >= min_conf
-                ):
-                    valid[t, k] = True
-                    stats["total_joint_frames"] += 1
+        valid = (
+            pres_p[:, None]
+            & np.isfinite(kp_p[:, :, 0])
+            & np.isfinite(kp_p[:, :, 1])
+            & (gc_p >= min_conf)
+        )
+        stats["total_joint_frames"] += int(valid.sum())
 
         person_segments = _split_person_jump_segments(
             time_segments,
-            present_arr[:, p],
+            pres_p,
             None if boxes_arr is None else boxes_arr[:, p, :],
-            arr[:, p, :, :2],
+            kp_p[:, :, :2],
             valid,
             frame_h,
         )
 
         # 1) Velocity / 1-frame teleport gate within each jump-free time segment.
-        for k in range(n_joints):
-            pts = arr[:, p, k, :2]
-            for seg_s, seg_e in person_segments:
+        #    Triangle inequality fast-skip: if every consecutive valid step in a
+        #    segment is <= vel_thr * min(frame_h[t], frame_h[t+1]), 0 outliers exist.
+        vel_limit = vel_thr_f * frame_h
+        for seg_s, seg_e in person_segments:
+            if seg_e - seg_s < 2:
+                continue
+            seg_pts = kp_p[seg_s:seg_e, :, :2].astype(np.float64, copy=False)
+            seg_val = valid[seg_s:seg_e]
+            pair_ok = seg_val[:-1] & seg_val[1:]
+            step_d = np.where(
+                pair_ok,
+                np.hypot(
+                    np.where(pair_ok, seg_pts[1:, :, 0] - seg_pts[:-1, :, 0], 0.0),
+                    np.where(pair_ok, seg_pts[1:, :, 1] - seg_pts[:-1, :, 1], 0.0),
+                ),
+                0.0,
+            )
+            min_lim = np.minimum(
+                vel_limit[seg_s : seg_e - 1], vel_limit[seg_s + 1 : seg_e]
+            )[:, None]
+            has_cand_k = np.any(step_d > min_lim, axis=0)
+            for k in np.flatnonzero(has_cand_k).tolist():
+                pts_k = kp_p[:, k, :2]
                 for t in range(seg_s, seg_e):
                     if not valid[t, k]:
                         continue
                     prev_t = t - 1 if (t > seg_s and valid[t - 1, k]) else None
                     next_t = t + 1 if (t < seg_e - 1 and valid[t + 1, k]) else None
                     if prev_t is not None and next_t is not None:
-                        mid = 0.5 * (pts[prev_t] + pts[next_t])
-                        dist = float(np.hypot(pts[t, 0] - mid[0], pts[t, 1] - mid[1]))
+                        mx = 0.5 * (float(pts_k[prev_t, 0]) + float(pts_k[next_t, 0]))
+                        my = 0.5 * (float(pts_k[prev_t, 1]) + float(pts_k[next_t, 1]))
+                        dist = float(
+                            np.hypot(float(pts_k[t, 0]) - mx, float(pts_k[t, 1]) - my)
+                        )
                     elif prev_t is not None:
                         dist = float(
                             np.hypot(
-                                pts[t, 0] - pts[prev_t, 0], pts[t, 1] - pts[prev_t, 1]
+                                float(pts_k[t, 0]) - float(pts_k[prev_t, 0]),
+                                float(pts_k[t, 1]) - float(pts_k[prev_t, 1]),
                             )
                         )
                     elif next_t is not None:
                         dist = float(
                             np.hypot(
-                                pts[t, 0] - pts[next_t, 0], pts[t, 1] - pts[next_t, 1]
+                                float(pts_k[t, 0]) - float(pts_k[next_t, 0]),
+                                float(pts_k[t, 1]) - float(pts_k[next_t, 1]),
                             )
                         )
                     else:
                         dist = 0.0
-                    if dist > float(vel_body_h_thresh) * float(frame_h[t]):
+                    if dist > vel_limit[t]:
                         valid[t, k] = False
                         stats["vel_outliers"] += 1
 
@@ -1496,45 +1740,47 @@ def rts_smooth_keypoints(
             other_masks = np.any(masks_arr[:, other_idx], axis=1)  # (T, H, W)
 
         # 2) Perspective-scaled bone-length outlier gate (> bone_ratio_thresh * ref_len * scale_t).
-        for t in range(n_frames):
-            if not present_arr[t, p]:
+        #    Vectorized over t per bone, preserving exact sequential ANAT_BONES order.
+        scale_t = np.maximum(
+            1.0,
+            np.maximum(frame_h / max(med_h, 1.0), frame_w / max(med_w, 1.0)),
+        )
+        for u, v in ANAT_BONES:
+            if u >= n_joints or v >= n_joints:
                 continue
-            scale_t = max(
-                1.0,
-                float(frame_h[t]) / max(med_h, 1.0),
-                float(frame_w[t]) / max(med_w, 1.0),
+            ok_uv = pres_p & valid[:, u] & valid[:, v]
+            if not np.any(ok_uv):
+                continue
+            idx_uv = np.flatnonzero(ok_uv)
+            dist_uv = np.hypot(
+                kp_p[idx_uv, u, 0].astype(np.float64)
+                - kp_p[idx_uv, v, 0].astype(np.float64),
+                kp_p[idx_uv, u, 1].astype(np.float64)
+                - kp_p[idx_uv, v, 1].astype(np.float64),
             )
-            for u, v in ANAT_BONES:
-                if u >= n_joints or v >= n_joints:
-                    continue
-                if not (valid[t, u] and valid[t, v]):
-                    continue
-                dist = float(
-                    np.hypot(
-                        arr[t, p, u, 0] - arr[t, p, v, 0],
-                        arr[t, p, u, 1] - arr[t, p, v, 1],
-                    )
-                )
-                ref_len = bones_map.get((p, u, v), 0.22 * med_h) * scale_t
-                if dist > float(bone_ratio_thresh) * ref_len:
-                    u_in_other = False
-                    v_in_other = False
-                    if other_masks is not None and img_h > 0 and img_w > 0:
-                        ux = int(np.clip(round(float(arr[t, p, u, 0])), 0, img_w - 1))
-                        uy = int(np.clip(round(float(arr[t, p, u, 1])), 0, img_h - 1))
-                        vx = int(np.clip(round(float(arr[t, p, v, 0])), 0, img_w - 1))
-                        vy = int(np.clip(round(float(arr[t, p, v, 1])), 0, img_h - 1))
-                        u_in_other = bool(other_masks[t, uy, ux])
-                        v_in_other = bool(other_masks[t, vy, vx])
-                    if u_in_other and not v_in_other:
-                        valid[t, u] = False
-                    elif v_in_other and not u_in_other:
-                        valid[t, v] = False
-                    elif gate_conf_clean[t, p, u] + 0.15 < gate_conf_clean[t, p, v]:
-                        valid[t, u] = False
-                    else:
-                        valid[t, v] = False
-                    stats["bone_outliers"] += 1
+            base_ref = bones_map.get((p, u, v), 0.22 * med_h)
+            bad_rel = dist_uv > (bone_thr_f * base_ref * scale_t[idx_uv])
+            if not np.any(bad_rel):
+                continue
+            for t in idx_uv[bad_rel].tolist():
+                u_in_other = False
+                v_in_other = False
+                if other_masks is not None and img_h > 0 and img_w > 0:
+                    ux = int(np.clip(round(float(kp_p[t, u, 0])), 0, img_w - 1))
+                    uy = int(np.clip(round(float(kp_p[t, u, 1])), 0, img_h - 1))
+                    vx = int(np.clip(round(float(kp_p[t, v, 0])), 0, img_w - 1))
+                    vy = int(np.clip(round(float(kp_p[t, v, 1])), 0, img_h - 1))
+                    u_in_other = bool(other_masks[t, uy, ux])
+                    v_in_other = bool(other_masks[t, vy, vx])
+                if u_in_other and not v_in_other:
+                    valid[t, u] = False
+                elif v_in_other and not u_in_other:
+                    valid[t, v] = False
+                elif float(gc_p[t, u]) + 0.15 < float(gc_p[t, v]):
+                    valid[t, u] = False
+                else:
+                    valid[t, v] = False
+                stats["bone_outliers"] += 1
 
         # 3) Hard limb-steal gate (only when exclusive SAM masks are available).
         if other_masks is not None and img_h > 0 and img_w > 0:
@@ -1542,7 +1788,7 @@ def rts_smooth_keypoints(
 
             erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             for t in range(n_frames):
-                if not present_arr[t, p]:
+                if not pres_p[t]:
                     continue
                 m_other_deep = (
                     cv2.erode(other_masks[t].astype(np.uint8), erode_k, iterations=1)
@@ -1551,12 +1797,9 @@ def rts_smooth_keypoints(
                 for k in range(n_joints):
                     if not valid[t, k]:
                         continue
-                    kx = int(np.clip(round(float(arr[t, p, k, 0])), 0, img_w - 1))
-                    ky = int(np.clip(round(float(arr[t, p, k, 1])), 0, img_h - 1))
-                    if (
-                        m_other_deep[ky, kx]
-                        and gate_conf_clean[t, p, k] < mask_steal_conf_thr
-                    ):
+                    kx = int(np.clip(round(float(kp_p[t, k, 0])), 0, img_w - 1))
+                    ky = int(np.clip(round(float(kp_p[t, k, 1])), 0, img_h - 1))
+                    if m_other_deep[ky, kx] and float(gc_p[t, k]) < mask_steal_conf_thr:
                         valid[t, k] = False
                         stats["mask_steal_outliers"] += 1
 
@@ -1574,46 +1817,48 @@ def rts_smooth_keypoints(
                 )
                 for sub_s, sub_e, bridge_runs in subsegments:
                     sm_xy = _rts_smooth_continuous_segment(
-                        obs=arr[sub_s:sub_e, p, k, :2].astype(np.float64),
-                        conf=gate_conf_clean[sub_s:sub_e, p, k].astype(np.float64),
+                        obs=kp_p[sub_s:sub_e, k, :2].astype(np.float64),
+                        conf=gc_p[sub_s:sub_e, k].astype(np.float64),
                         valid=valid[sub_s:sub_e, k],
                         dt_ratios=dt_ratios[sub_s:sub_e],
                         sigma=sigma,
                         q_acc=q_acc,
                     )
-                    bridge_frames: set[int] = set()
-                    for ga, gb in bridge_runs:
-                        bridge_frames.update(range(ga, gb))
+                    if clamp_max_x is not None and clamp_max_y is not None:
+                        np.clip(sm_xy[:, 0], 0.0, clamp_max_x, out=sm_xy[:, 0])
+                        np.clip(sm_xy[:, 1], 0.0, clamp_max_y, out=sm_xy[:, 1])
 
-                    for t in range(sub_s, sub_e):
-                        if not present_arr[t, p]:
-                            continue
-                        if valid[t, k]:
-                            kps_out[t, p, k, :2] = sm_xy[t - sub_s]
-                        elif t in bridge_frames:
-                            xy = sm_xy[t - sub_s].copy()
-                            if (
-                                boxes_arr is not None
-                                and np.isfinite(boxes_arr[t, p]).all()
-                            ):
-                                x1, y1, x2, y2 = boxes_arr[t, p]
-                                lo_x, hi_x = min(float(x1), float(x2)), max(
-                                    float(x1), float(x2)
+                    sub_pres = pres_p[sub_s:sub_e]
+                    sub_val = valid[sub_s:sub_e, k]
+                    write_val = sub_pres & sub_val
+                    if np.any(write_val):
+                        rel_v = np.flatnonzero(write_val)
+                        kps_out[sub_s + rel_v, p, k, :2] = sm_xy[rel_v]
+
+                    if bridge_runs:
+                        for ga, gb in bridge_runs:
+                            for t in range(ga, gb):
+                                if not pres_p[t]:
+                                    continue
+                                xy = sm_xy[t - sub_s].copy()
+                                if bp is not None and box_ok[t]:
+                                    x1, y1, x2, y2 = bp[t]
+                                    lo_x, hi_x = (x1, x2) if x1 <= x2 else (x2, x1)
+                                    lo_y, hi_y = (y1, y2) if y1 <= y2 else (y2, y1)
+                                    mx = float(bbox_margin_frac) * max(hi_x - lo_x, 0.0)
+                                    my = float(bbox_margin_frac) * max(hi_y - lo_y, 0.0)
+                                    xy[0] = float(np.clip(xy[0], lo_x - mx, hi_x + mx))
+                                    xy[1] = float(np.clip(xy[1], lo_y - my, hi_y + my))
+                                if clamp_max_x is not None and clamp_max_y is not None:
+                                    xy[0] = float(np.clip(xy[0], 0.0, clamp_max_x))
+                                    xy[1] = float(np.clip(xy[1], 0.0, clamp_max_y))
+                                kps_out[t, p, k, :2] = xy
+                                orig_c = float(kp_p[t, k, 2])
+                                kps_out[t, p, k, 2] = (
+                                    min(orig_c, bridged_conf_cap)
+                                    if np.isfinite(orig_c)
+                                    else 0.0
                                 )
-                                lo_y, hi_y = min(float(y1), float(y2)), max(
-                                    float(y1), float(y2)
-                                )
-                                mx = float(bbox_margin_frac) * max(hi_x - lo_x, 0.0)
-                                my = float(bbox_margin_frac) * max(hi_y - lo_y, 0.0)
-                                xy[0] = float(np.clip(xy[0], lo_x - mx, hi_x + mx))
-                                xy[1] = float(np.clip(xy[1], lo_y - my, hi_y + my))
-                            kps_out[t, p, k, :2] = xy
-                            orig_c = float(arr[t, p, k, 2])
-                            kps_out[t, p, k, 2] = (
-                                min(orig_c, bridged_conf_cap)
-                                if np.isfinite(orig_c)
-                                else 0.0
-                            )
 
     if squeeze_person:
         return kps_out[:, 0], stats
@@ -1630,13 +1875,15 @@ def smooth_pose_table_rts(
     q_acc: float = DEFAULT_RTS_Q_ACC,
     min_conf: float = DEFAULT_RTS_MIN_CONF,
     max_bridge_s: float = DEFAULT_RTS_MAX_BRIDGE_S,
+    image_size: tuple[int, int] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Apply standalone bone-outlier gate + bidirectional RTS smoothing to a ``pose_3d`` table.
 
     Uses ``visibility_score`` for validity gating and Kalman weighting when
     present, else ``keypoint_confidence``. Splits smoothing on true time gaps
-    (``timestamp_s`` when available, else ``frame_idx`` gaps ``> 1``) and
-    preserves all additive optional columns (``visibility_score``,
+    (``timestamp_s`` when available, else ``frame_idx`` gaps ``> 1``), clamps
+    smoothed coordinates to ``[0, W - 1] x [0, H - 1]`` when ``image_size`` is
+    provided, and preserves all additive optional columns (``visibility_score``,
     ``vis_state``, ``raw_keypoint_confidence``, etc.).
     """
     if pose_df.empty:
@@ -1649,13 +1896,18 @@ def smooth_pose_table_rts(
 
     out = pose_df.copy()
     kp_index = {f"kp_{k:03d}": k for k in range(17)}
-    kp_idx_series = out["keypoint_name"].map(kp_index)
-    frame_ids = sorted(int(f) for f in out["frame_idx"].unique())
-    f_to_t = {f: i for i, f in enumerate(frame_ids)}
-    track_ids = sorted(int(tid) for tid in out["track_id"].unique())
-    tid_to_p = {tid: i for i, tid in enumerate(track_ids)}
+    f_col = out["frame_idx"].to_numpy(dtype=np.int64)
+    t_col = out["track_id"].to_numpy(dtype=np.int64)
+    k_mapped = out["keypoint_name"].map(kp_index).to_numpy()
+    k_col = np.where(pd.isna(k_mapped), -1, k_mapped).astype(np.int64)
+    xs = out["x_m"].to_numpy(dtype=np.float64, copy=True)
+    ys = out["y_m"].to_numpy(dtype=np.float64, copy=True)
+    cs = out["keypoint_confidence"].to_numpy(dtype=np.float64, copy=True)
 
+    frame_ids, f_inv = np.unique(f_col, return_inverse=True)
+    track_ids, t_inv = np.unique(t_col, return_inverse=True)
     n_frames, n_people = len(frame_ids), len(track_ids)
+
     kps = np.full((n_frames, n_people, 17, 3), np.nan, dtype=np.float32)
     present = np.zeros((n_frames, n_people), dtype=bool)
     boxes: np.ndarray | None = None
@@ -1664,15 +1916,10 @@ def smooth_pose_table_rts(
     vis_scores: np.ndarray | None = (
         np.full((n_frames, n_people, 17), np.nan, dtype=np.float32) if has_vis else None
     )
-
-    f_col = out["frame_idx"].to_numpy(dtype=int)
-    t_col = out["track_id"].to_numpy(dtype=int)
-    k_col = kp_idx_series.to_numpy()
-    xs = out["x_m"].to_numpy(dtype=float, copy=True)
-    ys = out["y_m"].to_numpy(dtype=float, copy=True)
-    cs = out["keypoint_confidence"].to_numpy(dtype=float, copy=True)
     vs = (
-        pd.to_numeric(out["visibility_score"], errors="coerce").to_numpy(dtype=float)
+        pd.to_numeric(out["visibility_score"], errors="coerce").to_numpy(
+            dtype=np.float64
+        )
         if has_vis
         else None
     )
@@ -1680,42 +1927,49 @@ def smooth_pose_table_rts(
     timestamps_s: np.ndarray | None = None
     if "timestamp_s" in out.columns:
         ts_col = pd.to_numeric(out["timestamp_s"], errors="coerce").to_numpy(
-            dtype=float
+            dtype=np.float64
         )
-        ts_by_frame = np.full(n_frames, np.nan, dtype=np.float64)
-        for f_val, ts_val in zip(f_col, ts_col):
-            t_idx = f_to_t[int(f_val)]
-            if np.isfinite(ts_val) and not np.isfinite(ts_by_frame[t_idx]):
-                ts_by_frame[t_idx] = float(ts_val)
-        if np.isfinite(ts_by_frame).all():
-            timestamps_s = ts_by_frame
-    frame_indices = np.asarray(frame_ids, dtype=np.int64)
+        ts_fin = np.isfinite(ts_col)
+        if np.any(ts_fin):
+            ts_by_frame = np.full(n_frames, np.nan, dtype=np.float64)
+            # First finite timestamp per frame wins (matches original loop order).
+            fin_idx = np.flatnonzero(ts_fin)
+            f_fin = f_inv[fin_idx]
+            uniq_ff, first_pos = np.unique(f_fin, return_index=True)
+            ts_by_frame[uniq_ff] = ts_col[fin_idx[first_pos]]
+            if np.isfinite(ts_by_frame).all():
+                timestamps_s = ts_by_frame
+    frame_indices = frame_ids.astype(np.int64, copy=False)
 
-    for idx, (f_val, tid_val, k_val, x_val, y_val, c_val) in enumerate(
-        zip(f_col, t_col, k_col, xs, ys, cs)
-    ):
-        if pd.isna(k_val):
-            continue
-        t = f_to_t[int(f_val)]
-        p = tid_to_p[int(tid_val)]
-        k_int = int(k_val)
-        kps[t, p, k_int] = [float(x_val), float(y_val), float(c_val)]
+    valid_k = (k_col >= 0) & (k_col < 17)
+    if np.any(valid_k):
+        ti_v = f_inv[valid_k]
+        pi_v = t_inv[valid_k]
+        ki_v = k_col[valid_k]
+        kps[ti_v, pi_v, ki_v, 0] = xs[valid_k]
+        kps[ti_v, pi_v, ki_v, 1] = ys[valid_k]
+        kps[ti_v, pi_v, ki_v, 2] = cs[valid_k]
         if vis_scores is not None and vs is not None:
-            vis_scores[t, p, k_int] = float(vs[idx])
-        present[t, p] = True
+            vis_scores[ti_v, pi_v, ki_v] = vs[valid_k]
+        present[ti_v, pi_v] = True
 
     if tracks_df is not None and not tracks_df.empty:
         boxes = np.full((n_frames, n_people, 4), np.nan, dtype=np.float32)
-        for row in tracks_df.itertuples(index=False):
-            f = int(row.frame_idx)
-            tid = int(row.track_id)
-            if f in f_to_t and tid in tid_to_p:
-                boxes[f_to_t[f], tid_to_p[tid]] = [
-                    float(row.bbox_x1),
-                    float(row.bbox_y1),
-                    float(row.bbox_x2),
-                    float(row.bbox_y2),
-                ]
+        tr_f = tracks_df["frame_idx"].to_numpy(dtype=np.int64)
+        tr_t = tracks_df["track_id"].to_numpy(dtype=np.int64)
+        tr_b = tracks_df[["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]].to_numpy(
+            dtype=np.float32
+        )
+        pos_f = np.searchsorted(frame_ids, tr_f)
+        pos_t = np.searchsorted(track_ids, tr_t)
+        ok_tr = (
+            (pos_f < n_frames)
+            & (pos_t < n_people)
+            & (frame_ids[np.minimum(pos_f, n_frames - 1)] == tr_f)
+            & (track_ids[np.minimum(pos_t, n_people - 1)] == tr_t)
+        )
+        if np.any(ok_tr):
+            boxes[pos_f[ok_tr], pos_t[ok_tr]] = tr_b[ok_tr]
 
     smoothed, stats = rts_smooth_keypoints(
         kps,
@@ -1730,21 +1984,35 @@ def smooth_pose_table_rts(
         frame_indices=frame_indices,
         max_bridge_s=max_bridge_s,
         score_override=vis_scores,
+        image_size=image_size,
     )
 
-    for idx, (f_val, tid_val, k_val) in enumerate(zip(f_col, t_col, k_col)):
-        if pd.isna(k_val):
-            continue
-        t = f_to_t[int(f_val)]
-        p = tid_to_p[int(tid_val)]
-        xs[idx] = float(smoothed[t, p, int(k_val), 0])
-        ys[idx] = float(smoothed[t, p, int(k_val), 1])
-        cs[idx] = float(smoothed[t, p, int(k_val), 2])
+    if np.any(valid_k):
+        ti_v = f_inv[valid_k]
+        pi_v = t_inv[valid_k]
+        ki_v = k_col[valid_k]
+        xs[valid_k] = smoothed[ti_v, pi_v, ki_v, 0]
+        ys[valid_k] = smoothed[ti_v, pi_v, ki_v, 1]
+        cs[valid_k] = smoothed[ti_v, pi_v, ki_v, 2]
 
     out["x_m"] = xs
     out["y_m"] = ys
     out["keypoint_confidence"] = cs
     return out, stats
+
+
+def _parse_image_size(raw: str | None) -> tuple[int, int] | None:
+    """Parse ``WxH`` (or ``W,H``) image size string into ``(width, height)``."""
+    if not raw:
+        return None
+    text = str(raw).strip().lower().replace(",", "x")
+    parts = [p.strip() for p in text.split("x") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"Expected --image-size WxH (e.g. 960x540), got {raw!r}.")
+    w, h = int(parts[0]), int(parts[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"--image-size dimensions must be positive, got {w}x{h}.")
+    return (w, h)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1770,16 +2038,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--q-acc", type=float, default=DEFAULT_RTS_Q_ACC)
     parser.add_argument("--min-conf", type=float, default=DEFAULT_RTS_MIN_CONF)
     parser.add_argument("--max-bridge-s", type=float, default=DEFAULT_RTS_MAX_BRIDGE_S)
+    parser.add_argument(
+        "--image-size",
+        default=None,
+        help="Optional frame size as WxH (e.g. 960x540); auto-probed from frames/ when omitted.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for opt-in close-contact bone-gated RTS Kalman smoothing."""
+    from gaze_analysis.config import frame_image_size
+
     args = build_arg_parser().parse_args(argv)
     cam_dir: Path = args.camera_dir
     pose_df = pd.read_csv(cam_dir / args.pose_input)
     tracks_path = cam_dir / args.tracks_input
     tracks_df = pd.read_csv(tracks_path) if tracks_path.exists() else None
+    resolved_size = _parse_image_size(args.image_size)
+    if resolved_size is None and (cam_dir / "frames").is_dir():
+        probed = frame_image_size(cam_dir, (0, 0))
+        if probed != (0, 0):
+            resolved_size = probed
     smoothed, stats = smooth_pose_table_rts(
         pose_df,
         tracks_df,
@@ -1789,6 +2069,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         q_acc=args.q_acc,
         min_conf=args.min_conf,
         max_bridge_s=args.max_bridge_s,
+        image_size=resolved_size,
     )
     smoothed.to_csv(cam_dir / args.pose_output, index=False)
     (cam_dir / args.summary_output).write_text(

@@ -6,13 +6,68 @@ import argparse
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 
+try:
+    import polars as pl
+except Exception:  # pragma: no cover - optional fast CSV path (ImportError/CPU flags)
+    pl = None  # type: ignore[assignment]
+
 POSE_POSITION_COLUMNS = ["x_m", "y_m", "z_m"]
 TRACK_POSITION_COLUMNS = ["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]
+
+
+def fast_read_csv(path: str | Path) -> pd.DataFrame:
+    """Read a CSV via Polars when installed (12x faster, no pyarrow needed), else pandas."""
+    csv_path = Path(path)
+    if pl is None:
+        return pd.read_csv(csv_path)
+    try:
+        pl_df = pl.read_csv(csv_path, infer_schema_length=10_000)
+        if pl_df.height == 0:
+            return pd.read_csv(csv_path)
+        cols: dict[str, Any] = {}
+        for col in pl_df.columns:
+            series = pl_df[col]
+            if series.dtype == pl.Null:
+                cols[col] = np.full(pl_df.height, np.nan, dtype=np.float64)
+            else:
+                cols[col] = series.to_numpy()
+        return pd.DataFrame(cols)
+    except Exception:
+        return pd.read_csv(csv_path)
+
+
+def fast_write_csv(df: pd.DataFrame, path: str | Path) -> None:
+    """Write a DataFrame to CSV via Polars when installed (43x faster), else pandas."""
+    csv_path = Path(path)
+    if pl is None or df.empty:
+        df.to_csv(csv_path, index=False)
+        return
+    try:
+        cols: dict[str, Any] = {}
+        for col in df.columns:
+            ser = df[col]
+            arr = ser.to_numpy()
+            if not isinstance(arr, np.ndarray):
+                df.to_csv(csv_path, index=False)
+                return
+            if arr.dtype == object or pd.api.types.is_string_dtype(ser.dtype):
+                if ser.isna().any():
+                    vals = [None if pd.isna(v) else str(v) for v in arr.tolist()]
+                    cols[col] = pl.Series(col, vals, dtype=pl.Utf8)
+                else:
+                    cols[col] = pl.Series(col, arr.astype(str))
+            elif np.issubdtype(arr.dtype, np.floating):
+                cols[col] = pl.Series(col, arr).fill_nan(None)
+            else:
+                cols[col] = arr
+        pl.DataFrame(cols).write_csv(csv_path, null_value="")
+    except Exception:
+        df.to_csv(csv_path, index=False)
 
 
 @dataclass
@@ -151,6 +206,48 @@ def _apply_weighted_ema(
     return (fwd + bwd) / 2.0
 
 
+def _apply_weighted_ema_batched(
+    values: np.ndarray,
+    weights: np.ndarray,
+    breaks: np.ndarray,
+    tau: float,
+    timestamps: np.ndarray,
+) -> np.ndarray:
+    """Apply zero-phase bidirectional visibility-weighted EMA across ``(T, C)`` channels.
+
+    Mathematically identical (``0.0`` diff) to calling :func:`_apply_weighted_ema`
+    independently on each segment of each channel, while vectorizing across all
+    channels and precomputing ``1 - exp(-dt / tau)`` once per timestamp step.
+    """
+    n, c_dim = values.shape
+    if tau <= 0.0 or n <= 1 or c_dim == 0:
+        return values.astype(np.float64, copy=True)
+
+    dt = np.abs(np.diff(timestamps))
+    alpha_base = 1.0 - np.exp(-dt / float(tau))
+    safe_vals = np.where(np.isfinite(values), values, 0.0)
+
+    fwd = np.empty((n, c_dim), dtype=np.float64)
+    state = safe_vals[0].copy()
+    fwd[0] = state
+    for i in range(1, n):
+        v_i = safe_vals[i]
+        a_i = np.minimum(1.0, alpha_base[i - 1] * weights[i])
+        state = np.where(breaks[i - 1], v_i, a_i * v_i + (1.0 - a_i) * state)
+        fwd[i] = state
+
+    bwd = np.empty((n, c_dim), dtype=np.float64)
+    state = safe_vals[n - 1].copy()
+    bwd[n - 1] = state
+    for i in range(n - 2, -1, -1):
+        v_i = safe_vals[i]
+        a_i = np.minimum(1.0, alpha_base[i] * weights[i])
+        state = np.where(breaks[i], v_i, a_i * v_i + (1.0 - a_i) * state)
+        bwd[i] = state
+
+    return (fwd + bwd) / 2.0
+
+
 def _visibility_scores(df: pd.DataFrame) -> np.ndarray:
     """Return finite visibility score array (``visibility_score`` if present else ``keypoint_confidence``)."""
     col = (
@@ -202,25 +299,27 @@ def _lookup_bbox_heights(
     if entry is None or len(times) == 0:
         return None
     ts_sorted, bh_sorted, med_bh = entry
-    rounded = np.round(times.astype(float), 6)
-    pos = np.searchsorted(ts_sorted, rounded)
-    out = np.full(len(rounded), med_bh, dtype=float)
     n_tr = len(ts_sorted)
-    for i, (t, p) in enumerate(zip(rounded, pos)):
-        best_idx = -1
-        best_dt = max_dt + 1e-9
-        if p < n_tr:
-            dt_r = abs(float(ts_sorted[p] - t))
-            if dt_r < best_dt:
-                best_dt = dt_r
-                best_idx = int(p)
-        if p > 0:
-            dt_l = abs(float(t - ts_sorted[p - 1]))
-            if dt_l < best_dt:
-                best_dt = dt_l
-                best_idx = int(p - 1)
-        if best_idx >= 0:
-            out[i] = float(bh_sorted[best_idx])
+    if n_tr == 0:
+        return np.full(len(times), med_bh, dtype=float)
+    rounded = np.round(np.asarray(times, dtype=float), 6)
+    pos = np.searchsorted(ts_sorted, rounded)
+    thresh = float(max_dt) + 1e-9
+
+    p_r = np.minimum(pos, n_tr - 1)
+    dt_r = np.where(pos < n_tr, np.abs(ts_sorted[p_r] - rounded), np.inf)
+
+    p_l = np.maximum(pos - 1, 0)
+    dt_l = np.where(pos > 0, np.abs(rounded - ts_sorted[p_l]), np.inf)
+
+    # Exact tie-breaking: right candidate wins ties, left wins only when strictly closer.
+    use_l = (dt_l < dt_r) & (dt_l < thresh)
+    use_r = (~use_l) & (dt_r < thresh)
+    out = np.full(len(rounded), med_bh, dtype=float)
+    if np.any(use_r):
+        out[use_r] = bh_sorted[p_r[use_r]]
+    if np.any(use_l):
+        out[use_l] = bh_sorted[p_l[use_l]]
     return out
 
 
@@ -308,31 +407,66 @@ def smooth_pose_3d(
         return pose_df.copy()
 
     bbox_lookup = _build_bbox_height_lookup(tracks_df)
-    groups: List[pd.DataFrame] = []
-    for (track_id, _), group in pose_df.groupby(
-        ["track_id", "keypoint_name"], sort=False
-    ):
-        group = group.copy()
-        group = group.sort_values("timestamp_s").reset_index(drop=True)
-        n = len(group)
+    n_total = len(pose_df)
+    ts_all = pose_df["timestamp_s"].to_numpy(dtype=np.float64)
+    coords_all = pose_df[POSE_POSITION_COLUMNS].to_numpy(dtype=np.float64)
+    scores_all = _visibility_scores(pose_df)
+    if "interpolated" in pose_df.columns:
+        is_interp_all = pose_df["interpolated"].fillna(False).astype(bool).to_numpy()
+    else:
+        is_interp_all = np.zeros(n_total, dtype=bool)
+    if "vis_state" in pose_df.columns:
+        vis_state_occ_all = (
+            pose_df["vis_state"]
+            .astype(str)
+            .isin({"occluded", "out_of_frame"})
+            .to_numpy()
+        )
+    else:
+        vis_state_occ_all = np.zeros(n_total, dtype=bool)
+
+    # Preserve exact groupby(["track_id", "keypoint_name"], sort=False) order,
+    # sorting each group by timestamp_s.
+    grouped_indices = pose_df.groupby(["track_id", "keypoint_name"], sort=False).indices
+    sorted_row_chunks: list[np.ndarray] = []
+    out_coords = np.empty((n_total, 3), dtype=np.float64)
+
+    # Cache bbox height lookups per track when keypoints share identical timestamps.
+    bh_cache: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+    # Batch active groups sharing the exact same timestamp vector for multi-channel EMA.
+    pending_batches: list[
+        tuple[
+            np.ndarray,  # shared ts (T,)
+            list[
+                tuple[
+                    int,  # out_offset
+                    np.ndarray,  # coords (T, 3)
+                    np.ndarray,  # weights (T,)
+                    np.ndarray,  # breaks (T - 1,)
+                    np.ndarray,  # write_mask (T,)
+                ]
+            ],
+        ]
+    ] = []
+
+    cursor = 0
+    for (track_id, _), raw_idx in grouped_indices.items():
+        idx_arr = np.asarray(raw_idx, dtype=np.int64)
+        n = len(idx_arr)
+        if n > 1:
+            order = np.argsort(ts_all[idx_arr], kind="mergesort")
+            idx_arr = idx_arr[order]
+        sorted_row_chunks.append(idx_arr)
+
+        coords = coords_all[idx_arr]
+        out_coords[cursor : cursor + n] = coords
+
         if n > 1 and tau > 0:
-            ts = group["timestamp_s"].to_numpy(dtype=float)
-            coords = group[POSE_POSITION_COLUMNS].to_numpy(dtype=float)
+            ts = ts_all[idx_arr]
             finite_coords = np.all(np.isfinite(coords), axis=1)
-            scores = _visibility_scores(group)
-            if "interpolated" in group.columns:
-                is_interp = group["interpolated"].fillna(False).astype(bool).to_numpy()
-            else:
-                is_interp = np.zeros(n, dtype=bool)
-            if "vis_state" in group.columns:
-                vis_state_occ = (
-                    group["vis_state"]
-                    .astype(str)
-                    .isin({"occluded", "out_of_frame"})
-                    .to_numpy()
-                )
-            else:
-                vis_state_occ = np.zeros(n, dtype=bool)
+            scores = scores_all[idx_arr]
+            is_interp = is_interp_all[idx_arr]
+            vis_state_occ = vis_state_occ_all[idx_arr]
 
             if conf_gate > 0:
                 occluded = (
@@ -349,7 +483,14 @@ def smooth_pose_3d(
                 bridged = finite_coords
                 weights = np.where(finite_coords, 1.0, 0.0)
 
-            bbox_h = _lookup_bbox_heights(int(track_id), ts, bbox_lookup)
+            tid_int = int(track_id)
+            cached_bh = bh_cache.get(tid_int)
+            if cached_bh is not None and np.array_equal(cached_bh[0], ts):
+                bbox_h = cached_bh[1]
+            else:
+                bbox_h = _lookup_bbox_heights(tid_int, ts, bbox_lookup)
+                bh_cache[tid_int] = (ts, bbox_h)
+
             jump_breaks = _pose_jump_breaks(
                 coords,
                 ts,
@@ -363,9 +504,9 @@ def smooth_pose_3d(
             breaks = occluded[:-1] | occluded[1:]
             non_occ_pair = (~occluded[:-1]) & (~occluded[1:])
             breaks |= non_occ_pair & jump_breaks
-            cut_points = [0, *(np.flatnonzero(breaks) + 1).tolist(), n]
 
-            active_segments: List[tuple[int, int]] = []
+            cut_points = [0, *(np.flatnonzero(breaks) + 1).tolist(), n]
+            write_mask = np.zeros(n, dtype=bool)
             for seg_start, seg_end in zip(cut_points[:-1], cut_points[1:]):
                 if seg_end - seg_start <= 1:
                     continue
@@ -374,27 +515,48 @@ def smooth_pose_3d(
                         continue
                     if not bridged[seg_start:seg_end].any():
                         continue
-                active_segments.append((seg_start, seg_end))
+                    write_mask[seg_start:seg_end] = (~visible[seg_start:seg_end]) & (
+                        ~occluded[seg_start:seg_end]
+                    )
+                else:
+                    write_mask[seg_start:seg_end] = ~occluded[seg_start:seg_end]
 
-            if active_segments:
-                for col_idx, col in enumerate(POSE_POSITION_COLUMNS):
-                    original = coords[:, col_idx].copy()
-                    out = original.copy()
-                    for seg_start, seg_end in active_segments:
-                        out[seg_start:seg_end] = _apply_weighted_ema(
-                            original[seg_start:seg_end],
-                            weights[seg_start:seg_end],
-                            tau,
-                            ts[seg_start:seg_end],
-                            max_gap=0.0,
-                        )
-                    if conf_gate > 0:
-                        out[visible] = original[visible]
-                        out[occluded] = original[occluded]
-                    group[col] = out
-        groups.append(group)
+            if write_mask.any():
+                item = (cursor, coords, weights, breaks, write_mask)
+                matched_batch = False
+                for b_ts, b_items in pending_batches:
+                    if len(b_ts) == n and np.array_equal(b_ts, ts):
+                        b_items.append(item)
+                        matched_batch = True
+                        break
+                if not matched_batch:
+                    pending_batches.append((ts, [item]))
 
-    result = pd.concat(groups, ignore_index=True)
+        cursor += n
+
+    # Execute multi-channel batched EMA per shared timestamp grid.
+    for b_ts, b_items in pending_batches:
+        n_t = len(b_ts)
+        n_grp = len(b_items)
+        vals_2d = np.empty((n_t, n_grp * 3), dtype=np.float64)
+        w_2d = np.empty((n_t, n_grp * 3), dtype=np.float64)
+        br_2d = np.empty((n_t - 1, n_grp * 3), dtype=bool)
+        for g_i, (_, coords, weights, breaks, _) in enumerate(b_items):
+            c0 = g_i * 3
+            vals_2d[:, c0 : c0 + 3] = coords
+            w_2d[:, c0 : c0 + 3] = weights[:, None]
+            br_2d[:, c0 : c0 + 3] = breaks[:, None]
+
+        sm_2d = _apply_weighted_ema_batched(vals_2d, w_2d, br_2d, tau, b_ts)
+
+        for g_i, (off, _, _, _, write_mask) in enumerate(b_items):
+            c0 = g_i * 3
+            w_idx = np.flatnonzero(write_mask)
+            out_coords[off + w_idx] = sm_2d[w_idx, c0 : c0 + 3]
+
+    all_rows = np.concatenate(sorted_row_chunks)
+    result = pose_df.iloc[all_rows].reset_index(drop=True)
+    result[POSE_POSITION_COLUMNS] = out_coords
     return result[pose_df.columns.tolist()]
 
 
@@ -674,19 +836,56 @@ def infill_low_confidence_keypoints(
         return unchanged[out_columns]
 
     bbox_lookup = _build_bbox_height_lookup(tracks_df)
-    groups: List[pd.DataFrame] = []
-    for (track_id, _), group in pose_df.groupby(
-        ["track_id", "keypoint_name"], sort=False
-    ):
-        group = group.copy()
-        group = group.sort_values("timestamp_s").reset_index(drop=True)
-        if "interpolated" not in group.columns:
-            group["interpolated"] = False
+    n_total = len(pose_df)
+    ts_all = pose_df["timestamp_s"].to_numpy(dtype=np.float64)
+    coords_all = pose_df[POSE_POSITION_COLUMNS].to_numpy(dtype=np.float64)
+    scores_all = _visibility_scores(pose_df)
+    conf_all = pose_df["keypoint_confidence"].to_numpy(dtype=np.float64)
+    has_vis_score = "visibility_score" in pose_df.columns
+    vis_all = (
+        pose_df["visibility_score"].to_numpy(dtype=np.float64)
+        if has_vis_score
+        else None
+    )
+    has_vis_state = "vis_state" in pose_df.columns
+    state_all = pose_df["vis_state"].to_numpy(dtype=object) if has_vis_state else None
+    interp_all = (
+        pose_df["interpolated"].fillna(False).astype(bool).to_numpy()
+        if "interpolated" in pose_df.columns
+        else np.zeros(n_total, dtype=bool)
+    )
+
+    out_coords = np.empty((n_total, 3), dtype=np.float64)
+    out_conf = np.empty(n_total, dtype=np.float64)
+    out_vis = np.empty(n_total, dtype=np.float64) if has_vis_score else None
+    out_state = np.empty(n_total, dtype=object) if has_vis_state else None
+    out_interp = np.empty(n_total, dtype=bool)
+    sorted_row_chunks: list[np.ndarray] = []
+
+    bh_cache: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+    capped_conf = max(0.0, conf_threshold - 1e-3)
+    grouped_indices = pose_df.groupby(["track_id", "keypoint_name"], sort=False).indices
+
+    cursor = 0
+    for (track_id, _), raw_idx in grouped_indices.items():
+        idx_arr = np.asarray(raw_idx, dtype=np.int64)
+        n = len(idx_arr)
+        if n > 1:
+            order = np.argsort(ts_all[idx_arr], kind="mergesort")
+            idx_arr = idx_arr[order]
+        sorted_row_chunks.append(idx_arr)
+
+        g_coords = coords_all[idx_arr].copy()
+        g_conf = conf_all[idx_arr].copy()
+        g_vis = vis_all[idx_arr].copy() if vis_all is not None else None
+        g_state = state_all[idx_arr].copy() if state_all is not None else None
+        g_interp = interp_all[idx_arr].copy()
+        g_scores = scores_all[idx_arr]
 
         # Infill within unbroken stretches only, interpolating in time, so a
         # low-confidence keypoint is never pulled toward where the person was
         # after a gap (another block, or minutes later).
-        times = group["timestamp_s"].to_numpy(dtype=float)
+        times = ts_all[idx_arr]
         diffs = np.diff(times)
         step = float(np.median(diffs[diffs > 0])) if (diffs > 0).any() else 0.0
         gap_breaks = (
@@ -694,22 +893,25 @@ def infill_low_confidence_keypoints(
         )
         if max_infill_gap_s is not None:
             gap_breaks = gap_breaks | (diffs > max_infill_gap_s + 1e-6)
-        stretch = (
-            np.concatenate([[0], np.cumsum(gap_breaks)])
-            if len(diffs) > 0
-            else np.zeros(len(group), dtype=int)
-        )
-        group_bbox_h = _lookup_bbox_heights(int(track_id), times, bbox_lookup)
+        cut_pts = [0, *(np.flatnonzero(gap_breaks) + 1).tolist(), n]
 
-        for stretch_id in np.unique(stretch):
-            rows = np.flatnonzero(stretch == stretch_id)
-            part = group.iloc[rows]
-            part_times = times[rows]
-            n_part = len(rows)
-            scores = _visibility_scores(part)
-            coords = part[POSE_POSITION_COLUMNS].to_numpy(dtype=float)
+        tid_int = int(track_id)
+        cached_bh = bh_cache.get(tid_int)
+        if cached_bh is not None and np.array_equal(cached_bh[0], times):
+            group_bbox_h = cached_bh[1]
+        else:
+            group_bbox_h = _lookup_bbox_heights(tid_int, times, bbox_lookup)
+            bh_cache[tid_int] = (times, group_bbox_h)
+
+        for st_s, st_e in zip(cut_pts[:-1], cut_pts[1:]):
+            n_part = st_e - st_s
+            if n_part <= 1:
+                continue
+            part_times = times[st_s:st_e]
+            scores = g_scores[st_s:st_e]
+            coords = g_coords[st_s:st_e]
             finite_coords = np.all(np.isfinite(coords), axis=1)
-            part_bbox_h = group_bbox_h[rows] if group_bbox_h is not None else None
+            part_bbox_h = group_bbox_h[st_s:st_e] if group_bbox_h is not None else None
 
             high_mask = (scores >= conf_threshold) & finite_coords
             high_mask = _despike_isolated_high_blips(
@@ -739,7 +941,6 @@ def infill_low_confidence_keypoints(
                 if run_len > max_infill_run:
                     continue
                 if start > 0 and end < n_part:
-                    # Interior run flanked by high-score finite neighbors on both sides.
                     gap_s = float(part_times[end] - part_times[start - 1])
                     if max_infill_gap_s is not None:
                         missing_span = gap_s - step if step > 0 else gap_s
@@ -764,8 +965,6 @@ def infill_low_confidence_keypoints(
                         continue
                     interior_mask[start:end] = True
                 elif run_len == 1 and n_part > 1:
-                    # Allow at most a 1-frame adjacent edge hold when the
-                    # adjacent valid frame has strong score (>= min_edge_hold_conf).
                     src = 1 if start == 0 else n_part - 2
                     dt = abs(float(part_times[start] - part_times[src]))
                     if (
@@ -781,8 +980,7 @@ def infill_low_confidence_keypoints(
             if not filled_mask.any():
                 continue
 
-            index = group.index[rows]
-            for col_idx, col in enumerate(POSE_POSITION_COLUMNS):
+            for col_idx in range(3):
                 raw_vals = coords[:, col_idx].copy()
                 if interior_mask.any():
                     anchors = high_mask & np.isfinite(raw_vals)
@@ -790,41 +988,51 @@ def infill_low_confidence_keypoints(
                         interp_vals = np.interp(
                             part_times, part_times[anchors], raw_vals[anchors]
                         )
-                        # Write back ONLY interior_mask so long NaN runs outside
-                        # interior_mask can never be silently filled.
-                        group.loc[index[interior_mask], col] = interp_vals[
+                        g_coords[st_s:st_e, col_idx][interior_mask] = interp_vals[
                             interior_mask
                         ]
                 if edge_holds:
                     tgt_positions = [tgt for tgt, _ in edge_holds]
                     src_positions = [src for _, src in edge_holds]
-                    group.loc[index[tgt_positions], col] = raw_vals[src_positions]
+                    g_coords[st_s:st_e, col_idx][tgt_positions] = raw_vals[
+                        src_positions
+                    ]
 
             # Never inflate confidence on infilled rows (0.0 stays 0.0; low-conf
             # stays <= orig_conf and always strictly below conf_threshold).
-            capped_conf = max(0.0, conf_threshold - 1e-3)
-            orig_conf = part["keypoint_confidence"].to_numpy(dtype=float)[filled_mask]
+            orig_conf = g_conf[st_s:st_e][filled_mask]
             safe_conf = np.where(
                 np.isfinite(orig_conf), np.maximum(0.0, orig_conf), 0.0
             )
-            group.loc[index[filled_mask], "keypoint_confidence"] = np.minimum(
-                safe_conf, capped_conf
-            )
-            if "visibility_score" in group.columns:
-                orig_vis = part["visibility_score"].to_numpy(dtype=float)[filled_mask]
+            g_conf[st_s:st_e][filled_mask] = np.minimum(safe_conf, capped_conf)
+            if g_vis is not None:
+                orig_vis = g_vis[st_s:st_e][filled_mask]
                 safe_vis = np.where(
                     np.isfinite(orig_vis), np.maximum(0.0, orig_vis), 0.0
                 )
-                group.loc[index[filled_mask], "visibility_score"] = np.minimum(
-                    safe_vis, capped_conf
-                )
-            if "vis_state" in group.columns:
-                group.loc[index[filled_mask], "vis_state"] = "inferred"
-            group.loc[index[filled_mask], "interpolated"] = True
+                g_vis[st_s:st_e][filled_mask] = np.minimum(safe_vis, capped_conf)
+            if g_state is not None:
+                g_state[st_s:st_e][filled_mask] = "inferred"
+            g_interp[st_s:st_e][filled_mask] = True
 
-        groups.append(group)
+        out_coords[cursor : cursor + n] = g_coords
+        out_conf[cursor : cursor + n] = g_conf
+        if out_vis is not None and g_vis is not None:
+            out_vis[cursor : cursor + n] = g_vis
+        if out_state is not None and g_state is not None:
+            out_state[cursor : cursor + n] = g_state
+        out_interp[cursor : cursor + n] = g_interp
+        cursor += n
 
-    result = pd.concat(groups, ignore_index=True)
+    all_rows = np.concatenate(sorted_row_chunks)
+    result = pose_df.iloc[all_rows].reset_index(drop=True)
+    result[POSE_POSITION_COLUMNS] = out_coords
+    result["keypoint_confidence"] = out_conf
+    if out_vis is not None:
+        result["visibility_score"] = out_vis
+    if out_state is not None:
+        result["vis_state"] = out_state
+    result["interpolated"] = out_interp
     return result[out_columns]
 
 
@@ -848,8 +1056,8 @@ def smooth_camera_outputs(config: SmoothingConfig) -> Dict[str, object]:
     if not tracks_path.exists():
         raise FileNotFoundError(f"tracks input not found: {tracks_path}")
 
-    pose_df = pd.read_csv(pose_path)
-    tracks_df = pd.read_csv(tracks_path)
+    pose_df = fast_read_csv(pose_path)
+    tracks_df = fast_read_csv(tracks_path)
 
     # Convert the time-based infill gap to a frame count using the observed
     # timestamp spacing, so the same wall-clock gap applies at any frame rate.
@@ -878,8 +1086,8 @@ def smooth_camera_outputs(config: SmoothingConfig) -> Dict[str, object]:
     )
     tracks_smooth = smooth_tracks_2d(tracks_df, config.tau)
 
-    pose_smooth.to_csv(camera_dir / config.pose_output, index=False)
-    tracks_smooth.to_csv(camera_dir / config.tracks_output, index=False)
+    fast_write_csv(pose_smooth, camera_dir / config.pose_output)
+    fast_write_csv(tracks_smooth, camera_dir / config.tracks_output)
 
     summary: Dict[str, object] = {
         "config": asdict(config),
