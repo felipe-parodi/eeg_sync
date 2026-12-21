@@ -1052,3 +1052,36 @@ def test_expk_prd_modules_run_with_torch_transformers_safetensors_blocked(
         env={**os.environ, "PYTHONPATH": repo_src},
     )
     assert "OK" in proc.stdout
+
+
+def test_pose_metrics_handles_single_track_block_without_dtype_merge_error() -> None:
+    """Block with 0 parent rows and >0 child rows must not crash _proximity_from_centroids."""
+    rows = []
+    for fidx in range(10):
+        ts = fidx * 0.2
+        for kp, x, y in (
+            ("kp_005", 290.0, 150.0),
+            ("kp_006", 310.0, 150.0),
+            ("kp_011", 290.0, 210.0),
+            ("kp_012", 310.0, 210.0),
+        ):
+            rows.append(
+                {
+                    "frame_idx": fidx,
+                    "timestamp_s": ts,
+                    "track_id": 1,
+                    "track_label": "child",
+                    "keypoint_name": kp,
+                    "x_m": x,
+                    "y_m": y,
+                    "z_m": 0.0,
+                    "keypoint_confidence": 0.9,
+                    "visibility_score": 0.9,
+                }
+            )
+    pose_df = pd.DataFrame(rows)
+    blocks = [GazeSessionBlock(name="storybook", start_s=0.0, end_s=2.0)]
+    res = pose_metrics.compute_per_block_metrics(pose_df, blocks, frame_rate=5.0)
+    assert len(res["block_stats"]) == 1
+    assert res["block_stats"][0]["frames_with_both"] == 0
+    assert res["proximity_df"].empty
