@@ -154,4 +154,5 @@ def test_startup_starts_recalculation_in_the_background(
     thread.join(timeout=5)
 
     assert calls and calls[0][0][0] == portal_app.JOB_ROOT
-    assert calls[0][1]["lock"] is portal_app.JOB_RUN_LOCK
+    assert calls[0][1]["lock"] is portal_app.METRICS_REFRESH_LOCK
+    assert calls[0][1]["lock"] is not portal_app.JOB_RUN_LOCK

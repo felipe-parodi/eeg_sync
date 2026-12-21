@@ -263,7 +263,7 @@ def test_build_submission_metadata_preserves_raw_and_parsed_inputs() -> None:
     )
     assert metadata["processing"]["include_gaze"] is True
     assert metadata["processing"]["analysis_window_only"] is True
-    assert metadata["processing"]["compression_encoders"] == ["h264_nvenc"]
+    assert metadata["processing"]["compression_encoders"] == ["h264_nvenc", "libx264"]
     assert metadata["processing"]["frame_rate"] == PORTAL_DEFAULT_FRAME_RATE
     assert metadata["processing"]["max_persons"] == PORTAL_DEFAULT_MAX_PERSONS
     assert metadata["processing"]["pose_model"] == PORTAL_DEFAULT_MODEL_PATH
@@ -382,8 +382,8 @@ def test_build_ffmpeg_command_uses_hardware_encoder_profile() -> None:
     assert command[-1] == "compressed.mp4"
 
 
-def test_portal_compression_requires_nvenc_by_default() -> None:
-    assert CompressionSettings().encoder_order == ("h264_nvenc",)
+def test_portal_compression_prefers_nvenc_with_libx264_fallback() -> None:
+    assert CompressionSettings().encoder_order == ("h264_nvenc", "libx264")
 
 
 def test_build_processing_steps_passes_explicit_pipeline_inputs(tmp_path: Path) -> None:

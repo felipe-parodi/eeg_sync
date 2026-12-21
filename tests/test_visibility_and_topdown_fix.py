@@ -937,7 +937,7 @@ def test_shared_depth_cache_roundtrip_keypoint_sampling_and_gaze_reuse(
 
 def test_pose_metrics_visibility_diagnostics_and_unchanged_verdict() -> None:
     """pose_metrics emits additive vis columns without altering quality_verdict."""
-    assert METRICS_VERSION == "2026-12-18"
+    assert METRICS_VERSION == "2026-12-19"
 
     n_fr = 40
     p_seq = [_upright_skeleton(cx=250.0, top_y=100.0, conf=0.90) for _ in range(n_fr)]

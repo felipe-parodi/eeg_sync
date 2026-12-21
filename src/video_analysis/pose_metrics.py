@@ -9,8 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -18,12 +19,25 @@ import pandas as pd
 
 from gaze_analysis.config import SessionBlock, load_session_config
 from gaze_analysis.synchrony import (
+    _TORSO_KEYPOINTS,
+    SYNC_COLUMNS,
+    SYNC_CONF_MIN,
+    SYNC_SHIFT_STEP_S,
+    SYNC_WINDOW_S,
+    XCORR_CHANCE_SHIFT_S,
     XCORR_COLUMNS,
+    _body_energy,
+    _chance_shifts,
+    _compute_velocity,
+    _frame_interval,
+    _keypoint_grids,
+    _lag0_windows,
+    _SpeedRuns,
+    _torso_centroid,
+    _torso_length,
+    _windowed_xcorr,
     chance_summary,
-    compute_movement_sync,
-    compute_movement_xcorr,
-    compute_movement_xcorr_chance,
-    compute_torso_proximity,
+    contiguous_runs,
 )
 from video_inference.visibility import VISIBILITY_VERSION
 
@@ -82,7 +96,11 @@ MIN_RULER_FRAMES = 50
 # 2026-12-18: calibrated multi-cue visibility promoted into pose confidence,
 # adaptive-offset torso centroid (prevents vertical jumps when hips occlude),
 # and bridged-inferred velocity guard in whole-body movement synchrony.
-METRICS_VERSION = "2026-12-18"
+# 2026-12-19: exact half-open block_frames count, conditional visibility_version
+# provenance ("raw_confidence" when visibility_score is absent), and mixed-
+# support gaze chance pooling.
+METRICS_VERSION = "2026-12-19"
+RAW_CONFIDENCE_VISIBILITY_VERSION = "raw_confidence"
 
 # Per camera: one synchrony chance level per task (pieces joined).
 TASK_SYNC_CHANCE_CSV = "pose_metrics_task_sync_chance.csv"
@@ -127,7 +145,7 @@ def block_coverage(
         Coverage counts, the share of block frames with both people, and a
         ``low_coverage`` flag.
     """
-    block_frames = int(round((block.end_s - block.start_s) * frame_rate)) + 1
+    block_frames = max(1, int(round((block.end_s - block.start_s) * frame_rate)))
     times = block_pose.groupby("track_id")["timestamp_s"].apply(
         lambda t: set(np.round(t.to_numpy(float) * frame_rate).astype(int))
     )
@@ -329,6 +347,240 @@ def body_scaled_proximity(
     }
 
 
+def _visibility_version_for_pose(pose_df: pd.DataFrame) -> str:
+    """Return ``VISIBILITY_VERSION`` only when ``visibility_score`` is present."""
+    if "visibility_score" not in pose_df.columns:
+        return RAW_CONFIDENCE_VISIBILITY_VERSION
+    if not pose_df.empty:
+        scores = pd.to_numeric(pose_df["visibility_score"], errors="coerce")
+        if not scores.notna().any():
+            return RAW_CONFIDENCE_VISIBILITY_VERSION
+    return VISIBILITY_VERSION
+
+
+@dataclass
+class _PrecomputedPoseGrids:
+    """Pre-pivoted keypoint arrays shared across blocks and task chance."""
+
+    frames: np.ndarray
+    timestamps: np.ndarray
+    parent: Tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        Optional[np.ndarray],
+        Optional[np.ndarray],
+    ]
+    child: Tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        Optional[np.ndarray],
+        Optional[np.ndarray],
+    ]
+
+
+def _precompute_pose_grids(
+    pose_df: pd.DataFrame,
+    parent_id: int,
+    child_id: int,
+) -> Optional[_PrecomputedPoseGrids]:
+    """Pivot parent and child keypoint grids once over all both-tracked frames."""
+    if pose_df.empty:
+        return None
+    times_by_frame = pose_df.groupby("frame_idx")["timestamp_s"].first()
+    tracked = pose_df.groupby("track_id")["frame_idx"].apply(set)
+    if parent_id not in tracked or child_id not in tracked:
+        return None
+    frames = np.array(sorted(tracked[parent_id] & tracked[child_id]))
+    if len(frames) == 0:
+        return None
+    t_all = times_by_frame.reindex(frames).to_numpy(dtype=float)
+    order = np.argsort(t_all)
+    frames, t_all = frames[order], t_all[order]
+    parent_grid = _keypoint_grids(pose_df, parent_id, frames)
+    child_grid = _keypoint_grids(pose_df, child_id, frames)
+    return _PrecomputedPoseGrids(
+        frames=frames,
+        timestamps=t_all,
+        parent=parent_grid,
+        child=child_grid,
+    )
+
+
+def _proximity_from_centroids(
+    torso_pose: pd.DataFrame,
+    parent_c: pd.DataFrame,
+    child_c: pd.DataFrame,
+    parent_id: int,
+    child_id: int,
+) -> pd.DataFrame:
+    """Compute torso proximity from precomputed centroids + torso lengths."""
+    merged = parent_c.merge(child_c, on="frame_idx", suffixes=("_p", "_c"))
+    merged["torso_distance_px"] = np.sqrt(
+        (merged["cx_p"] - merged["cx_c"]) ** 2 + (merged["cy_p"] - merged["cy_c"]) ** 2
+    )
+    lengths = _torso_length(torso_pose, parent_id).merge(
+        _torso_length(torso_pose, child_id),
+        on="frame_idx",
+        how="outer",
+        suffixes=("_p", "_c"),
+    )
+    merged = merged.merge(lengths, on="frame_idx", how="left")
+    return merged[
+        [
+            "frame_idx",
+            "timestamp_s_p",
+            "torso_distance_px",
+            "torso_length_px_p",
+            "torso_length_px_c",
+        ]
+    ].rename(
+        columns={
+            "timestamp_s_p": "timestamp_s",
+            "torso_length_px_p": "parent_torso_px",
+            "torso_length_px_c": "child_torso_px",
+        }
+    )
+
+
+def _speed_runs_from_centroids(
+    parent_c: pd.DataFrame,
+    child_c: pd.DataFrame,
+    dt: float,
+    window_s: float,
+    max_lag_s: float,
+) -> Optional[_SpeedRuns]:
+    """Build contiguous speed runs once from precomputed torso centroids."""
+    both = (
+        parent_c.merge(child_c, on="frame_idx", suffixes=("_p", "_c"))
+        .sort_values("timestamp_s_p")
+        .reset_index(drop=True)
+    )
+    if both.empty:
+        return None
+    max_lag_frames = max(1, int(np.floor(max_lag_s / dt + 1e-9)))
+    window_frames = max(2 * max_lag_frames + 1, int(round(window_s / dt)))
+    runs = _SpeedRuns([], [], [], [], dt, window_frames, max_lag_frames)
+    run_ids = contiguous_runs(both["timestamp_s_p"].to_numpy(float), dt)
+    columns = ["frame_idx", "timestamp_s", "cx", "cy"]
+    for run_id in np.unique(run_ids):
+        run = both[run_ids == run_id]
+        if len(run) < window_frames:
+            continue
+        parent_v = _compute_velocity(
+            run[["frame_idx", "timestamp_s_p", "cx_p", "cy_p"]].set_axis(
+                columns, axis=1
+            )
+        )
+        child_v = _compute_velocity(
+            run[["frame_idx", "timestamp_s_p", "cx_c", "cy_c"]].set_axis(
+                columns, axis=1
+            )
+        )
+        runs.run_ids.append(int(run_id))
+        runs.timestamps.append(parent_v["timestamp_s"].to_numpy(float))
+        runs.parent_speed.append(parent_v["speed"].to_numpy(float))
+        runs.child_speed.append(child_v["speed"].to_numpy(float))
+    return runs
+
+
+def _xcorr_chance_from_runs(
+    runs: _SpeedRuns, shift_s: float = XCORR_CHANCE_SHIFT_S
+) -> pd.DataFrame:
+    """Compute shifted-child movement xcorr chance reusing existing speed runs."""
+    if not runs.run_ids:
+        return pd.DataFrame(columns=XCORR_COLUMNS)
+    child_all = np.concatenate(runs.child_speed)
+    n = len(child_all)
+    shift = min(int(round(shift_s / runs.dt)), n // 2)
+    shifted = np.roll(child_all, -shift)
+    bounds = np.cumsum([len(s) for s in runs.child_speed])[:-1]
+    return _windowed_xcorr(runs, np.split(shifted, bounds))
+
+
+def _movement_sync_from_grids(
+    grids: Optional[_PrecomputedPoseGrids],
+    sel_mask: np.ndarray,
+    dt: float,
+    *,
+    window_s: float = SYNC_WINDOW_S,
+    conf_min: float = SYNC_CONF_MIN,
+    shift_step_s: float = SYNC_SHIFT_STEP_S,
+    max_shifts: int = 10,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute whole-body movement synchrony & chance from pre-pivoted grids."""
+    empty = pd.DataFrame(columns=SYNC_COLUMNS)
+    if grids is None or not bool(np.any(sel_mask)):
+        return empty, empty.copy()
+
+    t_all = grids.timestamps[sel_mask]
+    px, py, pc, pi, ps = grids.parent
+    cx, cy, cc, ci, cs = grids.child
+    px_s, py_s, pc_s = px[sel_mask], py[sel_mask], pc[sel_mask]
+    pi_s = pi[sel_mask] if pi is not None else None
+    ps_s = ps[sel_mask] if ps is not None else None
+    cx_s, cy_s, cc_s = cx[sel_mask], cy[sel_mask], cc[sel_mask]
+    ci_s = ci[sel_mask] if ci is not None else None
+    cs_s = cs[sel_mask] if cs is not None else None
+
+    window_frames = max(3, int(round(window_s / dt)))
+    run_ids: List[int] = []
+    times: List[np.ndarray] = []
+    parent: List[np.ndarray] = []
+    child: List[np.ndarray] = []
+    labels = contiguous_runs(t_all, dt)
+    for run_id in np.unique(labels):
+        sel = labels == run_id
+        if sel.sum() < window_frames:
+            continue
+        ts = t_all[sel]
+        run_ids.append(int(run_id))
+        times.append(ts)
+        parent.append(
+            _body_energy(
+                px_s[sel],
+                py_s[sel],
+                pc_s[sel],
+                ts,
+                conf_min,
+                interpolated=pi_s[sel] if pi_s is not None else None,
+                vis_state=ps_s[sel] if ps_s is not None else None,
+            )
+        )
+        child.append(
+            _body_energy(
+                cx_s[sel],
+                cy_s[sel],
+                cc_s[sel],
+                ts,
+                conf_min,
+                interpolated=ci_s[sel] if ci_s is not None else None,
+                vis_state=cs_s[sel] if cs_s is not None else None,
+            )
+        )
+    if not run_ids:
+        return empty, empty.copy()
+
+    real = _lag0_windows(run_ids, times, parent, child, window_frames)
+    if real.empty:
+        return real, empty.copy()
+    real_keys = real[["segment_id", "window_start_s"]]
+    child_all = np.concatenate(child)
+    bounds = np.cumsum([len(c) for c in child])[:-1]
+    chance_tables = []
+    for shift in _chance_shifts(len(child_all), dt, shift_step_s, max_shifts):
+        shifted = np.split(np.roll(child_all, -shift), bounds)
+        table = _lag0_windows(run_ids, times, parent, shifted, window_frames)
+        table = table.merge(real_keys, on=["segment_id", "window_start_s"])
+        if len(table) == len(real_keys):
+            chance_tables.append(table.assign(shift_s=round(shift * dt, 6)))
+    if not chance_tables:
+        return real, empty.copy()
+    chance = pd.concat(chance_tables, ignore_index=True)
+    return real, chance
+
+
 def compute_per_block_metrics(
     pose_df: pd.DataFrame,
     blocks: List[SessionBlock],
@@ -356,6 +608,23 @@ def compute_per_block_metrics(
     all_xcorr: List[pd.DataFrame] = []
     all_sync: List[pd.DataFrame] = []
     block_stats: List[Dict[str, Any]] = []
+    precomputed_block_sync: Dict[str, Tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+    table_vis_version = _visibility_version_for_pose(pose_df)
+
+    # Pre-pivot keypoint grids ONCE over all frames falling inside any block
+    # instead of re-pivoting for every block and again for task sync chance.
+    if not pose_df.empty and blocks:
+        in_any_block = pd.Series(False, index=pose_df.index)
+        for block in blocks:
+            in_any_block |= (pose_df["timestamp_s"] >= block.start_s) & (
+                pose_df["timestamp_s"] <= block.end_s
+            )
+        precomputed_grids = _precompute_pose_grids(
+            pose_df[in_any_block], parent_id, child_id
+        )
+    else:
+        precomputed_grids = None
 
     for block in blocks:
         block_pose = pose_df[
@@ -370,19 +639,33 @@ def compute_per_block_metrics(
                 quality_verdict(empty_stats)
             )
             empty_stats["metrics_version"] = METRICS_VERSION
-            empty_stats["visibility_version"] = VISIBILITY_VERSION
+            empty_stats["visibility_version"] = table_vis_version
             block_stats.append(empty_stats)
             continue
 
-        # Torso proximity
-        prox = compute_torso_proximity(block_pose, parent_id, child_id)
+        block_dt = _frame_interval(block_pose)
+
+        # Compute torso centroids ONCE per person per block and reuse across
+        # torso proximity, movement xcorr, and movement xcorr chance.
+        torso_pose = block_pose[block_pose["keypoint_name"].isin(_TORSO_KEYPOINTS)]
+        parent_c = _torso_centroid(torso_pose, parent_id)
+        child_c = _torso_centroid(torso_pose, child_id)
+
+        prox = _proximity_from_centroids(
+            torso_pose, parent_c, child_c, parent_id, child_id
+        )
         if not prox.empty:
             prox["block"] = block.name
             all_proximity.append(prox)
 
-        # Movement cross-correlation
-        xcorr = compute_movement_xcorr(
-            block_pose, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
+        # Movement cross-correlation (real + chance reuse the same speed runs).
+        runs = _speed_runs_from_centroids(
+            parent_c, child_c, block_dt, xcorr_window_s, xcorr_max_lag_s
+        )
+        xcorr = (
+            _windowed_xcorr(runs, runs.child_speed)
+            if runs is not None
+            else pd.DataFrame(columns=XCORR_COLUMNS)
         )
         if not xcorr.empty:
             xcorr["block"] = block.name
@@ -397,25 +680,33 @@ def compute_per_block_metrics(
             stats["proximity_std"] = float(dist.std())
             stats["proximity_median"] = float(dist.median())
             stats["proximity_n_frames"] = len(dist)
-        if not xcorr.empty:
+        if not xcorr.empty and runs is not None:
             stats["xcorr_mean"] = float(xcorr["peak_xcorr"].mean())
             stats["xcorr_std"] = float(xcorr["peak_xcorr"].std())
             stats["lag_mean_s"] = float(xcorr["peak_lag_s"].mean())
             stats["lag_std_s"] = float(xcorr["peak_lag_s"].std())
             stats["xcorr_n_windows"] = len(xcorr)
-            chance = compute_movement_xcorr_chance(
-                block_pose, parent_id, child_id, xcorr_window_s, xcorr_max_lag_s
-            )
+            chance = _xcorr_chance_from_runs(runs)
             if not chance.empty:
                 stats["xcorr_chance_mean"] = float(chance["peak_xcorr"].mean())
                 stats["xcorr_minus_chance"] = (
                     stats["xcorr_mean"] - stats["xcorr_chance_mean"]
                 )
-        # Whole-body movement synchrony (the reported measure).
-        sync, sync_chance = compute_movement_sync(block_pose, parent_id, child_id)
+        # Whole-body movement synchrony (reusing pre-pivoted keypoint grids).
+        if precomputed_grids is not None:
+            block_mask = (precomputed_grids.timestamps >= block.start_s) & (
+                precomputed_grids.timestamps <= block.end_s
+            )
+            sync, sync_chance = _movement_sync_from_grids(
+                precomputed_grids, block_mask, block_dt
+            )
+        else:
+            sync = pd.DataFrame(columns=SYNC_COLUMNS)
+            sync_chance = pd.DataFrame(columns=SYNC_COLUMNS)
+        precomputed_block_sync[block.name] = (sync, sync_chance)
         if not sync.empty:
-            sync["block"] = block.name
-            all_sync.append(sync)
+            sync_with_block = sync.assign(block=block.name)
+            all_sync.append(sync_with_block)
             stats["sync_mean"] = float(sync["sync_r"].mean())
             stats["sync_std"] = float(sync["sync_r"].std())
             stats["sync_n_windows"] = len(sync)
@@ -427,7 +718,7 @@ def compute_per_block_metrics(
                 )
         stats["quality_verdict"], stats["quality_reasons"] = quality_verdict(stats)
         stats["metrics_version"] = METRICS_VERSION
-        stats["visibility_version"] = VISIBILITY_VERSION
+        stats["visibility_version"] = _visibility_version_for_pose(block_pose)
         block_stats.append(stats)
 
     proximity_df = (
@@ -442,7 +733,13 @@ def compute_per_block_metrics(
 
     sync_df = pd.concat(all_sync, ignore_index=True) if all_sync else pd.DataFrame()
     task_chance = compute_task_sync_chance(
-        pose_df, blocks, sync_df, parent_id, child_id
+        pose_df,
+        blocks,
+        sync_df,
+        parent_id,
+        child_id,
+        precomputed_grids=precomputed_grids,
+        precomputed_block_sync=precomputed_block_sync,
     )
 
     return {
@@ -467,6 +764,11 @@ def compute_task_sync_chance(
     sync_df: pd.DataFrame,
     parent_id: int = 0,
     child_id: int = 1,
+    *,
+    precomputed_grids: Optional[_PrecomputedPoseGrids] = None,
+    precomputed_block_sync: Optional[
+        Dict[str, Tuple[pd.DataFrame, pd.DataFrame]]
+    ] = None,
 ) -> pd.DataFrame:
     """Synchrony chance level per task, over all of the task's pieces at once.
 
@@ -490,6 +792,10 @@ def compute_task_sync_chance(
             by ``compute_per_block_metrics``.
         parent_id: Track ID for the parent.
         child_id: Track ID for the child.
+        precomputed_grids: Optional pre-pivoted keypoint grids from
+            ``compute_per_block_metrics`` (avoids re-pivoting per task).
+        precomputed_block_sync: Optional per-block ``(real, chance)`` map from
+            ``compute_per_block_metrics`` (reused directly for 1-piece tasks).
 
     Returns:
         One row per task with windows: ``TASK_SYNC_CHANCE_COLUMNS``.
@@ -497,6 +803,14 @@ def compute_task_sync_chance(
     tasks: Dict[str, List[SessionBlock]] = {}
     for block in blocks:
         tasks.setdefault(task_name(block.name), []).append(block)
+    grids = precomputed_grids
+    if grids is None and not pose_df.empty and blocks:
+        in_any = pd.Series(False, index=pose_df.index)
+        for block in blocks:
+            in_any |= (pose_df["timestamp_s"] >= block.start_s) & (
+                pose_df["timestamp_s"] <= block.end_s
+            )
+        grids = _precompute_pose_grids(pose_df[in_any], parent_id, child_id)
     rows: List[Dict[str, Any]] = []
     for task, parts in tasks.items():
         names = [b.name for b in parts]
@@ -505,12 +819,27 @@ def compute_task_sync_chance(
         piece_windows = sync_df[sync_df["block"].isin(names)]
         if piece_windows.empty:
             continue
-        in_task = pd.Series(False, index=pose_df.index)
-        for block in parts:
-            in_task |= (pose_df["timestamp_s"] >= block.start_s) & (
-                pose_df["timestamp_s"] <= block.end_s
-            )
-        real, chance = compute_movement_sync(pose_df[in_task], parent_id, child_id)
+        if (
+            len(parts) == 1
+            and precomputed_block_sync is not None
+            and parts[0].name in precomputed_block_sync
+        ):
+            real, chance = precomputed_block_sync[parts[0].name]
+        elif grids is not None:
+            in_task_pose = pd.Series(False, index=pose_df.index)
+            in_task_grid = np.zeros(len(grids.timestamps), dtype=bool)
+            for block in parts:
+                in_task_pose |= (pose_df["timestamp_s"] >= block.start_s) & (
+                    pose_df["timestamp_s"] <= block.end_s
+                )
+                in_task_grid |= (grids.timestamps >= block.start_s) & (
+                    grids.timestamps <= block.end_s
+                )
+            task_dt = _frame_interval(pose_df[in_task_pose])
+            real, chance = _movement_sync_from_grids(grids, in_task_grid, task_dt)
+        else:
+            real = pd.DataFrame(columns=SYNC_COLUMNS)
+            chance = pd.DataFrame(columns=SYNC_COLUMNS)
         row: Dict[str, Any] = {
             "task": task,
             "parts": ";".join(names),
@@ -854,10 +1183,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     """CLI entry point."""
     parser = build_arg_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     camera_dir = Path(args.camera_dir)
     config = load_session_config(args.session_config)

@@ -110,10 +110,10 @@ def test_compute_per_block_empty():
 
 def test_block_stats_report_tracking_coverage() -> None:
     """Each block reports how much of it had parent, child, and both."""
-    pose = _make_pose_df(n_frames=100, fps=10.0)  # 0.0 .. 9.9 s
+    pose = _make_pose_df(n_frames=100, fps=10.0)  # 0.0 .. 9.9 s (half-open [0.0, 10.0))
     # Child missing for the second half of the block.
     pose = pose[~((pose.track_id == 1) & (pose.timestamp_s >= 5.0))]
-    blocks = [SessionBlock("task", 0.0, 9.9), SessionBlock("empty", 50.0, 60.0)]
+    blocks = [SessionBlock("task", 0.0, 10.0), SessionBlock("empty", 50.0, 60.0)]
 
     stats = {
         s["block"]: s

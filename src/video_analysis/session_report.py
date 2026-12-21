@@ -106,7 +106,22 @@ def collect_session_rows(session_dir: Path) -> pd.DataFrame:
             for item in _read_json(camera_dir / "gaze_metrics_summary.json") or []
         }
         tracking = _read_json(camera_dir / "two_person_summary.json") or {}
+        # Guard against legacy summaries that recorded duplicate entries for
+        # the same block name (e.g. 4-block summaries with a duplicated block):
+        # keep one row per (camera_id, block), preferring the entry with more
+        # both-tracked frames (ties keep the later entry, matching gaze_blocks).
+        dedup_pose_blocks: dict[str, dict[str, Any]] = {}
         for block_stats in pose_blocks:
+            bname = str(block_stats["block"])
+            prev = dedup_pose_blocks.get(bname)
+            if prev is None:
+                dedup_pose_blocks[bname] = block_stats
+            else:
+                prev_both = int(prev.get("frames_with_both") or 0)
+                curr_both = int(block_stats.get("frames_with_both") or 0)
+                if curr_both >= prev_both:
+                    dedup_pose_blocks[bname] = block_stats
+        for block_stats in dedup_pose_blocks.values():
             row: dict[str, Any] = {
                 "session_id": session_dir.name,
                 "camera_id": camera_dir.name,
@@ -166,10 +181,12 @@ def _task_chance(
 
 
 def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
-    keep = values.notna() & weights.notna() & (weights > 0)
+    vals = pd.to_numeric(values, errors="coerce")
+    wts = pd.to_numeric(weights, errors="coerce")
+    keep = vals.notna() & np.isfinite(vals) & wts.notna() & np.isfinite(wts) & (wts > 0)
     if not keep.any():
         return float("nan")
-    return float((values[keep] * weights[keep]).sum() / weights[keep].sum())
+    return float((vals[keep] * wts[keep]).sum() / wts[keep].sum())
 
 
 def _read_csv(path: Path, **kwargs: Any) -> pd.DataFrame:
@@ -408,17 +425,61 @@ def collect_task_rows(
                         row["sync_minus_chance"] = row["sync_mean"] - chance
 
         if "gaze_n_frames" in parts:
-            weight = parts["gaze_n_frames"]
+            weight = pd.to_numeric(parts["gaze_n_frames"], errors="coerce")
             row["gaze_n_frames"] = int(weight.fillna(0).sum())
-            for col in parts.columns:
-                if col.startswith("gaze_") and col.endswith("_pct"):
-                    row[col] = _weighted_mean(parts[col], weight)
+            chance_weight_base = (
+                pd.to_numeric(parts["gaze_chance_n_frames"], errors="coerce")
+                if "gaze_chance_n_frames" in parts
+                else weight
+            )
+            chance_cols = [
+                col
+                for col in parts.columns
+                if col.startswith("gaze_") and col.endswith("_chance_pct")
+            ]
+            obs_cols = [
+                col
+                for col in parts.columns
+                if col.startswith("gaze_")
+                and col.endswith("_pct")
+                and not col.endswith("_chance_pct")
+            ]
+            for col in obs_cols:
+                row[col] = _weighted_mean(parts[col], weight)
+            if chance_cols:
+                # Short parts (< 40 s) have no gaze chance baseline; pool
+                # chance shares strictly over parts with finite chance values
+                # weighted by their valid chance frames, and record that support.
+                valid_chance_any = pd.Series(False, index=parts.index)
+                for col in chance_cols:
+                    vals = pd.to_numeric(parts[col], errors="coerce")
+                    col_valid = vals.notna() & np.isfinite(vals)
+                    valid_chance_any |= col_valid
+                    eff_w = chance_weight_base.where(col_valid, 0.0)
+                    row[col] = _weighted_mean(vals, eff_w)
+                row["gaze_chance_n_frames"] = int(
+                    chance_weight_base.where(valid_chance_any, 0.0).fillna(0).sum()
+                )
         if "gaze_convergence_n_frames" in parts:
-            weight = parts["gaze_convergence_n_frames"]
+            weight = pd.to_numeric(parts["gaze_convergence_n_frames"], errors="coerce")
             row["gaze_convergence_n_frames"] = int(weight.fillna(0).sum())
-            for col in ("gaze_convergence_mean", "gaze_convergence_chance"):
-                if col in parts:
-                    row[col] = _weighted_mean(parts[col], weight)
+            if "gaze_convergence_mean" in parts:
+                row["gaze_convergence_mean"] = _weighted_mean(
+                    parts["gaze_convergence_mean"], weight
+                )
+            if "gaze_convergence_chance" in parts:
+                conv_chance_base = (
+                    pd.to_numeric(
+                        parts["gaze_convergence_chance_n_frames"], errors="coerce"
+                    )
+                    if "gaze_convergence_chance_n_frames" in parts
+                    else weight
+                )
+                vals = pd.to_numeric(parts["gaze_convergence_chance"], errors="coerce")
+                valid_conv_chance = vals.notna() & np.isfinite(vals)
+                eff_w = conv_chance_base.where(valid_conv_chance, 0.0)
+                row["gaze_convergence_chance"] = _weighted_mean(vals, eff_w)
+                row["gaze_convergence_chance_n_frames"] = int(eff_w.fillna(0).sum())
         row["quality_verdict"], row["quality_reasons"] = quality_verdict(row)
         rows.append(row)
     if not rows:
