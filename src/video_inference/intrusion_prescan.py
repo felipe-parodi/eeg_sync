@@ -14,10 +14,13 @@ import argparse
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +41,9 @@ DEFAULT_MIN_HITS = 3
 DEFAULT_MAX_GAP_S = 10.0
 DEFAULT_SAMPLE_STEP_S = 2.0
 DEFAULT_CLUSTER_LINK_DIAG_FRAC = 0.20
+DEFAULT_SIGLIP_BATCH_SIZE = 32
+
+_MERGE_THREAD_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -510,6 +516,147 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
                 pass
 
 
+@contextmanager
+def _exclusive_file_lock(
+    lock_path: Path, *, timeout_s: float = 15.0, stale_s: float = 60.0
+) -> Iterator[None]:
+    """Cross-process exclusive lock file using atomic ``O_CREAT | O_EXCL``."""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    fd: int | None = None
+    attempt = 0
+    while True:
+        try:
+            fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            )
+            try:
+                os.write(fd, f"{os.getpid()}:{threading.get_ident()}\n".encode())
+            except OSError:
+                pass
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age > float(stale_s):
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for intrusion prescan lock: {lock_path}"
+                )
+            attempt += 1
+            time.sleep(min(0.05, 0.005 * attempt))
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+
+def camera_intrusion_output_path(output_dir: Path, camera_id: str) -> Path:
+    """Return a race-free per-camera output path for parallel intrusion pre-scans."""
+    safe_cam = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(camera_id)).strip("_") or "camera"
+    return Path(output_dir) / f"suspected_intrusions_{safe_cam}.json"
+
+
+def merge_suspected_intrusion_files(
+    input_paths: Sequence[Path], output_path: Path
+) -> list[dict[str, Any]]:
+    """Atomically merge per-camera intrusion JSON files into one combined file.
+
+    Missing or malformed inputs are skipped cleanly so partial camera runs still
+    produce a valid, deterministically sorted output JSON.
+    """
+    combined: list[dict[str, Any]] = []
+    for raw_path in input_paths:
+        path = Path(raw_path)
+        if not path.exists():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, list):
+            continue
+        for entry in payload:
+            if isinstance(entry, dict):
+                combined.append(dict(entry))
+    combined.sort(
+        key=lambda item: (
+            str(item.get("camera_id", "")),
+            float(item.get("start_s", 0.0)),
+            float(item.get("end_s", 0.0)),
+        )
+    )
+    _atomic_write_json(Path(output_path), combined)
+    return combined
+
+
+def score_candidate_frames_batched(
+    siglip_backend: Any,
+    images: Sequence[np.ndarray],
+    boxes_per_frame: Sequence[np.ndarray],
+    candidate_indices: Sequence[int],
+    *,
+    pad_frac: float = 0.10,
+    batch_size: int = DEFAULT_SIGLIP_BATCH_SIZE,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray | None]]:
+    """Score all candidate frames in one batched SigLIP 2 call and slice back per frame.
+
+    Passing all candidate frames together lets ``SigLIP2Backend.score_crops`` fill
+    full GPU batches (default ``batch_size=32``) instead of invoking one forward
+    pass per candidate frame.
+    """
+    if not candidate_indices:
+        return {}, {}
+    cand_imgs: list[np.ndarray] = []
+    cand_boxes: list[np.ndarray] = []
+    counts: list[int] = []
+    for idx in candidate_indices:
+        boxes = np.asarray(boxes_per_frame[idx], dtype=np.float32)
+        if boxes.ndim != 2 or boxes.shape[1] != 4:
+            boxes = boxes.reshape(-1, 4) if boxes.size else np.zeros((0, 4), np.float32)
+        cand_imgs.append(images[idx])
+        cand_boxes.append(boxes)
+        counts.append(int(len(boxes)))
+
+    scored = siglip_backend.score_crops(
+        cand_imgs,
+        cand_boxes,
+        pad_frac=pad_frac,
+        batch_size=max(1, int(batch_size)),
+    )
+    p_all = np.asarray(scored.p_person_bank, dtype=np.float32)
+    margin_raw = getattr(scored, "pos_minus_neg_margin", None)
+    margin_all = (
+        np.asarray(margin_raw, dtype=np.float32) if margin_raw is not None else None
+    )
+
+    p_bank_by_frame: dict[int, np.ndarray] = {}
+    margin_by_frame: dict[int, np.ndarray | None] = {}
+    cursor = 0
+    for idx, n_box in zip(candidate_indices, counts):
+        nxt = cursor + n_box
+        p_bank_by_frame[int(idx)] = p_all[cursor:nxt]
+        margin_by_frame[int(idx)] = (
+            margin_all[cursor:nxt] if margin_all is not None else None
+        )
+        cursor = nxt
+    return p_bank_by_frame, margin_by_frame
+
+
 def write_suspected_intrusions(
     output_path: Path,
     windows: Sequence[dict[str, Any]],
@@ -519,28 +666,38 @@ def write_suspected_intrusions(
 ) -> list[dict[str, Any]]:
     """Write ``suspected_intrusions.json`` (optionally merging across cameras)."""
     output_path = Path(output_path)
-    combined: list[dict[str, Any]] = []
-    if merge_existing and output_path.exists():
-        try:
-            existing = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            existing = []
-        if isinstance(existing, list):
-            for entry in existing:
-                if not isinstance(entry, dict):
-                    continue
-                if camera_id is not None and entry.get("camera_id") == camera_id:
-                    continue
-                combined.append(entry)
-    combined.extend(dict(w) for w in windows)
-    combined.sort(
-        key=lambda item: (
-            str(item.get("camera_id", "")),
-            float(item.get("start_s", 0.0)),
+
+    def _do_write() -> list[dict[str, Any]]:
+        combined: list[dict[str, Any]] = []
+        if merge_existing and output_path.exists():
+            try:
+                existing = json.loads(output_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing = []
+            if isinstance(existing, list):
+                for entry in existing:
+                    if not isinstance(entry, dict):
+                        continue
+                    if camera_id is not None and entry.get("camera_id") == camera_id:
+                        continue
+                    combined.append(entry)
+        combined.extend(dict(w) for w in windows)
+        combined.sort(
+            key=lambda item: (
+                str(item.get("camera_id", "")),
+                float(item.get("start_s", 0.0)),
+                float(item.get("end_s", 0.0)),
+            )
         )
-    )
-    _atomic_write_json(output_path, combined)
-    return combined
+        _atomic_write_json(output_path, combined)
+        return combined
+
+    if not merge_existing:
+        return _do_write()
+    lock_path = output_path.parent / f".{output_path.name}.lock"
+    with _MERGE_THREAD_LOCK:
+        with _exclusive_file_lock(lock_path):
+            return _do_write()
 
 
 def _subsample_frame_rows(
@@ -580,6 +737,7 @@ def run_intrusion_prescan(
     dyad_max_ioa: float = DEFAULT_DYAD_MAX_IOA,
     stationary_std_frac: float = DEFAULT_STATIONARY_STD_FRAC,
     batch_size: int = 16,
+    siglip_batch_size: int = DEFAULT_SIGLIP_BATCH_SIZE,
     merge_into_output: bool = False,
 ) -> list[dict[str, Any]]:
     """Run the Phase-1 GPU intrusion pre-scan on one camera's extracted frames.
@@ -644,19 +802,32 @@ def run_intrusion_prescan(
     )
     sampled = _subsample_frame_rows(raw_rows, sample_step_s=sample_step_s)
 
-    # Load sampled BGR images (skip frames inside extra_person_windows up front).
+    # Load sampled BGR images in parallel (skip frames inside extra_person_windows).
+    eligible = [
+        (frame_idx, ts, frames_dir / image_name)
+        for frame_idx, ts, image_name in sampled
+        if not _is_excluded_timestamp(ts, extra_windows)
+    ]
     loaded_meta: list[tuple[int, float]] = []
     loaded_imgs: list[np.ndarray] = []
     image_size: tuple[int, int] = (854, 480)
-    for frame_idx, ts, image_name in sampled:
-        if _is_excluded_timestamp(ts, extra_windows):
-            continue
-        img = cv2.imread(str(frames_dir / image_name))
-        if img is None:
-            continue
-        image_size = (int(img.shape[1]), int(img.shape[0]))
-        loaded_meta.append((frame_idx, ts))
-        loaded_imgs.append(img)
+    if eligible:
+
+        def _read_bgr(path: Path) -> np.ndarray | None:
+            return cv2.imread(str(path))
+
+        n_workers = min(8, len(eligible))
+        if n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                imgs_raw = list(pool.map(_read_bgr, [p for _, _, p in eligible]))
+        else:
+            imgs_raw = [_read_bgr(eligible[0][2])]
+        for (frame_idx, ts, _), img in zip(eligible, imgs_raw):
+            if img is None:
+                continue
+            image_size = (int(img.shape[1]), int(img.shape[0]))
+            loaded_meta.append((frame_idx, ts))
+            loaded_imgs.append(img)
 
     if not loaded_imgs:
         write_suspected_intrusions(
@@ -708,12 +879,14 @@ def run_intrusion_prescan(
             half=resolved.startswith("cuda"),
             clutter_bank_thr=p_bank_thr,
         )
-        for i in candidate_indices:
-            scored = siglip.score_crops(
-                [loaded_imgs[i]], [per_frame_p_boxes[i]], pad_frac=0.10
-            )
-            p_bank_by_frame[i] = scored.p_person_bank
-            margin_by_frame[i] = scored.pos_minus_neg_margin
+        p_bank_by_frame, margin_by_frame = score_candidate_frames_batched(
+            siglip,
+            loaded_imgs,
+            per_frame_p_boxes,
+            candidate_indices,
+            pad_frac=0.10,
+            batch_size=siglip_batch_size,
+        )
 
     frame_inputs: list[FrameIntrusionInput] = []
     for i, (frame_idx, ts) in enumerate(loaded_meta):
@@ -753,12 +926,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="video-intrusion-prescan",
         description="Scan extracted frames for unexcluded 3+ person experimenter intrusions.",
     )
-    parser.add_argument("--camera-dir", type=Path, required=True)
+    parser.add_argument("--camera-dir", type=Path, default=None)
     parser.add_argument("--camera-id", type=str, default=None)
-    parser.add_argument("--awiros-model", type=Path, required=True)
-    parser.add_argument("--siglip2-model", type=Path, required=True)
+    parser.add_argument("--awiros-model", type=Path, default=None)
+    parser.add_argument("--siglip2-model", type=Path, default=None)
     parser.add_argument("--session-config", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--merge-inputs",
+        type=Path,
+        nargs="+",
+        default=None,
+        help=(
+            "Atomically merge per-camera suspected intrusion JSON files into --output "
+            "without running model inference."
+        ),
+    )
     parser.add_argument("--sample-step-s", type=float, default=DEFAULT_SAMPLE_STEP_S)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--p-bank-thr", type=float, default=DEFAULT_P_BANK_THR)
@@ -772,6 +955,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
+        "--siglip-batch-size", type=int, default=DEFAULT_SIGLIP_BATCH_SIZE
+    )
+    parser.add_argument(
         "--merge-output",
         action="store_true",
         default=False,
@@ -782,7 +968,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entry point for Phase-1 3-person intrusion pre-scan."""
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.merge_inputs:
+        if args.output is None:
+            parser.error("--output is required when using --merge-inputs")
+        combined = merge_suspected_intrusion_files(args.merge_inputs, args.output)
+        print(
+            f"[intrusion-prescan] merged {len(args.merge_inputs)} file(s) -> "
+            f"{len(combined)} suspected 3-person window(s)"
+        )
+        return
+    missing = [
+        flag
+        for flag, val in (
+            ("--camera-dir", args.camera_dir),
+            ("--awiros-model", args.awiros_model),
+            ("--siglip2-model", args.siglip2_model),
+        )
+        if val is None
+    ]
+    if missing:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
     windows = run_intrusion_prescan(
         args.camera_dir,
         awiros_model=args.awiros_model,
@@ -798,6 +1005,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         dyad_max_ioa=args.dyad_max_ioa,
         stationary_std_frac=args.stationary_std_frac,
         batch_size=args.batch_size,
+        siglip_batch_size=args.siglip_batch_size,
         merge_into_output=args.merge_output,
     )
     cam_id = args.camera_id or args.camera_dir.name

@@ -43,7 +43,16 @@ Refiner = Callable[[list[tuple[int, np.ndarray]]], list[list[np.ndarray]]]
 
 _LOWER_BODY_MASK = np.zeros(17, dtype=bool)
 _LOWER_BODY_MASK[list(LOWER_BODY_KP_INDICES)] = True
+_LR_UPPER_PAIRS: tuple[tuple[int, int], ...] = ((5, 6), (7, 8), (9, 10))
 _LR_LOWER_PAIRS: tuple[tuple[int, int], ...] = ((13, 14), (15, 16))
+_LR_SWAP_PAIRS: tuple[tuple[int, int], ...] = (
+    (5, 6),
+    (7, 8),
+    (9, 10),
+    (11, 12),
+    (13, 14),
+    (15, 16),
+)
 _HEATMAP_STAT_KEYS: tuple[str, ...] = (
     "vit_peak",
     "hess_curv",
@@ -52,19 +61,21 @@ _HEATMAP_STAT_KEYS: tuple[str, ...] = (
     "entropy_relu",
     "hm_border_dist",
 )
+_NORM_CACHE: dict[str, tuple[Any, Any]] = {}
 
 
-def _unswap_lr_lower_body(
+def _unswap_lr_body(
     student: np.ndarray,
     refined: np.ndarray,
     vis: np.ndarray | None,
     min_refined_score: float,
     min_student_score: float = 0.30,
+    pairs: tuple[tuple[int, int], ...] = _LR_SWAP_PAIRS,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Un-swap L/R refined knees or ankles if swapping cuts distance to student > 25%."""
+    """Un-swap L/R refined limb pairs if swapping cuts distance to student > 25%."""
     ref = refined.copy()
     vis_out = vis.copy() if vis is not None else None
-    for l_idx, r_idx in _LR_LOWER_PAIRS:
+    for l_idx, r_idx in pairs:
         if (
             student[l_idx, 2] < min_student_score
             or student[r_idx, 2] < min_student_score
@@ -94,6 +105,24 @@ def _unswap_lr_lower_body(
     return ref, vis_out
 
 
+def _unswap_lr_lower_body(
+    student: np.ndarray,
+    refined: np.ndarray,
+    vis: np.ndarray | None,
+    min_refined_score: float,
+    min_student_score: float = 0.30,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Un-swap L/R refined knees or ankles if swapping cuts distance to student > 25%."""
+    return _unswap_lr_body(
+        student,
+        refined,
+        vis,
+        min_refined_score=min_refined_score,
+        min_student_score=min_student_score,
+        pairs=_LR_LOWER_PAIRS,
+    )
+
+
 def fuse_person_keypoints(
     student: np.ndarray,
     refined: np.ndarray,
@@ -109,6 +138,8 @@ def fuse_person_keypoints(
     min_lower_student_score: float = 0.25,
     strong_lower_vit_vis: float = 0.65,
     lower_jump_frac: float = 0.35,
+    upper_jump_frac: float = 0.35,
+    min_upper_student_score: float = 0.25,
     blend_band: float = 0.15,
 ) -> tuple[np.ndarray, bool]:
     """Combine one person's YOLO and top-down keypoints.
@@ -143,6 +174,11 @@ def fuse_person_keypoints(
         lower_jump_frac: Maximum allowed ``||refined - student|| / max(bw, bh)``
             for lower-body joints when student confidence is at least
             ``min_lower_student_score``.
+        upper_jump_frac: Maximum allowed ``||refined - student|| / max(bw, bh)``
+            for upper-body joints (``kp_0..10``) when student confidence is at
+            least ``min_upper_student_score``.
+        min_upper_student_score: Student confidence floor above which the
+            upper-body jump guard rejects wild ViTPose snaps.
         blend_band: Score width above ``min_refined_score`` over which
             coordinates blend smoothly from student to refined (eliminating
             hard toggle snaps near threshold).
@@ -166,7 +202,7 @@ def fuse_person_keypoints(
         else np.clip(ref_in[:, 2], 0.0, 1.0)
     )
     vis_in = np.where(np.isfinite(vis_in), vis_in, 0.0)
-    ref, vis_arr = _unswap_lr_lower_body(
+    ref, vis_arr = _unswap_lr_body(
         stu, ref_in, vis_in, min_refined_score=min_refined_score
     )
     assert vis_arr is not None
@@ -224,19 +260,23 @@ def fuse_person_keypoints(
     strong_vit_ok = (vis_arr >= float(strong_lower_vit_vis)) & strictly_in_box
     lower_allow = student_lower_ok | strong_vit_ok
 
-    # Reject wild lower-body jumps when student is confident.
+    # Reject wild ViTPose snaps on both upper and lower body when student is confident.
+    student_upper_ok = stu[:, 2] >= float(min_upper_student_score)
+    student_conf_ok = np.where(_LOWER_BODY_MASK, student_lower_ok, student_upper_ok)
     stu_finite = np.isfinite(stu[:, 0]) & np.isfinite(stu[:, 1])
     dist_yv = np.where(
         stu_finite & np.isfinite(ref[:, 0]) & np.isfinite(ref[:, 1]),
         np.hypot(ref[:, 0] - stu[:, 0], ref[:, 1] - stu[:, 1]),
         0.0,
     )
+    lower_lim = float(lower_jump_frac)
+    upper_lim = float(upper_jump_frac)
+    jump_enabled = np.where(_LOWER_BODY_MASK, lower_lim > 0.0, upper_lim > 0.0)
+    jump_limit = np.where(_LOWER_BODY_MASK, lower_lim, upper_lim) * box_scale
     jump_ok = (
-        (~student_lower_ok)
-        | (~stu_finite)
-        | (dist_yv <= float(lower_jump_frac) * box_scale)
+        (~jump_enabled) | (~student_conf_ok) | (~stu_finite) | (dist_yv <= jump_limit)
     )
-    take = take & ((~_LOWER_BODY_MASK) | (lower_allow & jump_ok))
+    take = take & jump_ok & ((~_LOWER_BODY_MASK) | lower_allow)
 
     if not np.any(take):
         return stu.copy(), False
@@ -292,7 +332,7 @@ def refine_pose_table(
     tracks: pd.DataFrame,
     pose: pd.DataFrame,
     refiner: Refiner,
-    batch_frames: int = 16,
+    batch_frames: int = 32,
     *,
     image_size: tuple[int, int] | None = None,
     cues_output_path: Path | None = None,
@@ -303,7 +343,7 @@ def refine_pose_table(
         tracks: ``tracks_2d`` table (one row per person per frame).
         pose: Matching ``pose_3d`` table (17 rows per person per frame).
         refiner: Callable returning top-down keypoints for a batch of frames.
-        batch_frames: Frames per refiner call.
+        batch_frames: Frames per refiner call (default 32).
         image_size: Optional frame ``(width, height)`` in pixels for hard OOB check.
         cues_output_path: Optional path to persist ``visibility_cues.npz`` sidecar.
 
@@ -311,26 +351,55 @@ def refine_pose_table(
         ``(refined_pose, summary)``. The refined table has the same columns
         and rows as ``pose``.
     """
-    pose = pose.copy()
     kp_index = {f"kp_{k:03d}": k for k in range(17)}
-    pose["_k"] = pose["keypoint_name"].map(kp_index)
-    pose = pose.sort_values(["frame_idx", "track_id", "_k"]).reset_index(drop=True)
-    # copy=True: pandas 3 (copy-on-write) can return a read-only view, and the
-    # refined keypoints are written into this array.
-    xy = pose[["x_m", "y_m", "keypoint_confidence"]].to_numpy(dtype=float, copy=True)
-    pose_keys = pose[["frame_idx", "track_id", "_k"]].to_numpy()
-    starts: dict[tuple[int, int], int] = {}
-    n_pose = len(pose_keys)
-    for i, (f, t, k) in enumerate(pose_keys):
-        if k != 0 or i + 17 > n_pose:
-            continue
-        block = pose_keys[i : i + 17]
-        if (
-            np.all(block[:, 0] == f)
-            and np.all(block[:, 1] == t)
-            and np.array_equal(block[:, 2], np.arange(17))
-        ):
-            starts[(int(f), int(t))] = i
+    if pose.empty:
+        pose_out = pose.copy()
+        xy = np.zeros((0, 3), dtype=float)
+        starts: dict[tuple[int, int], int] = {}
+    else:
+        f_pose = pose["frame_idx"].to_numpy(dtype=np.int64)
+        t_pose = pose["track_id"].to_numpy(dtype=np.int64)
+        k_mapped = pose["keypoint_name"].map(kp_index).to_numpy()
+        k_pose = np.where(pd.isna(k_mapped), -1, k_mapped).astype(np.int64)
+        order = np.lexsort((k_pose, t_pose, f_pose))
+        pose_out = pose.iloc[order].reset_index(drop=True)
+        f_pose = f_pose[order]
+        t_pose = t_pose[order]
+        k_pose = k_pose[order]
+        # copy=True: pandas 3 (copy-on-write) can return a read-only view, and the
+        # refined keypoints are written into this array.
+        xy = pose_out[["x_m", "y_m", "keypoint_confidence"]].to_numpy(
+            dtype=float, copy=True
+        )
+        n_pose = len(f_pose)
+        starts = {}
+        kp_seq = np.arange(17, dtype=np.int64)
+        if n_pose >= 17 and n_pose % 17 == 0:
+            f_blk = f_pose.reshape(-1, 17)
+            t_blk = t_pose.reshape(-1, 17)
+            k_blk = k_pose.reshape(-1, 17)
+            ok_blk = (
+                np.all(f_blk == f_blk[:, :1], axis=1)
+                & np.all(t_blk == t_blk[:, :1], axis=1)
+                & np.all(k_blk == kp_seq[None, :], axis=1)
+            )
+            if bool(np.all(ok_blk)):
+                starts = {
+                    (int(f_val), int(t_val)): b_i * 17
+                    for b_i, (f_val, t_val) in enumerate(
+                        zip(f_blk[:, 0].tolist(), t_blk[:, 0].tolist())
+                    )
+                }
+        if not starts and n_pose >= 17:
+            cand = np.flatnonzero(k_pose == 0)
+            cand = cand[cand + 17 <= n_pose]
+            for i in cand.tolist():
+                if (
+                    np.all(f_pose[i : i + 17] == f_pose[i])
+                    and np.all(t_pose[i : i + 17] == t_pose[i])
+                    and np.array_equal(k_pose[i : i + 17], kp_seq)
+                ):
+                    starts[(int(f_pose[i]), int(t_pose[i]))] = i
 
     refined_count = person_count = 0
     cue_frames: list[int] = []
@@ -340,17 +409,47 @@ def refine_pose_table(
     cue_stats: dict[str, list[np.ndarray]] = {k: [] for k in _HEATMAP_STAT_KEYS}
     resolved_img_size: tuple[int, int] | None = image_size
 
-    per_frame = [
-        (
-            int(frame_idx),
-            frame_tracks["track_id"].to_numpy(int),
-            frame_tracks[["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]].to_numpy(float),
-        )
-        for frame_idx, frame_tracks in tracks.groupby("frame_idx", sort=True)
-    ]
-    for b in range(0, len(per_frame), max(1, batch_frames)):
-        batch = per_frame[b : b + batch_frames]
-        results = refiner([(f, boxes) for f, _, boxes in batch])
+    if tracks.empty:
+        per_frame: list[tuple[int, np.ndarray, np.ndarray]] = []
+    else:
+        tf = tracks["frame_idx"].to_numpy(dtype=np.int64)
+        tt = tracks["track_id"].to_numpy(dtype=np.int64)
+        tb = tracks[["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"]].to_numpy(dtype=float)
+        t_order = np.argsort(tf, kind="mergesort")
+        tf_s = tf[t_order]
+        tt_s = tt[t_order]
+        tb_s = tb[t_order]
+        uniq_f, split_idx = np.unique(tf_s, return_index=True)
+        tt_groups = np.split(tt_s, split_idx[1:])
+        tb_groups = np.split(tb_s, split_idx[1:])
+        per_frame = [
+            (int(f_val), t_grp, b_grp)
+            for f_val, t_grp, b_grp in zip(uniq_f.tolist(), tt_groups, tb_groups)
+        ]
+
+    step = max(1, int(batch_frames))
+    batches = [per_frame[b : b + step] for b in range(0, len(per_frame), step)]
+    submit_prep = getattr(refiner, "submit_prepare", None)
+    run_prep = getattr(refiner, "run_prepared", None)
+    use_prefetch = callable(submit_prep) and callable(run_prep) and len(batches) > 1
+    pending_future = (
+        submit_prep([(f, boxes) for f, _, boxes in batches[0]])
+        if use_prefetch
+        else None
+    )
+
+    for b_idx, batch in enumerate(batches):
+        if use_prefetch:
+            cur_future = pending_future
+            if b_idx + 1 < len(batches):
+                pending_future = submit_prep(
+                    [(f, boxes) for f, _, boxes in batches[b_idx + 1]]
+                )
+            else:
+                pending_future = None
+            results = run_prep(cur_future)
+        else:
+            results = refiner([(f, boxes) for f, _, boxes in batch])
         batch_stats = getattr(refiner, "last_batch_stats", None)
         refiner_img_size = getattr(refiner, "last_image_size", None)
         if resolved_img_size is None and refiner_img_size is not None:
@@ -423,8 +522,8 @@ def refine_pose_table(
                         else:
                             cue_stats[key].append(np.full(17, np.nan, dtype=np.float32))
 
-    pose[["x_m", "y_m", "keypoint_confidence"]] = xy
-    pose = pose.drop(columns="_k")
+    if not pose_out.empty:
+        pose_out[["x_m", "y_m", "keypoint_confidence"]] = xy
     summary: dict[str, Any] = {
         "persons": person_count,
         "persons_refined": refined_count,
@@ -453,7 +552,7 @@ def refine_pose_table(
             )
         save_visibility_cues(Path(cues_output_path), cues_payload)
         summary["cues_output"] = str(cues_output_path)
-    return pose, summary
+    return pose_out, summary
 
 
 # ViTPose input and heatmap geometry (COCO top-down): crops are 192x256 and
@@ -514,12 +613,19 @@ def normalize_crops(crops_nhwc: Any, device: str, dtype: Any) -> Any:
     """uint8 NHWC crops -> ImageNet-normalized NCHW tensor on ``device``."""
     import torch
 
+    dev_key = str(device)
+    cached = _NORM_CACHE.get(dev_key)
+    if cached is None:
+        mean = torch.tensor(_MEAN, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor(_STD, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        _NORM_CACHE[dev_key] = (mean, std)
+    else:
+        mean, std = cached
+
     x = (
         crops_nhwc.to(device=device, non_blocking=True).permute(0, 3, 1, 2).float()
         / 255.0
     )
-    mean = torch.tensor(_MEAN, device=device).view(1, 3, 1, 1)
-    std = torch.tensor(_STD, device=device).view(1, 3, 1, 1)
     return ((x - mean) / std).to(dtype)
 
 
@@ -754,9 +860,8 @@ def decode_heatmaps(
     roi = torch.from_numpy(scales * 200.0).to(heat.device)
     img_x = x * (roi[:, :1] / (w - 1.0)) + centers_t[:, :1] - roi[:, :1] * 0.5
     img_y = y * (roi[:, 1:] / (h - 1.0)) + centers_t[:, 1:] - roi[:, 1:] * 0.5
-    keypoints = torch.stack([img_x, img_y, scores], dim=-1).cpu().numpy()
     if not return_stats:
-        return keypoints
+        return torch.stack([img_x, img_y, scores], dim=-1).cpu().numpy()
 
     pos = heat.clamp(min=0.0)
     pos_flat = pos.reshape(n, k, -1)
@@ -814,13 +919,33 @@ def decode_heatmaps(
         torch.minimum(px0, (w - 1) - px0), torch.minimum(py0, (h - 1) - py0)
     ).float()
 
+    # Single fused D2H transfer for keypoints + all 6 uncertainty stats.
+    packed = (
+        torch.stack(
+            [
+                img_x,
+                img_y,
+                scores,
+                hess_curv,
+                mass_5x5,
+                second_peak_ratio,
+                entropy_relu,
+                hm_border_dist,
+            ],
+            dim=-1,
+        )
+        .float()
+        .cpu()
+        .numpy()
+    )
+    keypoints = np.ascontiguousarray(packed[..., :3], dtype=np.float32)
     stats = {
-        "vit_peak": scores.cpu().numpy().astype(np.float32),
-        "hess_curv": hess_curv.cpu().numpy().astype(np.float32),
-        "mass_5x5": mass_5x5.cpu().numpy().astype(np.float32),
-        "second_peak_ratio": second_peak_ratio.cpu().numpy().astype(np.float32),
-        "entropy_relu": entropy_relu.cpu().numpy().astype(np.float32),
-        "hm_border_dist": hm_border_dist.cpu().numpy().astype(np.float32),
+        "vit_peak": np.ascontiguousarray(packed[..., 2], dtype=np.float32),
+        "hess_curv": np.ascontiguousarray(packed[..., 3], dtype=np.float32),
+        "mass_5x5": np.ascontiguousarray(packed[..., 4], dtype=np.float32),
+        "second_peak_ratio": np.ascontiguousarray(packed[..., 5], dtype=np.float32),
+        "entropy_relu": np.ascontiguousarray(packed[..., 6], dtype=np.float32),
+        "hm_border_dist": np.ascontiguousarray(packed[..., 7], dtype=np.float32),
     }
     return keypoints, stats
 
@@ -838,10 +963,12 @@ def make_vitpose_refiner(
         device: Torch device.
 
     Returns:
-        A :data:`Refiner` callable (also exposes ``last_batch_stats`` and
-        ``last_image_size`` after each call for visibility cues persistence).
+        A :data:`Refiner` callable (also exposes ``last_batch_stats``,
+        ``last_image_size``, ``submit_prepare``, and ``run_prepared`` for
+        visibility cues persistence and 1-batch-ahead async prefetch).
     """
     import inspect
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     import cv2
     import torch
@@ -850,14 +977,15 @@ def make_vitpose_refiner(
     index = pd.read_csv(frames_dir / "frame_index.csv")
     names = dict(zip(index["frame_idx"].astype(int), index["image_name"]))
     on_cuda = str(device).startswith("cuda")
+    if on_cuda:
+        torch.backends.cudnn.benchmark = True
     model = VitPoseForPoseEstimation.from_pretrained(model_id).to(device).eval()
     dtype = torch.float16 if on_cuda else torch.float32
     model = model.to(dtype)
     needs_dataset_index = "dataset_index" in inspect.signature(model.forward).parameters
 
-    from concurrent.futures import ThreadPoolExecutor
-
     pool = ThreadPoolExecutor(max_workers=8)
+    prefetch_pool = ThreadPoolExecutor(max_workers=1)
 
     def _read(frame_idx: int) -> np.ndarray:
         path = frames_dir / names[frame_idx]
@@ -866,44 +994,84 @@ def make_vitpose_refiner(
             raise RuntimeError(f"Failed to read frame image: {path}")
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
-    def refine(batch: list[tuple[int, np.ndarray]]) -> list[list[np.ndarray]]:
-        batch = [(f, np.asarray(b, dtype=float).reshape(-1, 4)) for f, b in batch]
-        results: list[list[np.ndarray]] = [[] for _ in batch]
-        batch_stats: list[list[dict[str, np.ndarray]]] = [[] for _ in batch]
-        keep = [i for i, (_, b) in enumerate(batch) if len(b)]
+    def _prepare(
+        batch: list[tuple[int, np.ndarray]],
+    ) -> tuple[
+        list[tuple[int, np.ndarray]],
+        list[int],
+        Any,
+        np.ndarray | None,
+        tuple[int, int] | None,
+    ]:
+        norm_batch = [(f, np.asarray(b, dtype=float).reshape(-1, 4)) for f, b in batch]
+        keep = [i for i, (_, b) in enumerate(norm_batch) if len(b)]
         if not keep:
-            refine.last_batch_stats = batch_stats  # type: ignore[attr-defined]
-            return results
-        images = list(pool.map(_read, [batch[i][0] for i in keep]))
+            return norm_batch, keep, None, None, None
+        images = list(pool.map(_read, [norm_batch[i][0] for i in keep]))
+        img_sz: tuple[int, int] | None = None
         if images:
             h_img, w_img = images[0].shape[:2]
-            refine.last_image_size = (int(w_img), int(h_img))  # type: ignore[attr-defined]
-        crops = np.concatenate(
-            [crop_people(img, batch[i][1]) for img, i in zip(images, keep)]
+            img_sz = (int(w_img), int(h_img))
+        crops_np = np.concatenate(
+            [crop_people(img, norm_batch[i][1]) for img, i in zip(images, keep)]
         )
-        boxes = np.concatenate([batch[i][1] for i in keep])
-        pixels = normalize_crops(torch.from_numpy(crops), device, dtype)
-        kwargs = {}
-        if needs_dataset_index:  # ViTPose-plus: index 0 selects COCO-17
-            kwargs["dataset_index"] = torch.zeros(
-                len(boxes), dtype=torch.int64, device=device
-            )
-        with torch.no_grad():
+        boxes = np.concatenate([norm_batch[i][1] for i in keep])
+        crops_t = torch.from_numpy(crops_np)
+        if on_cuda:
+            crops_t = crops_t.pin_memory()
+        return norm_batch, keep, crops_t, boxes, img_sz
+
+    def _run_prepared(
+        prepared: tuple[
+            list[tuple[int, np.ndarray]],
+            list[int],
+            Any,
+            np.ndarray | None,
+            tuple[int, int] | None,
+        ],
+    ) -> list[list[np.ndarray]]:
+        norm_batch, keep, crops_t, boxes, img_sz = prepared
+        results: list[list[np.ndarray]] = [[] for _ in norm_batch]
+        batch_stats: list[list[dict[str, np.ndarray]]] = [[] for _ in norm_batch]
+        if not keep or crops_t is None or boxes is None:
+            refine.last_batch_stats = batch_stats  # type: ignore[attr-defined]
+            return results
+        if img_sz is not None:
+            refine.last_image_size = img_sz  # type: ignore[attr-defined]
+        with torch.inference_mode():
+            pixels = normalize_crops(crops_t, device, dtype)
+            kwargs: dict[str, Any] = {}
+            if needs_dataset_index:  # ViTPose-plus: index 0 selects COCO-17
+                kwargs["dataset_index"] = torch.zeros(
+                    len(boxes), dtype=torch.int64, device=device
+                )
             heatmaps = model(pixel_values=pixels, **kwargs).heatmaps
-        keypoints, stats = decode_heatmaps(heatmaps, boxes, return_stats=True)
+            keypoints, stats = decode_heatmaps(heatmaps, boxes, return_stats=True)
         start = 0
         for i in keep:
-            n = len(batch[i][1])
+            n = len(norm_batch[i][1])
             results[i] = list(keypoints[start : start + n])
             batch_stats[i] = [{k: stats[k][start + j] for k in stats} for j in range(n)]
             start += n
         refine.last_batch_stats = batch_stats  # type: ignore[attr-defined]
         return results
 
+    def submit_prepare(batch: list[tuple[int, np.ndarray]]) -> Future[Any]:
+        return prefetch_pool.submit(_prepare, batch)
+
+    def run_prepared(future: Future[Any]) -> list[list[np.ndarray]]:
+        return _run_prepared(future.result())
+
+    def refine(batch: list[tuple[int, np.ndarray]]) -> list[list[np.ndarray]]:
+        return _run_prepared(_prepare(batch))
+
     def close() -> None:
+        prefetch_pool.shutdown(wait=True)
         pool.shutdown(wait=True)
 
     refine.close = close  # type: ignore[attr-defined]
+    refine.submit_prepare = submit_prepare  # type: ignore[attr-defined]
+    refine.run_prepared = run_prepared  # type: ignore[attr-defined]
     refine.last_batch_stats = None  # type: ignore[attr-defined]
     refine.last_image_size = None  # type: ignore[attr-defined]
     return refine

@@ -185,8 +185,12 @@ def batch_reid_features(
     if not crops:
         return np.zeros((0, 512), np.float32)
     dtype = torch.half if reid.half else torch.float
-    with torch.no_grad():
-        batch = torch.from_numpy(np.stack(crops)).to(reid.device, dtype=dtype)
+    use_cuda = str(getattr(reid, "device", "")).startswith("cuda")
+    with torch.inference_mode():
+        cpu_batch = torch.from_numpy(np.stack(crops))
+        if use_cuda:
+            cpu_batch = cpu_batch.pin_memory()
+        batch = cpu_batch.to(reid.device, dtype=dtype, non_blocking=use_cuda)
         batch = batch.permute(0, 3, 1, 2) / 255.0
         batch = (batch - reid.mean_array) / reid.std_array
         feats = reid.inference_postprocess(
@@ -216,6 +220,9 @@ class _Yolo26SigmaHook:
         self._level_sigmas: dict[int, Any] = {}
         self.last_batch_y: np.ndarray | None = None
         self.last_batch_sigma: np.ndarray | None = None
+        self._last_batch_y_tensor: Any = None
+        self._last_batch_sigma_tensor: Any = None
+        self._cached_stride0: float | None = None
         self.last_input_hw: tuple[float, float] | None = None
         self._disabled = False
 
@@ -285,12 +292,19 @@ class _Yolo26SigmaHook:
             gather_idx = idx.unsqueeze(-1).expand(-1, -1, 17, 2)
             topk_sigma = sigma_perm.gather(dim=1, index=gather_idx)
 
-            self.last_batch_y = y.detach().float().cpu().numpy()
-            self.last_batch_sigma = topk_sigma.detach().float().cpu().numpy()
+            # Keep detached tensors on-device during the forward hook to avoid
+            # mid-forward CUDA synchronization; materialize to CPU once at the
+            # end of the batch inside extract_for_results().
+            self._last_batch_y_tensor = y.detach()
+            self._last_batch_sigma_tensor = topk_sigma.detach()
+            self.last_batch_y = None
+            self.last_batch_sigma = None
             shape = getattr(module, "shape", None)
             stride = getattr(module, "stride", None)
             if shape is not None and stride is not None and len(shape) >= 4:
-                s0 = float(stride[0])
+                if self._cached_stride0 is None:
+                    self._cached_stride0 = float(stride[0])
+                s0 = self._cached_stride0
                 self.last_input_hw = (float(shape[2]) * s0, float(shape[3]) * s0)
         except Exception:
             self._disabled = True
@@ -304,19 +318,22 @@ class _Yolo26SigmaHook:
         classes: Sequence[int] = (0,),
     ) -> list[np.ndarray] | None:
         """Align captured top-k RLE sigmas to the kept detections in ``results``."""
-        if (
-            self._disabled
-            or self.last_batch_y is None
-            or self.last_batch_sigma is None
-            or len(self.last_batch_y) != len(results)
-        ):
+        if self._disabled:
+            self._clear_captured()
             return None
         try:
+            batch_y = self.last_batch_y
+            batch_sigma = self.last_batch_sigma
+            if batch_y is None and self._last_batch_y_tensor is not None:
+                batch_y = self._last_batch_y_tensor.float().cpu().numpy()
+            if batch_sigma is None and self._last_batch_sigma_tensor is not None:
+                batch_sigma = self._last_batch_sigma_tensor.float().cpu().numpy()
+            if batch_y is None or batch_sigma is None or len(batch_y) != len(results):
+                self._clear_captured()
+                return None
             cls_arr = np.asarray(list(classes), dtype=int)
             out: list[np.ndarray] = []
-            for img, res, y_img, sig_img in zip(
-                images, results, self.last_batch_y, self.last_batch_sigma
-            ):
+            for img, res, y_img, sig_img in zip(images, results, batch_y, batch_sigma):
                 confs = res.boxes.conf.cpu().numpy().astype(np.float32)
                 n_det = len(confs)
                 if n_det == 0:
@@ -355,12 +372,18 @@ class _Yolo26SigmaHook:
                         matched = matched / gain
                 matched = np.clip(matched, 0.0, 65000.0).astype(np.float16)
                 out.append(matched)
-            self.last_batch_y = None
-            self.last_batch_sigma = None
+            self._clear_captured()
             return out
         except Exception:
             self._disabled = True
+            self._clear_captured()
             return None
+
+    def _clear_captured(self) -> None:
+        self.last_batch_y = None
+        self.last_batch_sigma = None
+        self._last_batch_y_tensor = None
+        self._last_batch_sigma_tensor = None
 
     def close(self) -> None:
         """Remove all registered PyTorch forward hooks."""
@@ -371,6 +394,7 @@ class _Yolo26SigmaHook:
                 pass
         self._handles.clear()
         self._level_sigmas.clear()
+        self._clear_captured()
 
 
 def attach_yolo26_sigma_hook(model: Any) -> _Yolo26SigmaHook | None:

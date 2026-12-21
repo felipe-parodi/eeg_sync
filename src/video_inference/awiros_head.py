@@ -989,10 +989,14 @@ def preprocess_detr_batch(
         )
         arrs.append(resized)
     batch = np.stack(arrs, axis=0)
+    use_cuda = str(device).startswith("cuda")
+    cpu_tensor = torch.from_numpy(batch)
+    if use_cuda:
+        cpu_tensor = cpu_tensor.pin_memory()
     tensor = (
-        torch.from_numpy(batch)
-        .to(device=device, dtype=torch.float32)
-        .permute(0, 3, 1, 2)
+        cpu_tensor.to(
+            device=device, dtype=torch.float32, non_blocking=use_cuda
+        ).permute(0, 3, 1, 2)
         / 255.0
     )
     return tensor
@@ -1009,6 +1013,9 @@ def postprocess_detr_outputs(
     """Decode RT-DETR / D-FINE sigmoid logits & normalized cxcywh boxes to pixel xyxy."""
     import torch
 
+    # Always decode logits and boxes in FP32 even when forward ran under FP16 autocast.
+    logits = logits.float()
+    pred_boxes = pred_boxes.float()
     probs = logits.sigmoid()  # (B, Q, C)
     batch_n, n_queries, n_classes = probs.shape
     scores_flat, index = torch.topk(
@@ -1053,6 +1060,7 @@ def detect_persons_and_heads(
     batch_size: int = 16,
     input_format: str = "bgr",
     device: str | None = None,
+    use_fp16: bool | None = None,
 ) -> list[dict[str, np.ndarray]]:
     """Run batched person + head inference with an Awiros RT-DETRv4-S model.
 
@@ -1067,6 +1075,9 @@ def detect_persons_and_heads(
         batch_size: Frames per forward pass.
         input_format: ``"bgr"`` (OpenCV default) or ``"rgb"``.
         device: Optional torch device override; inferred from ``model`` when omitted.
+        use_fp16: Use FP16 ``torch.autocast("cuda", dtype=torch.float16)`` around
+            the model forward pass on CUDA while keeping postprocessing in FP32.
+            Defaults to ``True`` on CUDA devices and ``False`` otherwise.
 
     Returns:
         Per-image dict with keys ``boxes`` (N, 4), ``scores`` (N,), ``labels`` (N,).
@@ -1082,6 +1093,11 @@ def detect_persons_and_heads(
         except (AttributeError, StopIteration):
             device = "cpu"
 
+    on_cuda = str(device).startswith("cuda")
+    use_amp = (on_cuda if use_fp16 is None else bool(use_fp16)) and on_cuda
+    if on_cuda and hasattr(torch, "backends") and hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.benchmark = True
+
     results: list[dict[str, np.ndarray]] = []
     step = max(1, int(batch_size))
     for start in range(0, len(images), step):
@@ -1094,7 +1110,11 @@ def detect_persons_and_heads(
             device=device,
         )
         with torch.inference_mode():
-            outputs = model(pixel_values=pixel_values)
+            if use_amp:
+                with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    outputs = model(pixel_values=pixel_values)
+            else:
+                outputs = model(pixel_values=pixel_values)
         results.extend(
             postprocess_detr_outputs(
                 outputs.logits,

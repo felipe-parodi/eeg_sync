@@ -399,26 +399,30 @@ def test_det_cache_rle_sigma_roundtrip_and_hook_safety(tmp_path: Path) -> None:
 
 
 def test_frame_edge_oob_kill_and_bbox_containment_without_aspect_penalty() -> None:
-    """OOB sets w_edge=0 & out_of_frame; lower-body w_box ignores bh/bw compression."""
+    """OOB sets w_edge=0 & out_of_frame; exact edges are symmetric 0.50; w_box avoids aspect penalty."""
     xy = np.array(
         [
             [
-                [-1.0, 200.0],  # OOB left
-                [960.0, 200.0],  # OOB right (x >= W)
-                [100.0, 541.0],  # OOB bottom
+                [-1.0, 200.0],  # OOB left (x < 0)
+                [960.5, 200.0],  # OOB right (x > W)
+                [100.0, 541.0],  # OOB bottom (y > H)
                 [6.0, 200.0],  # 6 px inside border -> ramp 0.75
                 [50.0, 200.0],  # well inside -> 1.0
+                [0.0, 200.0],  # exact left boundary -> symmetric 0.50
+                [960.0, 200.0],  # exact right boundary -> symmetric 0.50
             ]
-            + [[100.0, 200.0]] * 12
+            + [[100.0, 200.0]] * 10
         ],
         dtype=np.float64,
     )
     w_edge, oob = compute_frame_edge_weight(xy, (960, 540))
     assert oob[0, 0] and oob[0, 1] and oob[0, 2]
-    assert not oob[0, 3] and not oob[0, 4]
+    assert not oob[0, 3] and not oob[0, 4] and not oob[0, 5] and not oob[0, 6]
     assert w_edge[0, 0] == 0.0 and w_edge[0, 1] == 0.0 and w_edge[0, 2] == 0.0
     assert w_edge[0, 3] == pytest.approx(0.75)
     assert w_edge[0, 4] == pytest.approx(1.0)
+    assert w_edge[0, 5] == pytest.approx(0.50)
+    assert w_edge[0, 6] == pytest.approx(0.50)
 
     # Seated wide box (bh/bw = 0.60, very compressed aspect ratio!) with ankles inside
     wide_box = np.array([[100.0, 200.0, 300.0, 320.0]])  # bw=200, bh=120
@@ -430,14 +434,17 @@ def test_frame_edge_oob_kill_and_bbox_containment_without_aspect_penalty() -> No
 
     # Put left ankle 12 px below box bottom (below_frac = 12/120 = 0.10 > 0.08 -> 0.0)
     # Put right knee 12 px outside right edge (out_frac = 12/200 = 0.06 -> intermediate decay)
-    # Put right wrist 40 px outside right edge (upper body -> stays 1.0!)
+    # Put left wrist 25 px outside right edge (upper body out_frac = 0.125 <= 0.15 -> stays 1.0)
+    # Put right wrist 40 px outside right edge (upper body out_frac = 0.20 > 0.15 -> gentle decay)
     kps[0, 15] = [200.0, 332.0]
     kps[0, 14] = [312.0, 290.0]
+    kps[0, 9] = [325.0, 250.0]
     kps[0, 10] = [340.0, 250.0]
     w_out = compute_bbox_containment_weight(kps, wide_box)
     assert w_out[0, 15] == 0.0
     assert 0.40 < w_out[0, 14] < 0.70
-    assert w_out[0, 10] == 1.0
+    assert w_out[0, 9] == 1.0
+    assert 0.70 < w_out[0, 10] < 1.0
 
 
 def test_toddler_foreshortening_and_running_are_never_penalized() -> None:
