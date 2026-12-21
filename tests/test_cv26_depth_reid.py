@@ -247,7 +247,7 @@ def test_offline_assoc_siglip2_clutter_gate_purges_curtain_and_rescues_seated() 
     # - Det 0: real parent (conf 0.85, tall, p_bank=0.96)
     # - Det 1: real STILL-SEATED child (conf 0.28, motionless -> static FP rule kills it!
     #          but SigLIP 2 p_bank=0.91 rescues it!)
-    # - Det 2: HIGH-CONF curtain clutter (conf 0.55 -> static FP rule misses it!
+    # - Det 2: HIGH-CONF curtain clutter (conf 0.72 -> static FP rule misses it!
     #          but SigLIP 2 p_bank=0.08 < 0.25 purges it!)
     frames: list[FrameDetections] = []
     emb_p = np.array([1, 0, 0, 0], np.float32)
@@ -264,7 +264,7 @@ def test_offline_assoc_siglip2_clutter_gate_purges_curtain_and_rescues_seated() 
             ],
             dtype=np.float32,
         )
-        confs = np.array([0.85, 0.28, 0.55], dtype=np.float32)
+        confs = np.array([0.85, 0.28, 0.72], dtype=np.float32)
         kps = np.zeros((3, 17, 3), dtype=np.float32)
         embs = np.stack([emb_p, emb_c, emb_curt])
         clutter = np.array([0.96, 0.91, 0.08], dtype=np.float32)
